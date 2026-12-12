@@ -42,23 +42,35 @@ Decode. Separate shared C++ code, handwritten bindings and equivalent driver cod
 
 ## RK1828 four-card Qwen4
 
-The [W8A16 M1 baseline](docs/rk1828-qwen4-pipeline-results.md) uses incremental KV and
-one-position handoffs on RK3588 CPUs 4–7. Keep overlap opt-in while investigating its
-2.1% post-first Decode loss. Compare all changes against the same CPU policy.
+The [three-round comparison](docs/rk1828-qwen4-pipeline-results.md#main-result)
+keeps the W8A16 M1 graphs, ranged KV, one-position handoffs and RK3588 CPUs
+4–7. Use device rows and four workers per card as the reference for engineering
+changes. Five workers per card gave the lowest 96-to-16 wall time. Keep both
+opt-in. Recheck placement and cross-context buffer reuse after any model or SDK
+change. The [adaptive plan](docs/rk1828-qwen4-m8-pipeline.md) defines the gates.
 
-1. Combine the [M8 graph banks](docs/rk1828-qwen4.md#eight-row-deltanet-prefill-on-w8a16)
+1. Address the serial Decode path first. It still needs 94 graph calls and
+   242 explicit syncs per position. Quantify the cost of inter-layer hidden
+   handoffs and the host DeltaNet boundary before changing either. Check
+   placement, layout and allocation size before any new reuse. Compare complete
+   requests with the [same CPU policy](docs/rk1828-qwen4-pipeline-results.md#reproduction)
+   and require bitwise state agreement at the first Decode continuation.
+2. For Prefill, isolate the input and PLE history update on the first stage of
+   the 20-stage trace. Test whether lowering its port cost improves TTFT before
+   adding workers. Host spans include waits and cannot establish kernel utilization.
+3. Combine the [M8 graph banks](docs/rk1828-qwen4.md#eight-row-deltanet-prefill-on-w8a16)
    with the pipeline. Compare M1 and M8 with identical eight-position handoffs, then
    compare the winner against one-position M1. Keep the per-position injection gate.
    Verify short final groups, retained history and the first Decode continuation.
-2. Isolate the [residency cost](docs/rk1828-qwen4.md#resident-control-and-shared-shape-prefill-probes)
+4. Isolate the [residency cost](docs/rk1828-qwen4.md#resident-control-and-shared-shape-prefill-probes)
    by adding unused projection and gate graphs, then suffixes, without changing M1 placement.
    Keep setup and Decode separate. A static M8 suffix could use one valid row at Decode.
    Never send dummy rows to stateful layers. The dynamic suffix produced nonfinite results.
-3. Investigate the 2,880 individual injection gate calls per 96-position prompt.
+5. Investigate the M8 bank's 2,880 individual injection gate calls per 96-position prompt.
    Compare the pre-sigmoid values for independent M1 branches in one graph or a host
    implementation. Direct M8 gating diverged at output 10. Check state and generation
    before accepting a speedup. Profile FP32 recurrence and format conversion separately.
-4. Extend the [package checks](docs/rk1828-qwen4.md#four-card-dinner-request) to held-out
+6. Extend the [package checks](docs/rk1828-qwen4.md#four-card-dinner-request) to held-out
    prompts, fixed-prefix logits, expert routing, state and device memory peaks. Resolve
    streaming DeltaNet conversion and retained-state accuracy before comparing a full
    vendor Session. Establish C128 accuracy before increasing context capacity.
