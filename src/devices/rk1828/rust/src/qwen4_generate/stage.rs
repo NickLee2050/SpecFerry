@@ -1,7 +1,9 @@
 //! Shared single-position execution for the serial control and each pipeline worker.
 use super::diagnostics::Snapshot;
+use super::placement::SharedCard;
 use super::{Decoder, InputAssets, InputEncoder, OutputHead, PleLayer, Result, PLE_BEFORE_LAYER};
 use std::path::Path;
+use std::sync::RwLockReadGuard;
 
 pub(super) struct Front<'weights, 'graph> {
     pub encoder: InputEncoder<'weights>,
@@ -39,6 +41,14 @@ pub(super) fn reset_layers(first: usize, layers: &mut [Decoder<'_>]) -> Result<(
     Ok(())
 }
 
+// Hold a read guard only while operating on this card. The release path
+// takes a write guard, and neither side waits on a channel while locked.
+fn active_row(card: Option<&SharedCard>) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+    card.map(|lock| lock.read())
+        .transpose()
+        .map_err(|_| "Card release lock poisoned".into())
+}
+
 /// All mutable data belongs to the worker. Only the hidden row changes ownership.
 pub(super) struct Stage<'a, 'weights, 'graph> {
     pub assets: &'weights InputAssets,
@@ -48,10 +58,12 @@ pub(super) struct Stage<'a, 'weights, 'graph> {
     pub head: Option<&'a mut Head<'graph>>,
     pub next: &'a mut Vec<u8>,
     pub snapshots: Option<&'a Path>,
+    pub card: Option<&'a SharedCard>,
 }
 
 impl Stage<'_, '_, '_> {
     pub fn reset(&mut self) -> Result<()> {
+        let _active = active_row(self.card)?;
         if let Some(front) = &mut self.front {
             front.encoder.reset();
             front.ple.reset()?;
@@ -66,6 +78,7 @@ impl Stage<'_, '_, '_> {
         hidden: &mut Vec<u8>,
         predict: bool,
     ) -> Result<Option<u32>> {
+        let _active = active_row(self.card)?;
         let row = self.snapshots.map(|root| Snapshot { root, position });
         let checkpoint = row.as_ref().filter(|_| predict);
         if self.first == 0 {

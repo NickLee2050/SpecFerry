@@ -16,6 +16,8 @@ pub(super) struct Options<'a> {
     pub device_rows: bool,
     pub diagnostics: Diagnostics,
     pub pipeline: Option<usize>,
+    pub workers_per_card: usize,
+    core_groups: Option<usize>,
     pub compare: bool,
     pub prefix: bool,
 }
@@ -41,6 +43,8 @@ impl<'a> Options<'a> {
             device_rows: false,
             diagnostics: Diagnostics::default(),
             pipeline: None,
+            workers_per_card: 1,
+            core_groups: None,
             compare: false,
             prefix: false,
         };
@@ -70,6 +74,8 @@ impl<'a> Options<'a> {
                 Some("--prefill-m8") => config.prefill = Some(Path::new(value()?)),
                 Some("--prefill-post-m8") => config.suffix = Some(Path::new(value()?)),
                 Some("--prefill-pipeline") => config.pipeline = Some(number(value()?)?),
+                Some("--core-groups") => config.core_groups = Some(number(value()?)?),
+                Some("--workers-per-card") => config.workers_per_card = number(value()?)?,
                 Some("--compare-pipeline") => config.compare = true,
                 Some("--prefix-only") => config.prefix = true,
                 Some("--snapshot") => config.diagnostics.snapshot = Some(value()?.into()),
@@ -99,6 +105,10 @@ impl<'a> Options<'a> {
         Ok(config)
     }
 
+    pub fn core_groups(&self) -> usize {
+        self.core_groups.unwrap_or(self.workers_per_card)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.repeats == 0 || self.prefix != (self.count == 0) {
             return Err(
@@ -110,6 +120,12 @@ impl<'a> Options<'a> {
         }
         if self.device_rows && (self.kv != KvMode::Ranged || self.prefill.is_some()) {
             return Err("Device rows require M1 graphs and ranged KV".into());
+        }
+        super::placement::core_map(self.workers_per_card, self.core_groups())?;
+        if self.core_groups() > 1 && (self.pipeline != Some(1) || self.prefix) {
+            return Err(
+                "Core partitioning requires a full pipeline with one row per message".into(),
+            );
         }
         if (self.prefix || self.compare) && (self.pipeline.is_none() || self.conversation.is_some())
         {
@@ -152,6 +168,14 @@ mod tests {
             "16 --attention-kv ranged --attention-kv full",
             "16 --device-rows",
             "16 --device-rows --attention-kv ranged --prefill-m8 bank",
+            "16 --workers-per-card 2",
+            "16 --core-groups 2",
+            "16 --prefill-pipeline 1 --attention-kv ranged --workers-per-card 3",
+            "16 --prefill-pipeline 1 --attention-kv ranged --workers-per-card 4 --core-groups 2",
+            "16 --prefill-pipeline 1 --attention-kv ranged --core-groups 3",
+            "16 --prefill-pipeline 1 --attention-kv ranged --workers-per-card 0",
+            "16 --prefill-pipeline 8 --attention-kv ranged --workers-per-card 2",
+            "0 --prefill-pipeline 1 --attention-kv ranged --workers-per-card 2 --prefix-only",
         ] {
             let args: Vec<_> = format!("manifest tokens {flags}")
                 .split_whitespace()

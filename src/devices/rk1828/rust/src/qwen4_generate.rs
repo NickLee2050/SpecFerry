@@ -4,6 +4,8 @@ mod diagnostics;
 mod options;
 #[path = "qwen4_generate/pipeline.rs"]
 mod pipeline;
+#[path = "qwen4_generate/placement.rs"]
+mod placement;
 #[path = "qwen4_generate/resident.rs"]
 mod resident;
 #[path = "qwen4_generate/stage.rs"]
@@ -32,10 +34,12 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: specferry_rk1828_qwen4_generate PACKAGE.tsv INPUT_IDS.txt MAX_NEW_TOKENS [REPEATS] [--conversation replay|retain|compare] [--prefill-m8 DIRECTORY [--prefill-post-m8 DIRECTORY]] [--attention-kv full|ranged]
-  [--prefill-pipeline ROWS [--compare-pipeline] [--prefix-only]] [--device-rows]
+  [--prefill-pipeline ROWS [--workers-per-card 1|2|4|5] [--core-groups 1|2|4|5] [--compare-pipeline] [--prefix-only]] [--device-rows]
   [--trace-request REPEAT NEW_DIR | --snapshot NEW_DIR]
 Pipeline uses W8A16 M1 graphs and ranged KV. ROWS is the number of ordered positions per message.
 Device rows borrow same-core decoder inputs and outputs on W8A16 M1 with ranged KV.
+Multiple workers split each ten-layer range onto disjoint cores with one-position handoffs.
+Core groups default to the worker count. Use more groups for a matched placement with fewer workers.
 Compare runs one message in flight, overlapped, then one in flight with the same resident workers.
 Prefix replay uses the first two stages and requires MAX_NEW_TOKENS=0.
 Tracing records one repeat per arm. Snapshots require a single diagnostic request.
@@ -553,6 +557,7 @@ impl Request<'_, '_> {
                 head: (range.end == LAYERS).then_some(&mut self.head),
                 next: &mut self.next,
                 snapshots: self.snapshots,
+                card: None,
             };
             let (result, event) = Event::measure(index, batch, || {
                 stage.run_row(Some(token), batch.position, &mut self.hidden, batch.last)
@@ -832,25 +837,18 @@ fn run_pipeline(
     rows: usize,
     prepare: Instant,
 ) -> Result<()> {
-    let mut ranges = package.ranges();
+    let mut stages = placement::plan(package, options.workers_per_card, options.core_groups())?;
     if options.prefix {
-        ranges.truncate(2);
+        stages.truncate(2);
     }
-    if !ranges[0].contains(&PLE_BEFORE_LAYER) {
+    if !stages[0].range.contains(&PLE_BEFORE_LAYER) {
         return Err("The input stage must contain the PLE layer".into());
     }
     pipeline::with_workers(
-        ranges.len(),
+        stages.len(),
         rows,
         |index, worker| {
-            resident::run_worker(
-                package,
-                root,
-                ranges[index].clone(),
-                assets,
-                options,
-                worker,
-            )
+            resident::run_worker(package, root, &stages[index], assets, options, worker)
         },
         |pipeline| {
             println!(
@@ -859,12 +857,19 @@ fn run_pipeline(
                 options.turns[0].len(),
                 prepare.elapsed().as_secs_f64()
             );
-            let attention = package.layers[..ranges.last().unwrap().end]
+            let attention = package.layers[..stages.last().unwrap().range.end]
                 .iter()
                 .filter(|spec| matches!(spec, LayerSpec::Attention { .. }))
                 .count();
             println!("attention_kv={:?} attention_layers={attention}", options.kv);
-            println!("pipeline_stages={} message_rows={rows}", ranges.len());
+            println!("pipeline_stages={} message_rows={rows}", stages.len());
+            if options.core_groups() > 1 {
+                println!(
+                    "core_groups={} workers_per_card={}",
+                    options.core_groups(),
+                    options.workers_per_card
+                );
+            }
             let mut reference = None;
             let mut run = |arm: &str, serial: bool| {
                 pipeline.set_serial(serial);
@@ -1038,8 +1043,7 @@ mod tests {
         assert!(retained_positions(None, &[8]).is_err());
     }
 
-    #[test]
-    fn requires_all_layers_and_four_contiguous_card_ranges() {
+    pub(super) fn test_manifest() -> String {
         let mut manifest = String::from("specferry-qwen4-c128-v1\tW8A16\n");
         for index in 0..40 {
             let layer = if index % 4 == 3 { "attention" } else { "delta" };
@@ -1049,6 +1053,12 @@ mod tests {
             ));
         }
         manifest.push_str("ple\tprojection\ttail\tscales\noutput\tmixer\thead\n");
+        manifest
+    }
+
+    #[test]
+    fn requires_all_layers_and_four_contiguous_card_ranges() {
+        let manifest = test_manifest();
         let w8 = Package::parse(&manifest).unwrap();
         assert_eq!(w8.layers.len(), 40);
         assert_eq!(w8.core_for_layer(9), 4);
