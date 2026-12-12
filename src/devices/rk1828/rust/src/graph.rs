@@ -1,0 +1,414 @@
+use crate::bridge::call;
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_uint, c_void, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::{self, NonNull};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Binding {
+    handle: *mut c_void,
+    fp16_row_bytes: usize,
+}
+
+#[repr(i32)]
+pub enum TensorLayout {
+    Nchw,
+    Nc1hwc2,
+    Undefined,
+}
+
+extern "C" {
+    fn specferry_rk1828_open(
+        device: *const c_char,
+        directory: *const c_char,
+        inputs: c_uint,
+        outputs: c_uint,
+        first_core: c_uint,
+        graph: *mut *mut c_void,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_bind(
+        graph: *mut c_void,
+        name: *const c_char,
+        output: c_int,
+        port: *mut Binding,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_write_row(
+        graph: *mut c_void,
+        port: Binding,
+        source: *const c_void,
+        bytes: usize,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_run(graph: *mut c_void, error: *mut c_char) -> c_int;
+    fn specferry_rk1828_read_row(
+        graph: *mut c_void,
+        port: Binding,
+        destination: *mut c_void,
+        bytes: usize,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_check_fp16_layout(
+        port: Binding,
+        layout: c_int,
+        shape: *const c_uint,
+        rank: c_uint,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_write_fp16(
+        graph: *mut c_void,
+        port: Binding,
+        source: *const c_void,
+        bytes: usize,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_read_fp16(
+        graph: *mut c_void,
+        port: Binding,
+        destination: *mut c_void,
+        bytes: usize,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_port_allocation_bytes(port: Binding) -> usize;
+    fn specferry_rk1828_write_fp16_range(
+        graph: *mut c_void,
+        port: Binding,
+        offset: usize,
+        source: *const c_void,
+        bytes: usize,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_read_fp16_range(
+        graph: *mut c_void,
+        port: Binding,
+        offset: usize,
+        destination: *mut c_void,
+        bytes: usize,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_transfer_row(
+        source: *mut c_void,
+        output: Binding,
+        target: *mut c_void,
+        input: Binding,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_zero_state(graph: *mut c_void, input: Binding, error: *mut c_char)
+        -> c_int;
+    fn specferry_rk1828_commit_state(
+        graph: *mut c_void,
+        output: Binding,
+        input: Binding,
+        error: *mut c_char,
+    ) -> c_int;
+    fn specferry_rk1828_close(graph: *mut c_void, error: *mut c_char) -> c_int;
+}
+
+pub struct Graph {
+    handle: Option<NonNull<c_void>>,
+    output_ready: Cell<bool>,
+}
+
+impl Graph {
+    pub fn open(
+        device: &OsStr,
+        directory: &Path,
+        inputs: u32,
+        outputs: u32,
+        first_core: u32,
+    ) -> Result<Self, String> {
+        let device = CString::new(device.as_bytes()).map_err(|error| error.to_string())?;
+        let directory =
+            CString::new(directory.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+        let mut handle = ptr::null_mut();
+        // The strings and output pointer are live for the duration of open.
+        call(|error| unsafe {
+            specferry_rk1828_open(
+                device.as_ptr(),
+                directory.as_ptr(),
+                inputs,
+                outputs,
+                first_core,
+                &mut handle,
+                error,
+            )
+        })?;
+        let handle = NonNull::new(handle).ok_or("RK1828 bridge returned an empty graph")?;
+        Ok(Self {
+            handle: Some(handle),
+            output_ready: Cell::new(false),
+        })
+    }
+
+    fn handle(&self) -> *mut c_void {
+        self.handle.expect("graph already closed").as_ptr()
+    }
+
+    pub fn bind(
+        &self,
+        name: &str,
+        output: bool,
+        expected_bytes: usize,
+    ) -> Result<Port<'_>, String> {
+        let port = self.bind_row(name, output)?;
+        if port.row_bytes() != expected_bytes {
+            return Err(format!(
+                "{name}: expected {expected_bytes} bytes, got {}",
+                port.row_bytes()
+            ));
+        }
+        Ok(port)
+    }
+
+    pub fn bind_row(&self, name: &str, output: bool) -> Result<Port<'_>, String> {
+        let port = self.bind_port(name, output)?;
+        if port.row_bytes() == 0 {
+            return Err(format!("{name}: expected a packed FP16 row"));
+        }
+        Ok(port)
+    }
+
+    pub fn bind_port(&self, name: &str, output: bool) -> Result<Port<'_>, String> {
+        let name_c = CString::new(name).map_err(|error| error.to_string())?;
+        let mut binding = Binding {
+            handle: ptr::null_mut(),
+            fp16_row_bytes: 0,
+        };
+        // A bound port borrows this graph, so Rust prevents closing it while in use.
+        call(|error| unsafe {
+            specferry_rk1828_bind(
+                self.handle(),
+                name_c.as_ptr(),
+                output.into(),
+                &mut binding,
+                error,
+            )
+        })
+        .map_err(|error| format!("Bind {name}: {error}"))?;
+        if binding.handle.is_null() {
+            return Err(format!("{name}: RK1828 bridge returned an empty port"));
+        }
+        Ok(Port {
+            graph: self,
+            binding,
+            output,
+        })
+    }
+
+    pub fn bind_fp16_tensor(
+        &self,
+        name: &str,
+        output: bool,
+        layout: TensorLayout,
+        shape: &[u32],
+    ) -> Result<Fp16Tensor<'_>, String> {
+        let port = self.bind_port(name, output)?;
+        let rank = u32::try_from(shape.len()).map_err(|error| error.to_string())?;
+        call(|error| unsafe {
+            specferry_rk1828_check_fp16_layout(
+                port.binding,
+                layout as i32,
+                shape.as_ptr(),
+                rank,
+                error,
+            )
+        })
+        .map_err(|error| format!("Bind {name}: {error}"))?;
+        Ok(Fp16Tensor(port))
+    }
+
+    pub fn run(&self) -> Result<(), String> {
+        self.output_ready.set(false);
+        call(|error| unsafe { specferry_rk1828_run(self.handle(), error) })?;
+        self.output_ready.set(true);
+        Ok(())
+    }
+
+    pub fn close(mut self) -> Result<(), String> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.handle.take() {
+            return call(|error| unsafe { specferry_rk1828_close(handle.as_ptr(), error) });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+pub struct Port<'graph> {
+    graph: &'graph Graph,
+    binding: Binding,
+    output: bool,
+}
+
+pub struct Fp16Tensor<'graph>(Port<'graph>);
+
+impl Fp16Tensor<'_> {
+    pub fn allocation_bytes(&self) -> usize {
+        unsafe { specferry_rk1828_port_allocation_bytes(self.0.binding) }
+    }
+
+    pub fn write_range(&self, byte_offset: usize, values: &[u16]) -> Result<(), String> {
+        let port = &self.0;
+        if port.output {
+            return Err("Write requires a graph input".into());
+        }
+        port.graph.output_ready.set(false);
+        call(|error| unsafe {
+            specferry_rk1828_write_fp16_range(
+                port.graph.handle(),
+                port.binding,
+                byte_offset,
+                values.as_ptr().cast(),
+                std::mem::size_of_val(values),
+                error,
+            )
+        })
+    }
+
+    pub fn read_range(&self, byte_offset: usize, values: &mut [u16]) -> Result<(), String> {
+        let port = &self.0;
+        if !port.output || !port.graph.output_ready.get() {
+            return Err("Read requires an output from a completed graph run".into());
+        }
+        call(|error| unsafe {
+            specferry_rk1828_read_fp16_range(
+                port.graph.handle(),
+                port.binding,
+                byte_offset,
+                values.as_mut_ptr().cast(),
+                std::mem::size_of_val(values),
+                error,
+            )
+        })
+    }
+
+    pub fn zero(&self) -> Result<(), String> {
+        self.0.zero()
+    }
+
+    pub fn commit_to(&self, input: &Self) -> Result<(), String> {
+        self.0.commit_to(&input.0)
+    }
+
+    pub fn write(&self, values: &[u16]) -> Result<(), String> {
+        let port = &self.0;
+        if port.output {
+            return Err("Write requires a graph input".into());
+        }
+        port.graph.output_ready.set(false);
+        call(|error| unsafe {
+            specferry_rk1828_write_fp16(
+                port.graph.handle(),
+                port.binding,
+                values.as_ptr().cast(),
+                std::mem::size_of_val(values),
+                error,
+            )
+        })
+    }
+
+    pub fn read(&self, values: &mut [u16]) -> Result<(), String> {
+        let port = &self.0;
+        if !port.output || !port.graph.output_ready.get() {
+            return Err("Read requires an output from a completed graph run".into());
+        }
+        call(|error| unsafe {
+            specferry_rk1828_read_fp16(
+                port.graph.handle(),
+                port.binding,
+                values.as_mut_ptr().cast(),
+                std::mem::size_of_val(values),
+                error,
+            )
+        })
+    }
+}
+
+impl Port<'_> {
+    pub fn row_bytes(&self) -> usize {
+        self.binding.fp16_row_bytes
+    }
+
+    pub fn transfer_to(&self, input: &Port<'_>) -> Result<(), String> {
+        if !self.output || !self.graph.output_ready.get() || input.output {
+            return Err("Handoff requires a completed graph output and a graph input".into());
+        }
+        input.graph.output_ready.set(false);
+        call(|error| unsafe {
+            specferry_rk1828_transfer_row(
+                self.graph.handle(),
+                self.binding,
+                input.graph.handle(),
+                input.binding,
+                error,
+            )
+        })
+    }
+
+    pub fn zero(&self) -> Result<(), String> {
+        if self.output {
+            return Err("State initialization requires an input".into());
+        }
+        self.graph.output_ready.set(false);
+        call(|error| unsafe {
+            specferry_rk1828_zero_state(self.graph.handle(), self.binding, error)
+        })
+    }
+
+    pub fn commit_to(&self, input: &Port<'_>) -> Result<(), String> {
+        if !self.output
+            || !self.graph.output_ready.get()
+            || input.output
+            || !ptr::eq(self.graph, input.graph)
+        {
+            return Err("State commit requires an output and input of the completed graph".into());
+        }
+        // State writeback updates inputs. Other outputs from the completed run remain readable.
+        call(|error| unsafe {
+            specferry_rk1828_commit_state(self.graph.handle(), self.binding, input.binding, error)
+        })
+    }
+
+    pub fn write_row(&self, source: &[u8]) -> Result<(), String> {
+        if self.output {
+            return Err("Write requires a graph input".into());
+        }
+        self.graph.output_ready.set(false);
+        // The bridge copies the slice into its bound buffer and synchronizes before returning.
+        call(|error| unsafe {
+            specferry_rk1828_write_row(
+                self.graph.handle(),
+                self.binding,
+                source.as_ptr().cast(),
+                source.len(),
+                error,
+            )
+        })
+    }
+
+    pub fn read_row(&self, destination: &mut [u8]) -> Result<(), String> {
+        if !self.output || !self.graph.output_ready.get() {
+            return Err("Read requires an output from a completed graph run".into());
+        }
+        call(|error| unsafe {
+            specferry_rk1828_read_row(
+                self.graph.handle(),
+                self.binding,
+                destination.as_mut_ptr().cast(),
+                destination.len(),
+                error,
+            )
+        })
+    }
+}

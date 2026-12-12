@@ -1,0 +1,280 @@
+#include "devices/rk1828/bridge_error.hpp"
+#include "devices/rk1828/graph.hpp"
+#include "devices/rk1828/graph_c_api.h"
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+
+using specferry::rk1828::Graph;
+using specferry::rk1828::invoke_bridge;
+
+struct SpecFerryRk1828Graph {
+  Graph graph;
+};
+
+namespace {
+size_t fp16_row_bytes(const rknn3_tensor &tensor) {
+  const auto &attr = *tensor.attr;
+  const size_t bytes = static_cast<size_t>(attr.n_elems) * 2;
+  if (attr.dtype != RKNN3_TENSOR_FLOAT16 || attr.n_dims == 0 || attr.n_dims > RKNN3_MAX_DIMS ||
+      attr.shape[attr.n_dims - 1] != attr.n_elems || attr.n_stride == 0 ||
+      attr.n_stride > RKNN3_MAX_STRIDE_DIMS || attr.stride[attr.n_stride - 1] != 1 ||
+      bytes > attr.aligned_size || bytes > tensor.mem->size) {
+    return 0;
+  }
+  return bytes;
+}
+
+rknn3_tensor &checked_row(SpecFerryRk1828Port port, size_t bytes) {
+  auto &tensor = *static_cast<rknn3_tensor *>(port.binding);
+  if (bytes == 0 || bytes != fp16_row_bytes(tensor)) {
+    throw std::invalid_argument("Unexpected FP16 row size");
+  }
+  return tensor;
+}
+
+bool same_tensor_shape(const rknn3_tensor_attr &source, const rknn3_tensor_attr &target) {
+  return source.dtype == target.dtype && source.layout == target.layout &&
+         source.qnt_type == RKNN3_TENSOR_QNT_NONE && target.qnt_type == RKNN3_TENSOR_QNT_NONE &&
+         source.n_dims > 0 && source.n_dims <= RKNN3_MAX_DIMS && source.n_dims == target.n_dims &&
+         std::equal(source.shape, source.shape + source.n_dims, target.shape);
+}
+
+void copy_tensor(Graph &source, rknn3_tensor &output, Graph &target, rknn3_tensor &input,
+                 size_t bytes) {
+  source.sync(output, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+  std::memcpy(input.mem->virt_addr, output.mem->virt_addr, bytes);
+  target.sync(input, RKNN3_MEMORY_SYNC_TO_DEVICE);
+}
+
+bool is_compact(const rknn3_tensor_attr &attr, unsigned rank, rknn3_tensor_type dtype,
+                size_t element_bytes) {
+  if (rank == 0 || rank > RKNN3_MAX_DIMS || attr.dtype != dtype ||
+      attr.qnt_type != RKNN3_TENSOR_QNT_NONE || attr.n_dims != rank || attr.n_stride != rank) {
+    return false;
+  }
+  const size_t capacity = attr.aligned_size / element_bytes;
+  size_t elements = 1;
+  for (unsigned index = rank; index > 0; --index) {
+    const size_t extent = attr.shape[index - 1];
+    if (extent == 0 || attr.stride[index - 1] != elements || elements > capacity / extent) {
+      return false;
+    }
+    elements *= extent;
+  }
+  return elements == attr.n_elems;
+}
+
+rknn3_tensor &checked_fp16(SpecFerryRk1828Port port, size_t bytes) {
+  auto &tensor = *static_cast<rknn3_tensor *>(port.binding);
+  const auto &attr = *tensor.attr;
+  if (!is_compact(attr, attr.n_dims, RKNN3_TENSOR_FLOAT16, 2) ||
+      bytes != static_cast<size_t>(attr.n_elems) * 2) {
+    throw std::invalid_argument("Unexpected compact FP16 tensor size");
+  }
+  return tensor;
+}
+
+rknn3_tensor &checked_fp16_range(SpecFerryRk1828Port port, size_t offset, size_t bytes) {
+  auto &tensor = *static_cast<rknn3_tensor *>(port.binding);
+  const auto &attr = *tensor.attr;
+  const size_t limit =
+      std::min(static_cast<size_t>(attr.n_elems) * 2, static_cast<size_t>(tensor.mem->size));
+  if (!is_compact(attr, attr.n_dims, RKNN3_TENSOR_FLOAT16, 2) || offset % 2 || bytes % 2 ||
+      !bytes || offset > limit || bytes > limit - offset) {
+    throw std::invalid_argument("Invalid compact FP16 tensor range");
+  }
+  return tensor;
+}
+
+bool pack_recurrent_state(Graph &graph, rknn3_tensor &from, rknn3_tensor &to) {
+  const auto &source = *from.attr;
+  const auto &target = *to.attr;
+  if (source.layout != RKNN3_TENSOR_NCHW || target.layout != RKNN3_TENSOR_NC1HWC2 ||
+      !is_compact(source, 4, RKNN3_TENSOR_FLOAT32, sizeof(float)) ||
+      !is_compact(target, 5, RKNN3_TENSOR_FLOAT32, sizeof(float))) {
+    return false;
+  }
+  const size_t batches = source.shape[0];
+  const size_t channels = source.shape[1];
+  const size_t groups = target.shape[1];
+  const size_t lanes = target.shape[4];
+  if (target.shape[0] != batches || target.shape[2] != source.shape[2] ||
+      target.shape[3] != source.shape[3] || groups * lanes != channels) {
+    return false;
+  }
+  const size_t plane = static_cast<size_t>(source.shape[2]) * source.shape[3];
+  constexpr size_t bytes = sizeof(float);
+  graph.sync(from, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+  const auto *input = static_cast<const unsigned char *>(from.mem->virt_addr);
+  auto *output = static_cast<unsigned char *>(to.mem->virt_addr);
+  // NCHW keeps each channel contiguous. NC1HWC2 interleaves lanes of a channel group.
+  for (size_t group = 0; group < batches * groups; ++group) {
+    for (size_t pixel = 0; pixel < plane; ++pixel) {
+      for (size_t lane = 0; lane < lanes; ++lane) {
+        const size_t source_index = (group * lanes + lane) * plane + pixel;
+        const size_t target_index = (group * plane + pixel) * lanes + lane;
+        std::memcpy(output + target_index * bytes, input + source_index * bytes, bytes);
+      }
+    }
+  }
+  graph.sync(to, RKNN3_MEMORY_SYNC_TO_DEVICE);
+  return true;
+}
+} // namespace
+
+int specferry_rk1828_open(const char *device, const char *directory, unsigned inputs,
+                          unsigned outputs, unsigned first_core, SpecFerryRk1828Graph **graph,
+                          char *error) {
+  *graph = nullptr;
+  return invoke_bridge(error, [&] {
+    *graph = new SpecFerryRk1828Graph{Graph(device, directory, {inputs}, outputs, first_core)};
+  });
+}
+
+int specferry_rk1828_bind(SpecFerryRk1828Graph *handle, const char *name, int output,
+                          SpecFerryRk1828Port *port, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = output ? handle->graph.output(name) : handle->graph.input(name);
+    *port = {&tensor, fp16_row_bytes(tensor)};
+  });
+}
+
+int specferry_rk1828_write_row(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
+                               const void *source, size_t bytes, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = checked_row(port, bytes);
+    std::memcpy(tensor.mem->virt_addr, source, bytes);
+    handle->graph.sync(tensor, RKNN3_MEMORY_SYNC_TO_DEVICE);
+  });
+}
+
+int specferry_rk1828_run(SpecFerryRk1828Graph *handle, char *error) {
+  return invoke_bridge(error, [&] { handle->graph.run(); });
+}
+
+int specferry_rk1828_read_row(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
+                              void *destination, size_t bytes, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = checked_row(port, bytes);
+    handle->graph.sync(tensor, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    std::memcpy(destination, tensor.mem->virt_addr, bytes);
+  });
+}
+
+int specferry_rk1828_check_fp16_layout(SpecFerryRk1828Port port, int layout, const unsigned *shape,
+                                       unsigned rank, char *error) {
+  return invoke_bridge(error, [&] {
+    const auto &attr = *static_cast<rknn3_tensor *>(port.binding)->attr;
+    const bool matches =
+        (layout == SPECFERRY_RK1828_NCHW && attr.layout == RKNN3_TENSOR_NCHW) ||
+        (layout == SPECFERRY_RK1828_NC1HWC2 && attr.layout == RKNN3_TENSOR_NC1HWC2) ||
+        (layout == SPECFERRY_RK1828_UNDEFINED && attr.layout == RKNN3_TENSOR_UNDEFINED);
+    if (!matches || !is_compact(attr, rank, RKNN3_TENSOR_FLOAT16, 2) ||
+        !std::equal(shape, shape + rank, attr.shape)) {
+      throw std::invalid_argument("Unexpected compact FP16 tensor layout");
+    }
+  });
+}
+
+int specferry_rk1828_write_fp16(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
+                                const void *source, size_t bytes, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = checked_fp16(port, bytes);
+    std::memcpy(tensor.mem->virt_addr, source, bytes);
+    handle->graph.sync(tensor, RKNN3_MEMORY_SYNC_TO_DEVICE);
+  });
+}
+
+int specferry_rk1828_read_fp16(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
+                               void *destination, size_t bytes, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = checked_fp16(port, bytes);
+    handle->graph.sync(tensor, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    std::memcpy(destination, tensor.mem->virt_addr, bytes);
+  });
+}
+
+size_t specferry_rk1828_port_allocation_bytes(SpecFerryRk1828Port port) {
+  return static_cast<rknn3_tensor *>(port.binding)->mem->size;
+}
+
+int specferry_rk1828_write_fp16_range(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
+                                      size_t offset, const void *source, size_t bytes,
+                                      char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = checked_fp16_range(port, offset, bytes);
+    std::memcpy(static_cast<unsigned char *>(tensor.mem->virt_addr) + offset, source, bytes);
+    handle->graph.sync_range(tensor, RKNN3_MEMORY_SYNC_TO_DEVICE, offset, bytes);
+  });
+}
+
+int specferry_rk1828_read_fp16_range(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
+                                     size_t offset, void *destination, size_t bytes, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = checked_fp16_range(port, offset, bytes);
+    handle->graph.sync_range(tensor, RKNN3_MEMORY_SYNC_FROM_DEVICE, offset, bytes);
+    std::memcpy(destination, static_cast<const unsigned char *>(tensor.mem->virt_addr) + offset,
+                bytes);
+  });
+}
+
+int specferry_rk1828_transfer_row(SpecFerryRk1828Graph *source, SpecFerryRk1828Port output,
+                                  SpecFerryRk1828Graph *target, SpecFerryRk1828Port input,
+                                  char *error) {
+  return invoke_bridge(error, [&] {
+    const size_t bytes = output.fp16_row_bytes;
+    auto &from = checked_row(output, bytes);
+    auto &to = checked_row(input, bytes);
+    if (!same_tensor_shape(*from.attr, *to.attr)) {
+      throw std::invalid_argument("Incompatible RK1828 handoff tensor layouts");
+    }
+    copy_tensor(source->graph, from, target->graph, to, bytes);
+  });
+}
+
+int specferry_rk1828_zero_state(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port input,
+                                char *error) {
+  return invoke_bridge(error, [&] {
+    auto &tensor = *static_cast<rknn3_tensor *>(input.binding);
+    if (tensor.attr->qnt_type != RKNN3_TENSOR_QNT_NONE) {
+      throw std::invalid_argument("State initialization requires an unquantized input");
+    }
+    std::memset(tensor.mem->virt_addr, 0, tensor.attr->aligned_size);
+    handle->graph.sync(tensor, RKNN3_MEMORY_SYNC_TO_DEVICE);
+  });
+}
+
+int specferry_rk1828_commit_state(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port output,
+                                  SpecFerryRk1828Port input, char *error) {
+  return invoke_bridge(error, [&] {
+    auto &from = *static_cast<rknn3_tensor *>(output.binding);
+    auto &to = *static_cast<rknn3_tensor *>(input.binding);
+    const auto &source = *from.attr;
+    const auto &target = *to.attr;
+    if (pack_recurrent_state(handle->graph, from, to)) {
+      return;
+    }
+    if (!same_tensor_shape(source, target) || source.n_stride == 0 ||
+        source.n_stride > RKNN3_MAX_STRIDE_DIMS || source.n_stride != target.n_stride ||
+        !std::equal(source.stride, source.stride + source.n_stride, target.stride)) {
+      throw std::invalid_argument("Incompatible RK1828 state tensor layouts");
+    }
+    const size_t row_bytes = fp16_row_bytes(from);
+    if (row_bytes != 0 && row_bytes == fp16_row_bytes(to)) {
+      // The SDK may pad an output row more than its corresponding input.
+      copy_tensor(handle->graph, from, handle->graph, to, row_bytes);
+    } else if (source.aligned_size == target.aligned_size) {
+      copy_tensor(handle->graph, from, handle->graph, to, source.aligned_size);
+    } else {
+      throw std::invalid_argument("Incompatible RK1828 state tensor allocation sizes");
+    }
+  });
+}
+
+int specferry_rk1828_close(SpecFerryRk1828Graph *handle, char *error) {
+  const std::unique_ptr<SpecFerryRk1828Graph> graph(handle);
+  return invoke_bridge(error, [&] { graph->graph.close(); });
+}
