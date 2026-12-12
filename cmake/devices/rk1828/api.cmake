@@ -1,0 +1,8 @@
+find_path(RKNN3_INCLUDE_DIR rknn3_api.h REQUIRED)
+find_library(RKNN3_LIBRARY rknn3_api REQUIRED)
+add_library(rk1828_graph src/devices/rk1828/graph.cpp)
+target_compile_features(rk1828_graph PUBLIC cxx_std_17)
+target_include_directories(rk1828_graph PUBLIC src)
+target_include_directories(rk1828_graph SYSTEM PUBLIC ${RKNN3_INCLUDE_DIR})
+target_link_libraries(rk1828_graph PUBLIC ${RKNN3_LIBRARY})
+target_compile_options(rk1828_graph PRIVATE -Wall -Wextra -Wpedantic)

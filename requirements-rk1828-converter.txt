@@ -1,0 +1,2 @@
+# Optional RK1828 converter overlay for x86_64 Linux and CPython 3.12.
+rknn3-toolkit @ https://raw.githubusercontent.com/airockchip/rknn3-toolkit/v1.2.0/rknn3-toolkit/packages/rknn3_toolkit-1.2.0-cp312-cp312-manylinux2014_x86_64.whl
