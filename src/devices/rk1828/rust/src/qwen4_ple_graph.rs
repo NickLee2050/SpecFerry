@@ -85,6 +85,13 @@ impl<'graph> PleLayer<'graph> {
         Ok(())
     }
 
+    /// Read the tail graph's completed history before the next input write.
+    pub fn snapshot(&self) -> Result<Vec<u16>, String> {
+        let mut state = vec![0; PLE_STREAM_WIDTH * 9];
+        self.present.read(&mut state)?;
+        Ok(state)
+    }
+
     pub fn apply(&mut self, hidden: &mut [u8], ngram: &[u8]) -> Result<(), String> {
         if self.failed {
             return Err("Qwen4 PLE must reset after a failed step".into());

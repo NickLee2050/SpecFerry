@@ -1,5 +1,6 @@
 use crate::fp16::from_float;
 use crate::qwen4_ngram::{Bf16Table, NgramHistory};
+use crate::timing::Activity;
 
 pub const HIDDEN_BYTES: usize = 8192 * 2;
 pub const PLE_BYTES: usize = 2048 * 2;
@@ -52,6 +53,7 @@ impl<'weights> InputEncoder<'weights> {
     }
 
     pub fn write(&mut self, token: u32, hidden: &mut [u8], ple: &mut [u8]) -> Result<(), String> {
+        let _timer = Activity::Encoder.start();
         if self.failed {
             return Err("Qwen4 input history must reset after a failed lookup".into());
         }

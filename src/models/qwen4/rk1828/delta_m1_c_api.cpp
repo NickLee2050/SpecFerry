@@ -57,6 +57,21 @@ int specferry_qwen4_delta_restore(SpecFerryQwen4DeltaM1 *model, const float *con
   });
 }
 
+int specferry_qwen4_delta_snapshot(const SpecFerryQwen4DeltaM1 *model, float *convolution,
+                                   size_t convolution_count, float *recurrent,
+                                   size_t recurrent_count, char *error) {
+  return invoke_bridge(error, [&] {
+    if (!model || !convolution || !recurrent ||
+        convolution_count != model->state.convolution.size() ||
+        recurrent_count != model->state.recurrent.size()) {
+      throw std::invalid_argument("Invalid Qwen4 DeltaNet snapshot buffers");
+    }
+    const auto &state = model->state;
+    std::copy(state.convolution.begin(), state.convolution.end(), convolution);
+    std::copy(state.recurrent.begin(), state.recurrent.end(), recurrent);
+  });
+}
+
 int specferry_qwen4_delta_advance(SpecFerryQwen4DeltaM1 *model, const float *projection,
                                   size_t projection_count, float *output, size_t output_count,
                                   char *error) {

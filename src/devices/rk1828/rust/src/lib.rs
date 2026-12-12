@@ -10,3 +10,4 @@ pub mod qwen4_ngram;
 pub mod qwen4_output;
 pub mod qwen4_ple;
 pub mod qwen4_ple_graph;
+pub mod timing;

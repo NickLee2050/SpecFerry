@@ -18,6 +18,14 @@ extern "C" {
         recurrent_count: usize,
         error: *mut c_char,
     ) -> c_int;
+    fn specferry_qwen4_delta_snapshot(
+        model: *const c_void,
+        convolution: *mut f32,
+        convolution_count: usize,
+        recurrent: *mut f32,
+        recurrent_count: usize,
+        error: *mut c_char,
+    ) -> c_int;
     fn specferry_qwen4_delta_advance(
         model: *mut c_void,
         projection: *const f32,
@@ -63,6 +71,24 @@ impl DeltaM1 {
         })
     }
 
+    /// Copy all FP32 convolution taps and all 32 recurrent matrices for diagnostics.
+    pub fn snapshot(&self) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let mut convolution = vec![0.0; 8192 * 4];
+        let mut recurrent = vec![0.0; 32 * 128 * 128];
+        // The bridge checks both lengths and copies without retaining pointers.
+        call(|error| unsafe {
+            specferry_qwen4_delta_snapshot(
+                self.handle.as_ptr(),
+                convolution.as_mut_ptr(),
+                convolution.len(),
+                recurrent.as_mut_ptr(),
+                recurrent.len(),
+                error,
+            )
+        })?;
+        Ok((convolution, recurrent))
+    }
+
     /// Consume Q, K, V, output gate, A and B projections and write the result
     /// preceding the device output projection. The slices stay owned by Rust.
     pub fn advance(&mut self, projection: &[f32], output: &mut [f32]) -> Result<(), String> {
@@ -88,6 +114,20 @@ impl Drop for DeltaM1 {
 #[cfg(test)]
 mod tests {
     use super::DeltaM1;
+
+    #[test]
+    fn snapshot_preserves_state_bits_and_is_independent_of_reset() {
+        let mut delta = DeltaM1::new(&vec![0.0; 32960]).unwrap();
+        let (mut convolution, mut recurrent) = delta.snapshot().unwrap();
+        convolution[8191] = -0.0;
+        *recurrent.last_mut().unwrap() = 1.25;
+        delta.restore(&convolution, &recurrent).unwrap();
+        let (taps, state) = delta.snapshot().unwrap();
+        delta.reset();
+        assert_eq!(taps[8191].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(state, recurrent);
+        assert_eq!(delta.snapshot().unwrap().1.last(), Some(&0.0));
+    }
 
     #[test]
     fn rejects_incomplete_buffers_before_touching_state() {
