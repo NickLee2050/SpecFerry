@@ -1,11 +1,12 @@
 //! Keep all graph handles on the thread that opened them, through explicit release.
 use super::pipeline::Worker;
+use super::placement::{SharedCard, StagePlan};
 use super::stage::{Front, Head, Stage};
 use super::{
     asset, decoder_core, floats, open, Graph, InputAssets, LayerGraphs, Options, OutputHead,
     Package, PleLayer, Result, HIDDEN_BYTES, LAYERS, LOGIT_BYTES, PLE_BEFORE_LAYER, PLE_BYTES,
 };
-use std::ops::Range;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 pub(super) struct FrontGraphs {
@@ -78,11 +79,15 @@ struct Resident {
 }
 
 impl Resident {
-    fn load(package: &Package<'_>, root: &Path, range: Range<usize>) -> Result<Self> {
+    fn load(package: &Package<'_>, root: &Path, plan: &StagePlan) -> Result<Self> {
+        let range = &plan.range;
         let layers = range
             .clone()
             .map(|index| {
-                LayerGraphs::load(&package.layers[index], root, package.core_for_layer(index))
+                let core = plan
+                    .cores
+                    .map_or_else(|| package.core_for_layer(index), |cores| cores[index]);
+                LayerGraphs::load(&package.layers[index], root, core)
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -102,6 +107,7 @@ impl Resident {
         assets: &InputAssets,
         options: &Options<'_>,
         worker: &Worker<'_>,
+        card: Option<&SharedCard>,
     ) -> Result<()> {
         let mut layers = self
             .layers
@@ -130,6 +136,7 @@ impl Resident {
             head: head.as_mut(),
             next: &mut next,
             snapshots: options.diagnostics.snapshot.as_deref(),
+            card,
         })
     }
 
@@ -150,16 +157,25 @@ impl Resident {
 pub(super) fn run_worker(
     package: &Package<'_>,
     root: &Path,
-    range: Range<usize>,
+    plan: &StagePlan,
     assets: &InputAssets,
     options: &Options<'_>,
     worker: &Worker<'_>,
 ) -> Result<()> {
-    let resident = Resident::load(package, root, range)?;
-    let result = resident.serve(assets, options, worker);
+    let resident = Resident::load(package, root, plan)?;
+    let card = plan.shared.as_deref();
+    // A panic must not drop graph handles while the sibling is still executing.
+    // After unwinding we cancel the request and only use the resident for release.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        resident.serve(assets, options, worker, card)
+    }))
+    .unwrap_or_else(|_| Err("Worker panicked during execution".into()));
     if result.is_err() {
         worker.cancel();
     }
+    // On cancellation a sibling may still be in a graph call. Wait for that
+    // row only, never for the sibling's channel receive or thread exit.
+    let _exclusive = card.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
     let release = resident.close();
     match (result, release) {
         (Err(error), Err(release)) => Err(format!("{error}, release failed: {release}").into()),

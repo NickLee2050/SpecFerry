@@ -1,4 +1,4 @@
-//! One worker owns each card. The coordinator recycles a fixed number of
+//! One worker owns each stage. The coordinator recycles a fixed number of
 //! messages. No SDK graph, port or mutable state moves between threads.
 use super::diagnostics::Event;
 use super::stage::Stage;
@@ -235,7 +235,7 @@ impl Engine for Pipeline {
     }
 }
 
-/// Initialize one card at a time. Any failed worker drops its channel ends,
+/// Initialize one stage at a time. Any failed worker drops its channel ends,
 /// waking blocked neighbors. Drop both coordinator ends before joining.
 pub(super) fn with_workers(
     stages: usize,
@@ -245,7 +245,7 @@ pub(super) fn with_workers(
 ) -> Result<()> {
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
-        // At most one running message per card plus one waiting at each hop.
+        // At most one running message per stage plus one waiting at each hop.
         // All results can drain even while the coordinator is sending.
         let window = 2 * stages - 1;
         let (input, mut receiver) = sync_channel(1);
