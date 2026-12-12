@@ -279,6 +279,44 @@ overlaps successive prompt groups on the four cards using these same M1 graphs.
 See the [implementation and controlled measurements](rk1828-qwen4-pipeline-results.md)
 for host affinity, timeline interpretation and diagnostic commands.
 
+The experimental `--device-rows` option requires W8A16 M1 graphs and ranged KV.
+Within each decoder layer the projection reads the residual graph's uploaded
+hidden input. The residual graph reads the projection's injection scales directly.
+The attention core also consumes the projection output and passes its result
+directly to the residual graph before any KV input updates. These connections
+reuse FP16 rows within a card and core. Inter-layer handoffs, host recurrence
+and KV packing remain separate.
+
+Each invocation passes a temporary copy of the consumer input descriptors to
+`rknn3_run`. The producer retains ownership of its allocation. The bridge checks
+matching single-core placement, shape, strides and allocation capacity.
+Direction matters. Layer 0 has a 16 KiB logical hidden row, a 16 KiB projection input
+and a 256 KiB residual input allocation. Only the latter fits both contracts.
+The RKNN3 1.2.0 header does not guarantee cross-context reuse. Keep this option
+off by default and validate it again after SDK, model or placement changes.
+
+For the full W8A16 pipeline with `--prefill-pipeline 1`, the optional
+`--workers-per-card` switch assigns consecutive groups of decoder layers
+to separate workers on each card. Two workers get five layers and four
+cores each. Four workers get 2, 3, 3 and 2 layers respectively, with two
+cores each. Five workers get two layers each. PLE stays on core 1 and
+layer 9 stays on core 4. The output head runs after the last prompt row
+has reached the final worker. All three splits keep the same layer-to-card
+assignment, graph set and precision.
+
+The [placement module](../src/devices/rk1828/rust/src/qwen4_generate/placement.rs)
+maps each decoder layer to a core and splits the card's range into stages.
+The core grouping follows the worker count. For placement controls, use
+`--core-groups 2` with one worker, or `--core-groups 4` with two workers.
+Each split layout preserves the number of decoder layers per core. Only
+the two-group split also preserves the per-core count of each layer type.
+
+Each worker owns its graph handles and state for their full lifetime. A
+per-card lock permits concurrent rows and prevents graph release during a
+sibling's row. Channel operations are outside the lock. The first attempt
+with overlapping core sets failed during graph execution. The disjoint
+placement is specific to this 40-layer package with ten layers per card.
+
 The prepared W4A16 and W8A16 packages passed deployment SHA-256 verification on the
 board. Each assigns ten consecutive layers to a card. The W4A16 per-card weight
 files total 1.30, 1.26, 1.26 and 1.70 GB. The W8A16 totals are 2.33, 2.28, 2.29 and
