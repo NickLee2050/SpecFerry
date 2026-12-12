@@ -13,6 +13,7 @@ pub(super) struct Options<'a> {
     pub prefill: Option<&'a Path>,
     pub suffix: Option<&'a Path>,
     pub kv: KvMode,
+    pub device_rows: bool,
     pub diagnostics: Diagnostics,
     pub pipeline: Option<usize>,
     pub compare: bool,
@@ -37,6 +38,7 @@ impl<'a> Options<'a> {
             prefill: None,
             suffix: None,
             kv: KvMode::Full,
+            device_rows: false,
             diagnostics: Diagnostics::default(),
             pipeline: None,
             compare: false,
@@ -64,6 +66,7 @@ impl<'a> Options<'a> {
                     _ => return Err(USAGE.into()),
                 },
                 Some("--attention-kv") => config.kv = KvMode::parse(value()?)?,
+                Some("--device-rows") => config.device_rows = true,
                 Some("--prefill-m8") => config.prefill = Some(Path::new(value()?)),
                 Some("--prefill-post-m8") => config.suffix = Some(Path::new(value()?)),
                 Some("--prefill-pipeline") => config.pipeline = Some(number(value()?)?),
@@ -105,6 +108,9 @@ impl<'a> Options<'a> {
         if self.suffix.is_some() && self.prefill.is_none() {
             return Err("M8 prefill suffix requires the M8 projection and M1 gate bank".into());
         }
+        if self.device_rows && (self.kv != KvMode::Ranged || self.prefill.is_some()) {
+            return Err("Device rows require M1 graphs and ranged KV".into());
+        }
         if (self.prefix || self.compare) && (self.pipeline.is_none() || self.conversation.is_some())
         {
             return Err(
@@ -144,6 +150,8 @@ mod tests {
             "0 --prefill-pipeline 8 --attention-kv ranged",
             "16 --snapshot output",
             "16 --attention-kv ranged --attention-kv full",
+            "16 --device-rows",
+            "16 --device-rows --attention-kv ranged --prefill-m8 bank",
         ] {
             let args: Vec<_> = format!("manifest tokens {flags}")
                 .split_whitespace()

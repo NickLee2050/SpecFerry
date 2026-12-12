@@ -114,6 +114,7 @@ pub struct DeltaLayer<'graph> {
     post_residual: Port<'graph>,
     post_scales: Port<'graph>,
     post_output: Port<'graph>,
+    device_rows: bool,
     block: Option<BlockProjection<'graph>>,
     delta: DeltaM1,
     projection_bytes: Vec<u8>,
@@ -139,6 +140,7 @@ impl<'graph> DeltaLayer<'graph> {
             post_residual: post.bind("hidden", false, STREAM_WIDTH * 2)?,
             post_scales: post.bind("attn_scales", false, STREAMS * 2)?,
             post_output: post.bind("output", true, STREAM_WIDTH * 2)?,
+            device_rows: false,
             block: None,
             delta: DeltaM1::new(state_weights)?,
             projection_bytes: vec![0; PROJECTION_WIDTH * 2],
@@ -147,6 +149,11 @@ impl<'graph> DeltaLayer<'graph> {
             mixer: vec![0.0; MIXER_WIDTH],
             failed: false,
         })
+    }
+
+    pub fn with_device_rows(mut self, enabled: bool) -> Self {
+        self.device_rows = enabled;
+        self
     }
 
     pub fn with_prefill(
@@ -182,10 +189,17 @@ impl<'graph> DeltaLayer<'graph> {
             return Err("Unexpected Qwen4 hyper-connection row size".into());
         }
         self.failed = true;
-        self.pre_input.write_row(hidden)?;
-        self.pre
-            .run()
-            .map_err(|error| format!("DeltaNet projection graph: {error}"))?;
+        if self.device_rows {
+            // Some suffixes require 256 KiB for the same logical 16 KiB row.
+            // Borrow the larger suffix allocation, never the smaller projection.
+            self.pre
+                .run_with_shared_input(&self.post_residual, &self.pre_input, hidden)?;
+        } else {
+            self.pre_input.write_row(hidden)?;
+            self.pre
+                .run()
+                .map_err(|error| format!("DeltaNet projection graph: {error}"))?;
+        }
         self.pre_projection.read_row(&mut self.projection_bytes)?;
         let conversion_and_state = Activity::Delta.start();
         for (value, raw) in self
@@ -295,6 +309,12 @@ impl<'graph> DeltaLayer<'graph> {
     }
 
     fn finish(&self, hidden: &[u8], output: &mut [u8], block: bool) -> Result<(), String> {
+        if self.device_rows && !block {
+            self.post_mixer.write_row(&self.mixer_bytes)?;
+            self.post
+                .run_with_rows([(&self.pre_scales, &self.post_scales)])?;
+            return self.post_output.read_row(output);
+        }
         let scales = if block {
             // The original M1 gate preserves injection values at sigmoid saturation.
             let block = self

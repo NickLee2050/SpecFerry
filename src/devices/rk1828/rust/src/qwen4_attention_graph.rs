@@ -64,6 +64,11 @@ pub struct KvProfile {
     pub append: Duration,
 }
 
+enum AttentionInput<'a, 'graph> {
+    Host(&'a [u8]),
+    Device(&'a Port<'graph>),
+}
+
 /// Fixed-shape, causal C128 attention used at the short-context Qwen4 milestone.
 pub struct AttentionStep<'graph> {
     graph: &'graph Graph,
@@ -228,11 +233,30 @@ impl<'graph> AttentionStep<'graph> {
         if output.len() != ATTENTION_BYTES {
             return Err("Unexpected Qwen4 attention output width".into());
         }
+        self.execute(
+            AttentionInput::Host(hidden),
+            cos,
+            sin,
+            capture,
+            |attention| attention.read_row(output),
+        )
+    }
+
+    fn execute(
+        &mut self,
+        hidden: AttentionInput<'_, 'graph>,
+        cos: &[u8],
+        sin: &[u8],
+        capture: bool,
+        consume: impl FnOnce(&Port<'graph>) -> Result<(), String>,
+    ) -> Result<Duration, String> {
         self.initialize()?;
         let position = self.cache.occupied();
         let (keys, values, mask) = self.cache.inputs()?;
         self.failed = true;
-        self.hidden.write_row(hidden)?;
+        if let AttentionInput::Host(bytes) = hidden {
+            self.hidden.write_row(bytes)?;
+        }
         self.cos.write_row(cos)?;
         self.sin.write_row(sin)?;
         if self.mode == KvMode::Full {
@@ -247,11 +271,15 @@ impl<'graph> AttentionStep<'graph> {
         self.mask.write(mask)?;
 
         let start = Instant::now();
-        self.graph.run()?;
+        match hidden {
+            AttentionInput::Host(_) => self.graph.run()?,
+            AttentionInput::Device(port) => self.graph.run_with_rows([(port, &self.hidden)])?,
+        }
         let elapsed = start.elapsed();
 
         self.read_present()?;
-        self.attention.read_row(output)?;
+        // Consume the result before KV writes invalidate the core's outputs.
+        consume(&self.attention)?;
         let start = self.profile.as_ref().map(|_| Instant::now());
         self.cache.append(&self.keys, &self.values)?;
         if let (Some(profile), Some(start)) = (&mut self.profile, start) {
@@ -308,6 +336,7 @@ pub struct AttentionLayer<'graph> {
     post_scales: Port<'graph>,
     output: Port<'graph>,
     step: AttentionStep<'graph>,
+    device_rows: bool,
     mixed_bytes: Vec<u8>,
     attention_bytes: Vec<u8>,
     failed: bool,
@@ -339,10 +368,16 @@ impl<'graph> AttentionLayer<'graph> {
             post_scales: post.bind("attn_scales", false, SCALES_BYTES)?,
             output: post.bind("output", true, STREAM_BYTES)?,
             step: AttentionStep::with_mode(core, mode)?,
+            device_rows: false,
             mixed_bytes: vec![0; ATTENTION_BYTES],
             attention_bytes: vec![0; ATTENTION_BYTES],
             failed: false,
         })
+    }
+
+    pub fn with_device_rows(mut self, enabled: bool) -> Self {
+        self.device_rows = enabled;
+        self
     }
 
     pub fn reset(&mut self) {
@@ -400,20 +435,37 @@ impl<'graph> AttentionLayer<'graph> {
             return Err("Unexpected Qwen4 hyper-connection row size".into());
         }
         self.failed = true;
-        self.pre_hidden.write_row(hidden)?;
-        self.pre.run()?;
-        self.mixed.read_row(&mut self.mixed_bytes)?;
-        self.step.run_step(
-            &self.mixed_bytes,
-            cos,
-            sin,
-            &mut self.attention_bytes,
-            capture,
-        )?;
-        self.post_attention.write_row(&self.attention_bytes)?;
-        self.post_hidden.write_row(hidden)?;
-        self.pre_scales.transfer_to(&self.post_scales)?;
-        self.post.run()?;
+        if self.device_rows {
+            self.pre
+                .run_with_shared_input(&self.post_hidden, &self.pre_hidden, hidden)?;
+            self.step.execute(
+                AttentionInput::Device(&self.mixed),
+                cos,
+                sin,
+                capture,
+                |attention| {
+                    self.post.run_with_rows([
+                        (attention, &self.post_attention),
+                        (&self.pre_scales, &self.post_scales),
+                    ])
+                },
+            )?;
+        } else {
+            self.pre_hidden.write_row(hidden)?;
+            self.pre.run()?;
+            self.mixed.read_row(&mut self.mixed_bytes)?;
+            self.step.run_step(
+                &self.mixed_bytes,
+                cos,
+                sin,
+                &mut self.attention_bytes,
+                capture,
+            )?;
+            self.post_attention.write_row(&self.attention_bytes)?;
+            self.post_hidden.write_row(hidden)?;
+            self.pre_scales.transfer_to(&self.post_scales)?;
+            self.post.run()?;
+        }
         self.output.read_row(output)?;
         self.failed = false;
         Ok(())

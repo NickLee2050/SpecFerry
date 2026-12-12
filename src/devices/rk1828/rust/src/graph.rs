@@ -13,6 +13,13 @@ struct Binding {
     fp16_row_bytes: usize,
 }
 
+#[repr(C)]
+struct RowLink {
+    source: *mut c_void,
+    from: Binding,
+    to: Binding,
+}
+
 #[repr(i32)]
 pub enum TensorLayout {
     Nchw,
@@ -45,6 +52,12 @@ extern "C" {
         error: *mut c_char,
     ) -> c_int;
     fn specferry_rk1828_run(graph: *mut c_void, error: *mut c_char) -> c_int;
+    fn specferry_rk1828_run_with_rows(
+        target: *mut c_void,
+        links: *const RowLink,
+        count: usize,
+        error: *mut c_char,
+    ) -> c_int;
     fn specferry_rk1828_read_row(
         graph: *mut c_void,
         port: Binding,
@@ -222,9 +235,55 @@ impl Graph {
     }
 
     pub fn run(&self) -> Result<(), String> {
+        self.execute::<0>([])
+    }
+
+    /// Use the owning graph's input for both calls. Upload it here so a temporary
+    /// alias from a previous run can never be mistaken for the current row.
+    pub(crate) fn run_with_shared_input(
+        &self,
+        owner: &Port<'_>,
+        target: &Port<'_>,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        owner.write_row(bytes)?;
+        self.execute([(owner, target)])
+    }
+
+    /// Borrow only outputs from completed producers.
+    pub(crate) fn run_with_rows<const N: usize>(
+        &self,
+        rows: [(&Port<'_>, &Port<'_>); N],
+    ) -> Result<(), String> {
+        for (source, _) in rows {
+            if !source.output || !source.graph.output_ready.get() {
+                return Err("Expected a completed producer output".into());
+            }
+        }
+        self.execute(rows)
+    }
+
+    fn execute<const N: usize>(&self, rows: [(&Port<'_>, &Port<'_>); N]) -> Result<(), String> {
         self.output_ready.set(false);
+        for (_, target) in rows {
+            if target.output || !ptr::eq(self, target.graph) {
+                return Err("Expected a borrowed input of this graph".into());
+            }
+        }
         let _timer = Activity::Graph.start();
-        call(|error| unsafe { specferry_rk1828_run(self.handle(), error) })?;
+        if N == 0 {
+            call(|error| unsafe { specferry_rk1828_run(self.handle(), error) })?;
+        } else {
+            let links = rows.map(|(source, target)| RowLink {
+                source: source.graph.handle(),
+                from: source.binding,
+                to: target.binding,
+            });
+            // All ports, graphs and backing allocations outlive the native call.
+            call(|error| unsafe {
+                specferry_rk1828_run_with_rows(self.handle(), links.as_ptr(), N, error)
+            })?;
+        }
         self.output_ready.set(true);
         Ok(())
     }
