@@ -1,0 +1,31 @@
+[package]
+name = "specferry-rk1828"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+default-run = "specferry_rk1828_qwen4_generate"
+
+[[bin]]
+name = "specferry_rk1828_qwen4_generate"
+path = "src/qwen4_generate.rs"
+
+[[bin]]
+name = "specferry_rk1828_projection"
+path = "probes/projection.rs"
+
+[[bin]]
+name = "specferry_rk1828_pipeline"
+path = "probes/graph_replay.rs"
+
+[[bin]]
+name = "specferry_rk1828_attention"
+path = "probes/attention.rs"
+
+[[bin]]
+name = "specferry_rk1828_delta"
+path = "probes/delta.rs"
+
+[[bin]]
+name = "specferry_rk1828_output"
+path = "probes/output.rs"

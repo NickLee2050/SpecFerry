@@ -25,3 +25,41 @@ add_library(rk1828_qwen4_delta src/models/qwen4/rk1828/delta_m1.cpp)
 target_compile_features(rk1828_qwen4_delta PUBLIC cxx_std_17)
 target_include_directories(rk1828_qwen4_delta PUBLIC src)
 target_compile_options(rk1828_qwen4_delta PRIVATE -Wall -Wextra -Wpedantic)
+
+option(SPECFERRY_BUILD_RK1828_RUST "Build the Rust RK1828 runners" OFF)
+if(SPECFERRY_BUILD_RK1828_RUST)
+  find_program(SPECFERRY_CARGO cargo REQUIRED)
+  find_program(SPECFERRY_RUSTC rustc REQUIRED)
+  set_target_properties(rk1828_graph rk1828_qwen4_delta PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  add_library(specferry_rk1828_bridge SHARED src/devices/rk1828/graph_c_api.cpp
+             src/models/qwen4/rk1828/delta_m1_c_api.cpp)
+  target_link_libraries(specferry_rk1828_bridge PRIVATE rk1828_graph rk1828_qwen4_delta)
+  target_compile_options(specferry_rk1828_bridge PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(specferry_rk1828_bridge PROPERTIES
+                        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+  set(rk1828_rust_manifest "${CMAKE_SOURCE_DIR}/src/devices/rk1828/rust/Cargo.toml")
+  set(rk1828_cargo_target "${CMAKE_BINARY_DIR}/cargo")
+  function(specferry_rk1828_runner runner)
+    add_custom_target(${runner} ${ARGN}
+      COMMAND "${CMAKE_COMMAND}" -E env
+              "RUSTC=${SPECFERRY_RUSTC}"
+              "SPECFERRY_RK1828_BRIDGE_DIR=$<TARGET_FILE_DIR:specferry_rk1828_bridge>"
+              "${SPECFERRY_CARGO}" build --offline --locked --release --bin "${runner}"
+              --manifest-path "${rk1828_rust_manifest}" --target-dir "${rk1828_cargo_target}"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+              "${rk1828_cargo_target}/release/${runner}" "${CMAKE_BINARY_DIR}/bin"
+      BYPRODUCTS "${CMAKE_BINARY_DIR}/bin/${runner}"
+      DEPENDS specferry_rk1828_bridge
+      USES_TERMINAL VERBATIM)
+  endfunction()
+
+  # Keep the aggregate target for full diagnostic builds. Normal builds need only generation.
+  specferry_rk1828_runner(specferry_rk1828_qwen4_generate ALL)
+  set(rk1828_probes specferry_rk1828_projection specferry_rk1828_pipeline
+      specferry_rk1828_attention specferry_rk1828_delta specferry_rk1828_output)
+  foreach(runner IN LISTS rk1828_probes)
+    specferry_rk1828_runner(${runner})
+  endforeach()
+  add_custom_target(specferry_rk1828_rust DEPENDS specferry_rk1828_qwen4_generate ${rk1828_probes})
+endif()

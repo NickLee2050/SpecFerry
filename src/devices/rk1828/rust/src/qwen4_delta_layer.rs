@@ -1,0 +1,311 @@
+use crate::fp16::{from_float, to_float};
+use crate::graph::{Fp16Tensor, Graph, Port, TensorLayout};
+use crate::qwen4_delta::DeltaM1;
+
+const STREAM_WIDTH: usize = 8192;
+const PROJECTION_WIDTH: usize = 12352;
+const MIXER_WIDTH: usize = 4096;
+const STREAMS: usize = 4;
+pub const PREFILL_ROWS: usize = 8;
+
+fn bind_block<'graph>(
+    graph: &'graph Graph,
+    name: &str,
+    output: bool,
+    width: usize,
+) -> Result<Fp16Tensor<'graph>, String> {
+    graph.bind_fp16_tensor(
+        name,
+        output,
+        TensorLayout::Undefined,
+        &[1, PREFILL_ROWS as u32, width as u32],
+    )
+}
+
+struct BlockSuffix<'graph> {
+    graph: &'graph Graph,
+    mixer: Fp16Tensor<'graph>,
+    residual: Fp16Tensor<'graph>,
+    scales: Fp16Tensor<'graph>,
+    output: Fp16Tensor<'graph>,
+    mixed: Vec<u16>,
+    injection: [u16; PREFILL_ROWS * STREAMS],
+    result: Vec<u16>,
+}
+
+impl<'graph> BlockSuffix<'graph> {
+    fn new(graph: &'graph Graph) -> Result<Self, String> {
+        Ok(Self {
+            graph,
+            mixer: bind_block(graph, "delta", false, MIXER_WIDTH)?,
+            residual: bind_block(graph, "hidden", false, STREAM_WIDTH)?,
+            scales: bind_block(graph, "attn_scales", false, STREAMS)?,
+            output: bind_block(graph, "output", true, STREAM_WIDTH)?,
+            mixed: vec![0; PREFILL_ROWS * MIXER_WIDTH],
+            injection: [0; PREFILL_ROWS * STREAMS],
+            result: vec![0; PREFILL_ROWS * STREAM_WIDTH],
+        })
+    }
+
+    fn run(&mut self, hidden: &[u16], output: &mut [u8]) -> Result<(), String> {
+        self.mixer.write(&self.mixed)?;
+        self.residual.write(hidden)?;
+        self.scales.write(&self.injection)?;
+        self.graph.run()?;
+        self.output.read(&mut self.result)?;
+        for (bytes, value) in output.chunks_exact_mut(2).zip(&self.result) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+struct BlockProjection<'graph> {
+    graph: &'graph Graph,
+    input: Fp16Tensor<'graph>,
+    output: Fp16Tensor<'graph>,
+    gate: &'graph Graph,
+    gate_input: Port<'graph>,
+    gate_output: Port<'graph>,
+    inputs: Vec<u16>,
+    projections: Vec<u16>,
+    suffix: Option<BlockSuffix<'graph>>,
+}
+
+impl<'graph> BlockProjection<'graph> {
+    fn new(
+        graph: &'graph Graph,
+        gate: &'graph Graph,
+        suffix: Option<&'graph Graph>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            graph,
+            input: bind_block(graph, "hidden", false, STREAM_WIDTH)?,
+            output: bind_block(graph, "projection", true, PROJECTION_WIDTH)?,
+            gate,
+            gate_input: gate.bind("hidden", false, STREAM_WIDTH * 2)?,
+            gate_output: gate.bind("attn_scales", true, STREAMS * 2)?,
+            inputs: vec![0; PREFILL_ROWS * STREAM_WIDTH],
+            projections: vec![0; PREFILL_ROWS * PROJECTION_WIDTH],
+            suffix: suffix.map(BlockSuffix::new).transpose()?,
+        })
+    }
+
+    fn run(&mut self, hidden: &[u8]) -> Result<(), String> {
+        for (word, bytes) in self.inputs.iter_mut().zip(hidden.chunks_exact(2)) {
+            *word = u16::from_le_bytes([bytes[0], bytes[1]]);
+        }
+        self.input.write(&self.inputs)?;
+        self.graph.run()?;
+        self.output.read(&mut self.projections)
+    }
+}
+
+/// One hybrid Qwen4 decoder layer. Device graphs hold all projection weights.
+/// The host owns the recurrent state and uses the FP32 update between graphs.
+pub struct DeltaLayer<'graph> {
+    pre: &'graph Graph,
+    post: &'graph Graph,
+    pre_input: Port<'graph>,
+    pre_projection: Port<'graph>,
+    pre_scales: Port<'graph>,
+    post_mixer: Port<'graph>,
+    post_residual: Port<'graph>,
+    post_scales: Port<'graph>,
+    post_output: Port<'graph>,
+    block: Option<BlockProjection<'graph>>,
+    delta: DeltaM1,
+    projection_bytes: Vec<u8>,
+    projection: Vec<f32>,
+    mixer_bytes: Vec<u8>,
+    mixer: Vec<f32>,
+    failed: bool,
+}
+
+impl<'graph> DeltaLayer<'graph> {
+    pub fn new(
+        pre: &'graph Graph,
+        post: &'graph Graph,
+        state_weights: &[f32],
+    ) -> Result<Self, String> {
+        Ok(Self {
+            pre,
+            post,
+            pre_input: pre.bind("hidden", false, STREAM_WIDTH * 2)?,
+            pre_projection: pre.bind("projection", true, PROJECTION_WIDTH * 2)?,
+            pre_scales: pre.bind("attn_scales", true, STREAMS * 2)?,
+            post_mixer: post.bind("delta", false, MIXER_WIDTH * 2)?,
+            post_residual: post.bind("hidden", false, STREAM_WIDTH * 2)?,
+            post_scales: post.bind("attn_scales", false, STREAMS * 2)?,
+            post_output: post.bind("output", true, STREAM_WIDTH * 2)?,
+            block: None,
+            delta: DeltaM1::new(state_weights)?,
+            projection_bytes: vec![0; PROJECTION_WIDTH * 2],
+            projection: vec![0.0; PROJECTION_WIDTH],
+            mixer_bytes: vec![0; MIXER_WIDTH * 2],
+            mixer: vec![0.0; MIXER_WIDTH],
+            failed: false,
+        })
+    }
+
+    pub fn with_prefill(
+        mut self,
+        projection: &'graph Graph,
+        gate: &'graph Graph,
+        suffix: Option<&'graph Graph>,
+    ) -> Result<Self, String> {
+        self.block = Some(BlockProjection::new(projection, gate, suffix)?);
+        Ok(self)
+    }
+
+    pub fn reset(&mut self) {
+        self.delta.reset();
+        self.failed = false;
+    }
+
+    pub fn restore(&mut self, convolution: &[f32], recurrent: &[f32]) -> Result<(), String> {
+        self.delta.restore(convolution, recurrent)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn run(&mut self, hidden: &[u8], output: &mut [u8]) -> Result<(), String> {
+        if self.failed {
+            return Err("Qwen4 layer must reset or restore state after a failed step".into());
+        }
+        if hidden.len() != STREAM_WIDTH * 2 || output.len() != STREAM_WIDTH * 2 {
+            return Err("Unexpected Qwen4 hyper-connection row size".into());
+        }
+        self.failed = true;
+        self.pre_input.write_row(hidden)?;
+        self.pre
+            .run()
+            .map_err(|error| format!("DeltaNet projection graph: {error}"))?;
+        self.pre_projection.read_row(&mut self.projection_bytes)?;
+        for (value, raw) in self
+            .projection
+            .iter_mut()
+            .zip(self.projection_bytes.chunks_exact(2))
+        {
+            *value = to_float(u16::from_le_bytes([raw[0], raw[1]]));
+        }
+        self.advance()?;
+        self.finish(hidden, output, false)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn run_block(&mut self, hidden: &[u8], output: &mut [u8]) -> Result<(), String> {
+        if self.failed {
+            return Err("Qwen4 layer must reset or restore state after a failed block".into());
+        }
+        let row_bytes = STREAM_WIDTH * 2;
+        if hidden.len() != PREFILL_ROWS * row_bytes || output.len() != hidden.len() {
+            return Err("Unexpected Qwen4 DeltaNet prefill block size".into());
+        }
+        let block = self
+            .block
+            .as_mut()
+            .ok_or("Missing DeltaNet prefill graphs")?;
+        self.failed = true;
+        block.run(hidden)?;
+        if block.suffix.is_some() {
+            self.run_block_suffix(hidden, output)?;
+            self.failed = false;
+            return Ok(());
+        }
+        for (index, (input, output)) in hidden
+            .chunks_exact(row_bytes)
+            .zip(output.chunks_exact_mut(row_bytes))
+            .enumerate()
+        {
+            let block = self
+                .block
+                .as_ref()
+                .expect("prefill graphs already validated");
+            let start = index * PROJECTION_WIDTH;
+            for (value, &word) in self
+                .projection
+                .iter_mut()
+                .zip(&block.projections[start..start + PROJECTION_WIDTH])
+            {
+                *value = to_float(word);
+            }
+            self.advance()?;
+            self.finish(input, output, true)?;
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    fn run_block_suffix(&mut self, hidden: &[u8], output: &mut [u8]) -> Result<(), String> {
+        let block = self
+            .block
+            .as_mut()
+            .expect("prefill graphs already validated");
+        let suffix = block
+            .suffix
+            .as_mut()
+            .expect("block suffix already validated");
+        for (index, row) in hidden.chunks_exact(STREAM_WIDTH * 2).enumerate() {
+            let projection = index * PROJECTION_WIDTH;
+            for (value, &word) in self
+                .projection
+                .iter_mut()
+                .zip(&block.projections[projection..projection + PROJECTION_WIDTH])
+            {
+                *value = to_float(word);
+            }
+            self.delta.advance(&self.projection, &mut self.mixer)?;
+            let mixer = index * MIXER_WIDTH;
+            for (word, &value) in suffix.mixed[mixer..mixer + MIXER_WIDTH]
+                .iter_mut()
+                .zip(&self.mixer)
+            {
+                *word = from_float(value);
+            }
+            block.gate_input.write_row(row)?;
+            block.gate.run()?;
+            let mut gate_bytes = [0; STREAMS * 2];
+            block.gate_output.read_row(&mut gate_bytes)?;
+            let start = index * STREAMS;
+            for (word, bytes) in suffix.injection[start..start + STREAMS]
+                .iter_mut()
+                .zip(gate_bytes.chunks_exact(2))
+            {
+                *word = u16::from_le_bytes([bytes[0], bytes[1]]);
+            }
+        }
+        suffix.run(&block.inputs, output)
+    }
+
+    fn advance(&mut self) -> Result<(), String> {
+        self.delta.advance(&self.projection, &mut self.mixer)?;
+        for (bytes, &value) in self.mixer_bytes.chunks_exact_mut(2).zip(&self.mixer) {
+            bytes.copy_from_slice(&from_float(value).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn finish(&self, hidden: &[u8], output: &mut [u8], block: bool) -> Result<(), String> {
+        let scales = if block {
+            // The original M1 gate preserves injection values at sigmoid saturation.
+            let block = self
+                .block
+                .as_ref()
+                .expect("prefill graphs already validated");
+            block.gate_input.write_row(hidden)?;
+            block.gate.run()?;
+            &block.gate_output
+        } else {
+            &self.pre_scales
+        };
+        self.post_mixer.write_row(&self.mixer_bytes)?;
+        self.post_residual.write_row(hidden)?;
+        scales.transfer_to(&self.post_scales)?;
+        self.post
+            .run()
+            .map_err(|error| format!("DeltaNet residual and MoE graph: {error}"))?;
+        self.post_output.read_row(output)
+    }
+}
