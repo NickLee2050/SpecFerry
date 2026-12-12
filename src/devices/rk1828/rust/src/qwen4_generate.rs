@@ -1,3 +1,17 @@
+#[path = "qwen4_generate/diagnostics.rs"]
+mod diagnostics;
+#[path = "qwen4_generate/options.rs"]
+mod options;
+#[path = "qwen4_generate/pipeline.rs"]
+mod pipeline;
+#[path = "qwen4_generate/resident.rs"]
+mod resident;
+#[path = "qwen4_generate/stage.rs"]
+mod stage;
+
+use diagnostics::Event;
+use options::Options;
+use resident::{FrontGraphs, HeadGraphs};
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::qwen4_attention_graph::{AttentionLayer, KvMode, CAPACITY, ROTARY_BYTES};
 use specferry_rk1828::qwen4_delta_layer::{DeltaLayer, PREFILL_ROWS};
@@ -5,17 +19,25 @@ use specferry_rk1828::qwen4_inputs::{InputEncoder, HIDDEN_BYTES, PLE_BYTES};
 use specferry_rk1828::qwen4_ngram::{Bf16Table, NgramHistory};
 use specferry_rk1828::qwen4_output::{OutputHead, LOGIT_BYTES};
 use specferry_rk1828::qwen4_ple_graph::PleLayer;
+use stage::{reset_layers, Front, Head, Stage};
 use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::ops::Range;
 use std::path::{Component, Path};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: specferry_rk1828_qwen4_generate PACKAGE.tsv INPUT_IDS.txt MAX_NEW_TOKENS [REPEATS] [--conversation replay|retain|compare] [--prefill-m8 DIRECTORY [--prefill-post-m8 DIRECTORY]] [--attention-kv full|ranged]
+  [--prefill-pipeline ROWS [--compare-pipeline] [--prefix-only]]
+  [--trace-request REPEAT NEW_DIR | --snapshot NEW_DIR]
+Pipeline uses W8A16 M1 graphs and ranged KV. ROWS is the number of ordered positions per message.
+Compare runs one message in flight, overlapped, then one in flight with the same resident workers.
+Prefix replay uses the first two stages and requires MAX_NEW_TOKENS=0.
+Tracing records one repeat per arm. Snapshots require a single diagnostic request.
 In conversation mode each nonempty input line provides the token IDs to append for one turn.";
 const LAYERS: usize = 40;
 const CARDS: usize = 4;
@@ -61,6 +83,19 @@ struct Package<'manifest> {
 }
 
 impl<'manifest> Package<'manifest> {
+    fn ranges(&self) -> Vec<Range<usize>> {
+        let mut ranges = Vec::with_capacity(CARDS);
+        let mut first = 0;
+        for index in 1..self.layers.len() {
+            if self.layers[index].card() != self.layers[first].card() {
+                ranges.push(first..index);
+                first = index;
+            }
+        }
+        ranges.push(first..self.layers.len());
+        ranges
+    }
+
     fn core_for_layer(&self, index: usize) -> u32 {
         // The W8 MoE suffix at layer 9 fails when sharing core 1 with PLE on
         // the first stage. Core 4 passed with identical weights and input.
@@ -423,18 +458,39 @@ impl InputAssets {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Prefill,
+    Decode,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Batch {
+    position: usize,
+    rows: usize,
+    phase: Phase,
+    last: bool,
+    trace: bool,
+    queued: Option<Instant>,
+}
+
+trait Engine {
+    fn reset(&mut self) -> Result<()>;
+    fn forward(&mut self, tokens: &[u32], batch: Batch) -> Result<Option<u32>>;
+    fn take_events(&mut self) -> Result<Vec<Event>>;
+}
+
 struct Request<'weights, 'graph> {
     assets: &'weights InputAssets,
-    encoder: InputEncoder<'weights>,
+    front: Front<'weights, 'graph>,
     layers: Vec<Decoder<'graph>>,
-    ple: PleLayer<'graph>,
-    output: OutputHead<'graph>,
+    ranges: Vec<Range<usize>>,
+    head: Head<'graph>,
     hidden: Vec<u8>,
     next: Vec<u8>,
-    ngram: Vec<u8>,
-    logits: Vec<u8>,
     prefill: Option<PrefillBlock>,
-    history: Option<Vec<u32>>,
+    snapshots: Option<&'weights Path>,
+    events: Vec<Event>,
 }
 
 struct Generation {
@@ -484,41 +540,25 @@ impl PrefillBlock {
 }
 
 impl Request<'_, '_> {
-    fn reset(&mut self) -> Result<()> {
-        self.history = None;
-        self.encoder.reset();
-        self.ple.reset()?;
-        for (index, layer) in self.layers.iter_mut().enumerate() {
-            match layer {
-                Decoder::Delta(layer) => layer.reset(),
-                Decoder::Attention(layer) => {
-                    layer.reset();
-                    layer.initialize_kv().map_err(|error| {
-                        format!("Initialize attention KV for decoder layer {index}: {error}")
-                    })?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn consume(&mut self, token: u32, position: usize) -> Result<()> {
-        self.encoder
-            .write(token, &mut self.hidden, &mut self.ngram)?;
-        let (cos, sin) = self.assets.rotary(position);
-        for (index, layer) in self.layers.iter_mut().enumerate() {
-            if index == PLE_BEFORE_LAYER {
-                self.ple.apply(&mut self.hidden, &self.ngram)?;
-            }
-            let result = match layer {
-                Decoder::Delta(layer) => layer.run(&self.hidden, &mut self.next),
-                Decoder::Attention(layer) => layer.run(&self.hidden, cos, sin, &mut self.next),
+    fn consume(&mut self, token: u32, batch: Batch) -> Result<Option<u32>> {
+        let mut prediction = None;
+        for (index, range) in self.ranges.iter().enumerate() {
+            let mut stage = Stage {
+                assets: self.assets,
+                first: range.start,
+                layers: &mut self.layers[range.clone()],
+                front: Some(&mut self.front),
+                head: (range.end == LAYERS).then_some(&mut self.head),
+                next: &mut self.next,
+                snapshots: self.snapshots,
             };
-            result
-                .map_err(|error| format!("Decoder layer {index}, position {position}: {error}"))?;
-            std::mem::swap(&mut self.hidden, &mut self.next);
+            let (result, event) = Event::measure(index, batch, || {
+                stage.run_row(Some(token), batch.position, &mut self.hidden, batch.last)
+            });
+            prediction = result?;
+            self.events.extend(event);
         }
-        Ok(())
+        Ok(prediction)
     }
 
     fn consume_block(&mut self, tokens: &[u32], position: usize) -> Result<()> {
@@ -531,7 +571,7 @@ impl Request<'_, '_> {
             .zip(block.hidden.chunks_exact_mut(HIDDEN_BYTES))
             .zip(block.ngram.chunks_exact_mut(PLE_BYTES))
         {
-            self.encoder.write(token, hidden, ngram)?;
+            self.front.encoder.write(token, hidden, ngram)?;
         }
         for (index, layer) in self.layers.iter_mut().enumerate() {
             if index == PLE_BEFORE_LAYER {
@@ -541,7 +581,7 @@ impl Request<'_, '_> {
                     .chunks_exact_mut(HIDDEN_BYTES)
                     .zip(block.ngram.chunks_exact(PLE_BYTES))
                 {
-                    self.ple.apply(hidden, ngram)?;
+                    self.front.ple.apply(hidden, ngram)?;
                 }
             }
             match layer {
@@ -574,62 +614,112 @@ impl Request<'_, '_> {
             .copy_from_slice(&block.hidden[(PREFILL_ROWS - 1) * HIDDEN_BYTES..]);
         Ok(())
     }
+}
+impl Engine for Request<'_, '_> {
+    fn reset(&mut self) -> Result<()> {
+        self.front.encoder.reset();
+        self.front.ple.reset()?;
+        reset_layers(0, &mut self.layers)
+    }
 
-    fn generate(&mut self, prompt: &[u32], count: usize, retain: bool) -> Result<Generation> {
-        validate_request(prompt, count)?;
-        let reused = if retain {
-            retained_positions(self.history.as_deref(), prompt)?
-        } else {
-            0
-        };
-        self.history = None;
-        let last = prompt.len() - 1;
-        let mut ids = Vec::with_capacity(count);
-        let start = Instant::now();
-        let mut position = reused;
+    fn forward(&mut self, tokens: &[u32], batch: Batch) -> Result<Option<u32>> {
+        let mut position = batch.position;
+        let mut tail = tokens;
         if self.prefill.is_some() {
-            let mut blocks = prompt[position..].chunks_exact(PREFILL_ROWS);
+            let mut blocks = tokens.chunks_exact(PREFILL_ROWS);
             for block in blocks.by_ref() {
                 self.consume_block(block, position)?;
                 position += PREFILL_ROWS;
             }
+            tail = blocks.remainder();
+            if tail.is_empty() {
+                return self.head.predict(&self.hidden, None).map(Some);
+            }
         }
-        for &token in &prompt[position..] {
-            self.consume(token, position)?;
-            position += 1;
+        let mut prediction = None;
+        for (index, &token) in tail.iter().enumerate() {
+            let row = Batch {
+                position: position + index,
+                rows: 1,
+                last: index + 1 == tail.len(),
+                ..batch
+            };
+            prediction = self.consume(token, row)?;
         }
-        let mut token = self.output.run(&self.hidden, &mut self.logits)? as u32;
+        Ok(prediction)
+    }
+
+    fn take_events(&mut self) -> Result<Vec<Event>> {
+        Ok(std::mem::take(&mut self.events))
+    }
+}
+
+fn generate(
+    engine: &mut impl Engine,
+    prompt: &[u32],
+    count: usize,
+    reused: usize,
+    trace_file: Option<&Path>,
+) -> Result<Generation> {
+    validate_request(prompt, count.max(1))?;
+    let last = prompt.len() - 1;
+    let mut ids = Vec::with_capacity(count);
+    let batch = Batch {
+        position: reused,
+        rows: prompt.len() - reused,
+        phase: Phase::Prefill,
+        last: true,
+        trace: trace_file.is_some(),
+        queued: None,
+    };
+    let start = Instant::now();
+    let predicted = engine.forward(&prompt[reused..], batch)?;
+    let ttft = start.elapsed();
+    if count > 0 {
+        let mut token = predicted.ok_or("Missing first token")?;
         ids.push(token);
-        let ttft = start.elapsed();
         for index in 1..count {
             if STOP_IDS.contains(&token) {
                 break;
             }
-            self.consume(token, last + index)?;
-            token = self.output.run(&self.hidden, &mut self.logits)? as u32;
+            let next = Batch {
+                position: last + index,
+                rows: 1,
+                phase: Phase::Decode,
+                ..batch
+            };
+            token = engine
+                .forward(&[token], next)?
+                .ok_or("Missing Decode output")?;
             ids.push(token);
         }
-        let wall = if ids.len() == 1 {
-            ttft
-        } else {
-            start.elapsed()
-        };
-        let mut history = prompt.to_vec();
-        history.extend_from_slice(&ids);
-        self.history = Some(history);
-        Ok(Generation {
-            ids,
-            ttft,
-            wall,
-            reused,
-        })
+    } else if predicted.is_some() {
+        return Err("Unexpected sampling in prefix replay".into());
     }
+    let wall = if ids.len() < 2 { ttft } else { start.elapsed() };
+    if let Some(path) = trace_file {
+        Event::write(path, start, &mut engine.take_events()?)?;
+    }
+    Ok(Generation {
+        ids,
+        ttft,
+        wall,
+        reused,
+    })
 }
 
 fn print_generation(repeat: usize, generation: &Generation, reset: Duration) {
     let Generation {
         ids, ttft, wall, ..
     } = generation;
+    if ids.is_empty() {
+        println!(
+            "repeat={repeat} prefix_wall_s={:.6} reset_s={:.6}",
+            wall.as_secs_f64(),
+            reset.as_secs_f64()
+        );
+        return;
+    }
     println!(
         "repeat={repeat} output_tokens={} ttft_s={:.6} wall_s={:.6} output_tok_s={:.6}",
         ids.len(),
@@ -650,13 +740,14 @@ fn print_generation(repeat: usize, generation: &Generation, reset: Duration) {
 }
 
 fn run_conversation(
-    request: &mut Request<'_, '_>,
+    request: &mut impl Engine,
     turns: &[Vec<u32>],
     count: usize,
     repeat: usize,
     retain: bool,
 ) -> Result<Vec<Vec<u32>>> {
     let mut prompt = Vec::new();
+    let mut history = None;
     let mut outputs = Vec::with_capacity(turns.len());
     let mode = if retain { "retain" } else { "replay" };
     for (index, appended) in turns.iter().enumerate() {
@@ -668,7 +759,12 @@ fn run_conversation(
             request.reset()?;
         }
         let reset = start.elapsed();
-        let generation = request.generate(&prompt, count, use_history)?;
+        let reused = if use_history {
+            retained_positions(history.as_deref(), &prompt)?
+        } else {
+            0
+        };
+        let generation = generate(request, &prompt, count, reused, None)?;
         println!(
             "conversation={mode} turn={} input_tokens={} reused_tokens={} new_prefill_tokens={}",
             index + 1,
@@ -678,73 +774,121 @@ fn run_conversation(
         );
         print_generation(repeat, &generation, reset);
         prompt.extend_from_slice(&generation.ids);
+        history = Some(prompt.clone());
         outputs.push(generation.ids);
     }
     Ok(outputs)
 }
 
-fn run(arguments: &[OsString]) -> Result<()> {
-    let (arguments, kv_mode) = KvMode::split_flag(arguments)?;
-    let (arguments, prefill_suffix) = match arguments {
-        [rest @ .., flag, directory] if flag == "--prefill-post-m8" => {
-            (rest, Some(Path::new(directory)))
+fn run_requests(
+    request: &mut impl Engine,
+    options: &Options<'_>,
+    arm: &str,
+    reference: &mut Option<Vec<u32>>,
+) -> Result<()> {
+    let turns = &options.turns;
+    let count = options.count;
+    for repeat in 1..=options.repeats {
+        if let Some(mode) = options.conversation {
+            if mode == "compare" {
+                let replay = run_conversation(request, turns, count, repeat, false)?;
+                let retained = run_conversation(request, turns, count, repeat, true)?;
+                if replay != retained {
+                    return Err(
+                        "Retained and replay conversation generated different token IDs".into(),
+                    );
+                }
+            } else {
+                run_conversation(request, turns, count, repeat, mode == "retain")?;
+            }
+            continue;
         }
-        _ => (arguments, None),
-    };
-    let (arguments, prefill) = match arguments {
-        [rest @ .., flag, directory] if flag == "--prefill-m8" => {
-            (rest, Some(Path::new(directory)))
+        let reset = Instant::now();
+        request.reset()?;
+        let reset = reset.elapsed();
+        let trace = options.diagnostics.trace_file(repeat, arm);
+        let generation = generate(request, &turns[0], count, 0, trace.as_deref())?;
+        print_generation(repeat, &generation, reset);
+        if options.compare && !options.prefix {
+            if let Some(ids) = reference.as_ref() {
+                if *ids != generation.ids {
+                    return Err(format!("Generated IDs differ in {arm}, repeat {repeat}").into());
+                }
+            } else {
+                *reference = Some(generation.ids);
+            }
         }
-        _ => (arguments, None),
-    };
-    if prefill_suffix.is_some() && prefill.is_none() {
-        return Err("M8 prefill suffix requires the M8 projection and M1 gate bank".into());
     }
-    let (arguments, conversation) = match arguments {
-        [rest @ .., flag, mode] if flag == "--conversation" => match mode.to_str() {
-            Some(mode @ ("replay" | "retain" | "compare")) => (rest, Some(mode)),
-            _ => return Err(USAGE.into()),
+    Ok(())
+}
+
+fn run_pipeline(
+    package: &Package<'_>,
+    root: &Path,
+    assets: &InputAssets,
+    options: &Options<'_>,
+    rows: usize,
+    prepare: Instant,
+) -> Result<()> {
+    let mut ranges = package.ranges();
+    if options.prefix {
+        ranges.truncate(2);
+    }
+    if !ranges[0].contains(&PLE_BEFORE_LAYER) {
+        return Err("The input stage must contain the PLE layer".into());
+    }
+    pipeline::with_workers(
+        ranges.len(),
+        rows,
+        |index, worker| {
+            resident::run_worker(
+                package,
+                root,
+                ranges[index].clone(),
+                assets,
+                options,
+                worker,
+            )
         },
-        _ => (arguments, None),
-    };
-    let (manifest, input, count, repeats) = match arguments {
-        [manifest, input, count] => (manifest, input, count, 1),
-        [manifest, input, count, repeats] => (
-            manifest,
-            input,
-            count,
-            repeats
-                .to_str()
-                .ok_or("Invalid repeat count")?
-                .parse::<usize>()?,
-        ),
-        _ => return Err(USAGE.into()),
-    };
-    let input = fs::read_to_string(input)?;
-    let turns = if conversation.is_some() {
-        input
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(numbers::<u32>)
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        vec![numbers(&input)?]
-    };
-    let prompt = turns.first().ok_or("No input token IDs")?;
-    let count = count
-        .to_str()
-        .ok_or("Invalid generation count")?
-        .parse::<usize>()?;
-    if repeats == 0 || (conversation.is_some() && turns.len() < 2) {
-        return Err(
-            "At least one repeat and two input lines in conversation mode are required".into(),
-        );
-    }
-    for turn in &turns {
-        validate_request(turn, count)?;
-    }
+        |pipeline| {
+            println!(
+                "precision={} input_tokens={} prepare_s={:.6}",
+                package.precision,
+                options.turns[0].len(),
+                prepare.elapsed().as_secs_f64()
+            );
+            let attention = package.layers[..ranges.last().unwrap().end]
+                .iter()
+                .filter(|spec| matches!(spec, LayerSpec::Attention { .. }))
+                .count();
+            println!("attention_kv={:?} attention_layers={attention}", options.kv);
+            println!("pipeline_stages={} message_rows={rows}", ranges.len());
+            let mut reference = None;
+            let mut run = |arm: &str, serial: bool| {
+                pipeline.set_serial(serial);
+                println!("arm={arm}");
+                run_requests(pipeline, options, arm, &mut reference)
+            };
+            if options.compare {
+                run("before", true)?;
+            }
+            run("overlap", false)?;
+            if options.compare {
+                run("after", true)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn run(arguments: &[OsString]) -> Result<()> {
+    let options = Options::parse(arguments)?;
+    let kv_mode = options.kv;
+    let prefill = options.prefill;
+    let prefill_suffix = options.suffix;
+    let prompt = &options.turns[0];
     let prepare = Instant::now();
-    let path = Path::new(manifest);
+    let path = options.manifest;
     let root = path.parent().ok_or("Missing package directory")?;
     let manifest = fs::read_to_string(path)?;
     let package = Package::parse(&manifest)?;
@@ -754,23 +898,27 @@ fn run(arguments: &[OsString]) -> Result<()> {
     if prefill.is_some() && package.precision != "W8A16" {
         return Err("M8 prefill requires the W8A16 package".into());
     }
+    options
+        .diagnostics
+        .prepare(options.repeats, options.conversation.is_some())?;
+    if options.diagnostics.snapshot.is_some() {
+        println!("diagnostic=snapshot timing_excluded=true");
+    }
+    if let Some((repeat, _)) = &options.diagnostics.trace {
+        println!("trace_repeat={repeat}");
+    }
     let assets = InputAssets::read(root)?;
+    if let Some(rows) = options.pipeline {
+        return run_pipeline(&package, root, &assets, &options, rows, prepare);
+    }
     let layer_graphs = package
         .layers
         .iter()
         .enumerate()
         .map(|(index, layer)| LayerGraphs::load(layer, root, package.core_for_layer(index)))
         .collect::<Result<Vec<_>>>()?;
-    let ple_card = package.layers[PLE_BEFORE_LAYER].card();
-    let [projections, tail, scales] = package.ple;
-    let ple_core = decoder_core(PLE_BEFORE_LAYER);
-    let projections = open(root, projections, ple_card, 1, 2, ple_core)?;
-    let tail = open(root, tail, ple_card, 3, 2, ple_core)?;
-    let scales = floats(&asset(root, scales)?)?;
-    let last_card = package.layers[LAYERS - 1].card();
-    let [mixer, vocab] = package.output;
-    let mixer = open(root, mixer, last_card, 1, 1, 0)?;
-    let vocab = open(root, vocab, last_card, 1, 1, 0)?;
+    let front = FrontGraphs::load(&package, root)?;
+    let head = HeadGraphs::load(&package, root)?;
     let prefill_placement = prefill_suffix
         .map(read_prefill_placement)
         .transpose()?
@@ -797,7 +945,8 @@ fn run(arguments: &[OsString]) -> Result<()> {
         .transpose()?;
     let mut request = Request {
         assets: &assets,
-        encoder: assets.encoder()?,
+        ranges: package.ranges(),
+        front: front.bind(&assets)?,
         layers: layer_graphs
             .iter()
             .enumerate()
@@ -810,14 +959,12 @@ fn run(arguments: &[OsString]) -> Result<()> {
                     .map_err(|error| format!("Bind decoder layer {index}: {error}").into())
             })
             .collect::<Result<_>>()?,
-        ple: PleLayer::new(&projections, &tail, &scales)?,
-        output: OutputHead::new(&mixer, &vocab)?,
+        head: head.bind()?,
         hidden: vec![0; HIDDEN_BYTES],
         next: vec![0; HIDDEN_BYTES],
-        ngram: vec![0; PLE_BYTES],
-        logits: vec![0; LOGIT_BYTES],
+        events: Vec::new(),
         prefill: prefill.map(|_| PrefillBlock::new()),
-        history: None,
+        snapshots: options.diagnostics.snapshot.as_deref(),
     };
     let prepare_s = prepare.elapsed().as_secs_f64();
     println!(
@@ -840,41 +987,19 @@ fn run(arguments: &[OsString]) -> Result<()> {
             prompt.len() % PREFILL_ROWS,
         );
     }
-    for repeat in 1..=repeats {
-        if let Some(mode) = conversation {
-            if mode == "compare" {
-                let replay = run_conversation(&mut request, &turns, count, repeat, false)?;
-                let retained = run_conversation(&mut request, &turns, count, repeat, true)?;
-                if replay != retained {
-                    return Err(
-                        "Retained and replay conversation generated different token IDs".into(),
-                    );
-                }
-            } else {
-                run_conversation(&mut request, &turns, count, repeat, mode == "retain")?;
-            }
-            continue;
-        }
-        let reset = Instant::now();
-        request.reset()?;
-        let reset = reset.elapsed();
-        let generation = request.generate(prompt, count, false)?;
-        print_generation(repeat, &generation, reset);
-    }
+    let result = run_requests(&mut request, &options, "serial", &mut None);
     drop(request);
     if let Some(graphs) = prefill_graphs {
         for block in graphs.into_iter().rev().flatten() {
             block.close()?;
         }
     }
-    vocab.close()?;
-    mixer.close()?;
-    tail.close()?;
-    projections.close()?;
+    head.close()?;
+    front.close()?;
     for layer in layer_graphs.into_iter().rev() {
         layer.close()?;
     }
-    Ok(())
+    result
 }
 
 fn main() -> ExitCode {

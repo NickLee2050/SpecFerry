@@ -24,15 +24,18 @@ pub enum KvMode {
 }
 
 impl KvMode {
+    pub fn parse(value: &OsString) -> Result<Self, String> {
+        match value.to_str() {
+            Some("full") => Ok(Self::Full),
+            Some("ranged") => Ok(Self::Ranged),
+            _ => Err("Unknown attention KV mode".into()),
+        }
+    }
+
     pub fn split_flag(arguments: &[OsString]) -> Result<(&[OsString], Self), String> {
         if let [rest @ .., option, mode] = arguments {
             if option == "--attention-kv" {
-                let mode = match mode.to_str() {
-                    Some("full") => Self::Full,
-                    Some("ranged") => Self::Ranged,
-                    _ => return Err("Unknown attention KV mode".into()),
-                };
-                return Ok((rest, mode));
+                return Ok((rest, Self::parse(mode)?));
             }
         }
         Ok((arguments, Self::Full))
@@ -366,6 +369,30 @@ impl<'graph> AttentionLayer<'graph> {
         sin: &[u8],
         output: &mut [u8],
     ) -> Result<(), String> {
+        self.run_step(hidden, cos, sin, output, false)
+    }
+
+    /// Read the device's full present K/V before publishing the new input stripe.
+    /// Use in a separate correctness run, as these extra reads perturb timings.
+    pub fn run_capturing(
+        &mut self,
+        hidden: &[u8],
+        cos: &[u8],
+        sin: &[u8],
+        output: &mut [u8],
+    ) -> Result<&AttentionStep<'graph>, String> {
+        self.run_step(hidden, cos, sin, output, true)?;
+        Ok(&self.step)
+    }
+
+    fn run_step(
+        &mut self,
+        hidden: &[u8],
+        cos: &[u8],
+        sin: &[u8],
+        output: &mut [u8],
+        capture: bool,
+    ) -> Result<(), String> {
         if self.failed {
             return Err("Qwen4 attention layer must reset after a failed step".into());
         }
@@ -376,8 +403,13 @@ impl<'graph> AttentionLayer<'graph> {
         self.pre_hidden.write_row(hidden)?;
         self.pre.run()?;
         self.mixed.read_row(&mut self.mixed_bytes)?;
-        self.step
-            .run(&self.mixed_bytes, cos, sin, &mut self.attention_bytes)?;
+        self.step.run_step(
+            &self.mixed_bytes,
+            cos,
+            sin,
+            &mut self.attention_bytes,
+            capture,
+        )?;
         self.post_attention.write_row(&self.attention_bytes)?;
         self.post_hidden.write_row(hidden)?;
         self.pre_scales.transfer_to(&self.post_scales)?;

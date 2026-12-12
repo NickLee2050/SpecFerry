@@ -1,6 +1,7 @@
 use crate::fp16::{from_float, to_float};
 use crate::graph::{Fp16Tensor, Graph, Port, TensorLayout};
 use crate::qwen4_delta::DeltaM1;
+use crate::timing::Activity;
 
 const STREAM_WIDTH: usize = 8192;
 const PROJECTION_WIDTH: usize = 12352;
@@ -163,6 +164,10 @@ impl<'graph> DeltaLayer<'graph> {
         self.failed = false;
     }
 
+    pub fn snapshot(&self) -> Result<(Vec<f32>, Vec<f32>), String> {
+        self.delta.snapshot()
+    }
+
     pub fn restore(&mut self, convolution: &[f32], recurrent: &[f32]) -> Result<(), String> {
         self.delta.restore(convolution, recurrent)?;
         self.failed = false;
@@ -182,6 +187,7 @@ impl<'graph> DeltaLayer<'graph> {
             .run()
             .map_err(|error| format!("DeltaNet projection graph: {error}"))?;
         self.pre_projection.read_row(&mut self.projection_bytes)?;
+        let conversion_and_state = Activity::Delta.start();
         for (value, raw) in self
             .projection
             .iter_mut()
@@ -190,6 +196,7 @@ impl<'graph> DeltaLayer<'graph> {
             *value = to_float(u16::from_le_bytes([raw[0], raw[1]]));
         }
         self.advance()?;
+        drop(conversion_and_state);
         self.finish(hidden, output, false)?;
         self.failed = false;
         Ok(())

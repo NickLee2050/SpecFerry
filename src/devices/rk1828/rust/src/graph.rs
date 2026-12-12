@@ -1,4 +1,5 @@
 use crate::bridge::call;
+use crate::timing::Activity;
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -222,6 +223,7 @@ impl Graph {
 
     pub fn run(&self) -> Result<(), String> {
         self.output_ready.set(false);
+        let _timer = Activity::Graph.start();
         call(|error| unsafe { specferry_rk1828_run(self.handle(), error) })?;
         self.output_ready.set(true);
         Ok(())
@@ -259,6 +261,7 @@ impl Fp16Tensor<'_> {
     }
 
     pub fn write_range(&self, byte_offset: usize, values: &[u16]) -> Result<(), String> {
+        let _timer = Activity::Write.start();
         let port = &self.0;
         if port.output {
             return Err("Write requires a graph input".into());
@@ -277,6 +280,7 @@ impl Fp16Tensor<'_> {
     }
 
     pub fn read_range(&self, byte_offset: usize, values: &mut [u16]) -> Result<(), String> {
+        let _timer = Activity::Read.start();
         let port = &self.0;
         if !port.output || !port.graph.output_ready.get() {
             return Err("Read requires an output from a completed graph run".into());
@@ -302,6 +306,7 @@ impl Fp16Tensor<'_> {
     }
 
     pub fn write(&self, values: &[u16]) -> Result<(), String> {
+        let _timer = Activity::Write.start();
         let port = &self.0;
         if port.output {
             return Err("Write requires a graph input".into());
@@ -319,6 +324,7 @@ impl Fp16Tensor<'_> {
     }
 
     pub fn read(&self, values: &mut [u16]) -> Result<(), String> {
+        let _timer = Activity::Read.start();
         let port = &self.0;
         if !port.output || !port.graph.output_ready.get() {
             return Err("Read requires an output from a completed graph run".into());
@@ -341,6 +347,7 @@ impl Port<'_> {
     }
 
     pub fn transfer_to(&self, input: &Port<'_>) -> Result<(), String> {
+        let _timer = Activity::Transfer.start();
         if !self.output || !self.graph.output_ready.get() || input.output {
             return Err("Handoff requires a completed graph output and a graph input".into());
         }
@@ -367,6 +374,7 @@ impl Port<'_> {
     }
 
     pub fn commit_to(&self, input: &Port<'_>) -> Result<(), String> {
+        let _timer = Activity::Transfer.start();
         if !self.output
             || !self.graph.output_ready.get()
             || input.output
@@ -381,6 +389,7 @@ impl Port<'_> {
     }
 
     pub fn write_row(&self, source: &[u8]) -> Result<(), String> {
+        let _timer = Activity::Write.start();
         if self.output {
             return Err("Write requires a graph input".into());
         }
@@ -398,6 +407,7 @@ impl Port<'_> {
     }
 
     pub fn read_row(&self, destination: &mut [u8]) -> Result<(), String> {
+        let _timer = Activity::Read.start();
         if !self.output || !self.graph.output_ready.get() {
             return Err("Read requires an output from a completed graph run".into());
         }
