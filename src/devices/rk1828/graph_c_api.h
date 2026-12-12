@@ -16,6 +16,12 @@ typedef struct SpecFerryRk1828Port {
   size_t fp16_row_bytes;
 } SpecFerryRk1828Port;
 
+typedef struct SpecFerryRk1828RowLink {
+  SpecFerryRk1828Graph *source;
+  SpecFerryRk1828Port from;
+  SpecFerryRk1828Port to;
+} SpecFerryRk1828RowLink;
+
 enum SpecFerryRk1828Layout {
   SPECFERRY_RK1828_NCHW,
   SPECFERRY_RK1828_NC1HWC2,
@@ -33,6 +39,10 @@ int specferry_rk1828_bind(SpecFerryRk1828Graph *graph, const char *name, int out
 int specferry_rk1828_write_row(SpecFerryRk1828Graph *graph, SpecFerryRk1828Port port,
                                const void *source, size_t bytes, char *error);
 int specferry_rk1828_run(SpecFerryRk1828Graph *graph, char *error);
+/* Borrow freshly uploaded inputs or completed outputs for this synchronous call
+ * only. The caller keeps each source graph and buffer live and unchanged. */
+int specferry_rk1828_run_with_rows(SpecFerryRk1828Graph *target,
+                                   const SpecFerryRk1828RowLink *links, size_t count, char *error);
 int specferry_rk1828_read_row(SpecFerryRk1828Graph *graph, SpecFerryRk1828Port port,
                               void *destination, size_t bytes, char *error);
 int specferry_rk1828_check_fp16_layout(SpecFerryRk1828Port port, int layout, const unsigned *shape,

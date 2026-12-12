@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace specferry::rk1828 {
 namespace {
@@ -15,7 +16,8 @@ void check(int status, const char *operation) {
 
 Graph::Graph(std::string device, const std::filesystem::path &directory,
              std::initializer_list<unsigned> allowed_input_counts, unsigned outputs,
-             unsigned first_core) {
+             unsigned first_core)
+    : device_(std::move(device)) {
   const auto model = directory / "model.rknn";
   const auto weights = directory / "model.weight";
   if (!std::filesystem::is_regular_file(model) || !std::filesystem::is_regular_file(weights)) {
@@ -27,7 +29,7 @@ Graph::Graph(std::string device, const std::filesystem::path &directory,
         "Compiled RK1828 weights exceed the supported payload or are empty");
   }
   rknn3_init_extend options{};
-  options.device_id = device.data();
+  options.device_id = device_.data();
   check(rknn3_init(&context_, &options), "rknn3_init");
   open_ = true;
   try {
@@ -39,7 +41,8 @@ Graph::Graph(std::string device, const std::filesystem::path &directory,
     if (!cores || cores > 8 || first_core > 8 - cores) {
       throw std::runtime_error("Invalid compiled RK1828 core count");
     }
-    config.run_core_mask = ((1u << cores) - 1) << first_core;
+    core_mask_ = ((1u << cores) - 1) << first_core;
+    config.run_core_mask = core_mask_;
     check(rknn3_model_init(context_, &config), "initialize RK1828 model");
     rknn3_input_output_num count{};
     check(rknn3_query(context_, RKNN3_QUERY_IN_OUT_NUM, &count, sizeof(count)), "query ports");
@@ -58,7 +61,7 @@ Graph::Graph(std::string device, const std::filesystem::path &directory,
 
 void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command) {
   constexpr std::size_t limit = 1ULL << 30;
-  if (!count || count > 128) {
+  if (!count || count > max_ports) {
     throw std::runtime_error("Invalid RK1828 graph port count");
   }
   ports.attributes.resize(count);
@@ -109,9 +112,11 @@ void Graph::sync_range(const rknn3_tensor &tensor, rknn3_mem_sync_mode mode, std
   }
 }
 
-void Graph::run() {
-  check(rknn3_run(context_, inputs_.bindings.data(), inputs_.bindings.size(),
-                  outputs_.bindings.data(), outputs_.bindings.size()),
+void Graph::run() { run(inputs_.bindings.data()); }
+
+void Graph::run(const rknn3_tensor *inputs) {
+  check(rknn3_run(context_, inputs, inputs_.bindings.size(), outputs_.bindings.data(),
+                  outputs_.bindings.size()),
         "execute graph");
 }
 

@@ -1,11 +1,14 @@
 #include "devices/rk1828/bridge_error.hpp"
 #include "devices/rk1828/graph.hpp"
 #include "devices/rk1828/graph_c_api.h"
+#include "rknn3_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 using specferry::rk1828::Graph;
 using specferry::rk1828::invoke_bridge;
@@ -40,6 +43,12 @@ bool same_tensor_shape(const rknn3_tensor_attr &source, const rknn3_tensor_attr 
          source.qnt_type == RKNN3_TENSOR_QNT_NONE && target.qnt_type == RKNN3_TENSOR_QNT_NONE &&
          source.n_dims > 0 && source.n_dims <= RKNN3_MAX_DIMS && source.n_dims == target.n_dims &&
          std::equal(source.shape, source.shape + source.n_dims, target.shape);
+}
+
+bool same_tensor_layout(const rknn3_tensor_attr &source, const rknn3_tensor_attr &target) {
+  return same_tensor_shape(source, target) && source.n_stride > 0 &&
+         source.n_stride <= RKNN3_MAX_STRIDE_DIMS && source.n_stride == target.n_stride &&
+         std::equal(source.stride, source.stride + source.n_stride, target.stride);
 }
 
 void copy_tensor(Graph &source, rknn3_tensor &output, Graph &target, rknn3_tensor &input,
@@ -125,6 +134,69 @@ bool pack_recurrent_state(Graph &graph, rknn3_tensor &from, rknn3_tensor &to) {
 }
 } // namespace
 
+// Keep the borrowed descriptors on this stack. No caller can save them beyond
+// the synchronous call or run without the port, placement and layout checks.
+class Graph::RowRunner {
+public:
+  static void run(Graph &target, const SpecFerryRk1828RowLink *links, size_t count) {
+    if (!links || !count || count > target.input_count()) {
+      throw std::invalid_argument("Invalid RK1828 borrowed input list");
+    }
+    std::array<rknn3_tensor, max_ports> bindings;
+    const auto &inputs = target.inputs_.bindings;
+    std::copy(inputs.begin(), inputs.end(), bindings.begin());
+    for (size_t index = 0; index < count; ++index) {
+      bind(target, links[index], bindings);
+    }
+    target.run(bindings.data());
+  }
+
+private:
+  static void bind(const Graph &target, const SpecFerryRk1828RowLink &link,
+                   std::array<rknn3_tensor, max_ports> &bindings) {
+    if (!link.source || link.from.fp16_row_bytes != link.to.fp16_row_bytes) {
+      throw std::invalid_argument("Missing source or mismatched borrowed row size");
+    }
+    const auto &source = link.source->graph;
+    const auto *from = static_cast<const rknn3_tensor *>(link.from.binding);
+    const auto *to = static_cast<const rknn3_tensor *>(link.to.binding);
+    // Verify port ownership before dereferencing caller-supplied descriptors.
+    if ((target.core_mask_ & (target.core_mask_ - 1)) != 0 || &source == &target || !source.open_ ||
+        !target.open_ || source.device_.empty() || source.device_ != target.device_ ||
+        source.core_mask_ != target.core_mask_) {
+      throw std::invalid_argument("Borrowing requires separate graphs on the same device and core");
+    }
+    auto owns_source = [from](const Ports &ports) {
+      return std::any_of(ports.bindings.begin(), ports.bindings.end(),
+                         [from](const auto &tensor) { return &tensor == from; });
+    };
+    const auto &inputs = target.inputs_.bindings;
+    const auto slot = std::find_if(inputs.begin(), inputs.end(),
+                                   [to](const auto &tensor) { return &tensor == to; });
+    if (slot == inputs.end() || (!owns_source(source.outputs_) && !owns_source(source.inputs_))) {
+      throw std::invalid_argument(
+          "Expected a producer output or original input and a consumer input");
+    }
+    auto &binding = bindings[slot - inputs.begin()];
+    if (binding.mem != to->mem) {
+      throw std::invalid_argument("Duplicate borrowed input");
+    }
+    if (from->attr->core_id != to->attr->core_id || from->mem->core_id != to->mem->core_id ||
+        from->mem->mem_type != to->mem->mem_type || from->mem->size < to->attr->aligned_size) {
+      throw std::invalid_argument("Incompatible device memory for borrowed input " +
+                                  std::string(to->attr->name));
+    }
+
+    checked_row(link.from, link.from.fp16_row_bytes);
+    checked_row(link.to, link.to.fp16_row_bytes);
+    if (!same_tensor_layout(*from->attr, *to->attr)) {
+      throw std::invalid_argument("Incompatible FP16 layout for borrowed input " +
+                                  std::string(to->attr->name));
+    }
+    binding.mem = from->mem;
+  }
+};
+
 int specferry_rk1828_open(const char *device, const char *directory, unsigned inputs,
                           unsigned outputs, unsigned first_core, SpecFerryRk1828Graph **graph,
                           char *error) {
@@ -153,6 +225,16 @@ int specferry_rk1828_write_row(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port
 
 int specferry_rk1828_run(SpecFerryRk1828Graph *handle, char *error) {
   return invoke_bridge(error, [&] { handle->graph.run(); });
+}
+
+int specferry_rk1828_run_with_rows(SpecFerryRk1828Graph *target,
+                                   const SpecFerryRk1828RowLink *links, size_t count, char *error) {
+  return invoke_bridge(error, [&] {
+    if (!target) {
+      throw std::invalid_argument("Missing target graph for borrowed inputs");
+    }
+    Graph::RowRunner::run(target->graph, links, count);
+  });
 }
 
 int specferry_rk1828_read_row(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port port,
@@ -257,9 +339,7 @@ int specferry_rk1828_commit_state(SpecFerryRk1828Graph *handle, SpecFerryRk1828P
     if (pack_recurrent_state(handle->graph, from, to)) {
       return;
     }
-    if (!same_tensor_shape(source, target) || source.n_stride == 0 ||
-        source.n_stride > RKNN3_MAX_STRIDE_DIMS || source.n_stride != target.n_stride ||
-        !std::equal(source.stride, source.stride + source.n_stride, target.stride)) {
+    if (!same_tensor_layout(source, target)) {
       throw std::invalid_argument("Incompatible RK1828 state tensor layouts");
     }
     const size_t row_bytes = fp16_row_bytes(from);

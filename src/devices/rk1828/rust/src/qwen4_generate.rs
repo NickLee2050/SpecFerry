@@ -32,9 +32,10 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: specferry_rk1828_qwen4_generate PACKAGE.tsv INPUT_IDS.txt MAX_NEW_TOKENS [REPEATS] [--conversation replay|retain|compare] [--prefill-m8 DIRECTORY [--prefill-post-m8 DIRECTORY]] [--attention-kv full|ranged]
-  [--prefill-pipeline ROWS [--compare-pipeline] [--prefix-only]]
+  [--prefill-pipeline ROWS [--compare-pipeline] [--prefix-only]] [--device-rows]
   [--trace-request REPEAT NEW_DIR | --snapshot NEW_DIR]
 Pipeline uses W8A16 M1 graphs and ranged KV. ROWS is the number of ordered positions per message.
+Device rows borrow same-core decoder inputs and outputs on W8A16 M1 with ranged KV.
 Compare runs one message in flight, overlapped, then one in flight with the same resident workers.
 Prefix replay uses the first two stages and requires MAX_NEW_TOKENS=0.
 Tracing records one repeat per arm. Snapshots require a single diagnostic request.
@@ -350,10 +351,11 @@ impl LayerGraphs {
         &'graph self,
         kv_mode: KvMode,
         prefill: Option<&'graph PrefillGraphs>,
+        device_rows: bool,
     ) -> Result<Decoder<'graph>> {
         match self {
             Self::Delta { pre, post, weights } => {
-                let layer = DeltaLayer::new(pre, post, weights)?;
+                let layer = DeltaLayer::new(pre, post, weights)?.with_device_rows(device_rows);
                 let layer = match prefill {
                     Some(graphs) => layer.with_prefill(
                         &graphs.projection,
@@ -365,7 +367,7 @@ impl LayerGraphs {
                 Ok(Decoder::Delta(layer))
             }
             Self::Attention { pre, core, post } => Ok(Decoder::Attention(
-                AttentionLayer::with_mode(pre, core, post, kv_mode)?,
+                AttentionLayer::with_mode(pre, core, post, kv_mode)?.with_device_rows(device_rows),
             )),
         }
     }
@@ -898,6 +900,9 @@ fn run(arguments: &[OsString]) -> Result<()> {
     if prefill.is_some() && package.precision != "W8A16" {
         return Err("M8 prefill requires the W8A16 package".into());
     }
+    if options.device_rows {
+        println!("decoder_rows=device");
+    }
     options
         .diagnostics
         .prepare(options.repeats, options.conversation.is_some())?;
@@ -955,7 +960,7 @@ fn run(arguments: &[OsString]) -> Result<()> {
                     .as_ref()
                     .and_then(|bank| bank[index].as_ref());
                 graphs
-                    .bind(kv_mode, prefill)
+                    .bind(kv_mode, prefill, options.device_rows)
                     .map_err(|error| format!("Bind decoder layer {index}: {error}").into())
             })
             .collect::<Result<_>>()?,

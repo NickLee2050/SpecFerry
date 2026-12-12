@@ -13,6 +13,8 @@ namespace specferry::rk1828 {
 
 // Fixed-shape SDK bindings. Tensor memory is owned by the context and released before it.
 class Graph {
+  static constexpr std::size_t max_ports = 128;
+
 public:
   Graph(std::string device, const std::filesystem::path &directory,
         std::initializer_list<unsigned> allowed_input_counts, unsigned outputs,
@@ -34,6 +36,9 @@ public:
   void run();
   void close();
 
+  // The bridge supplies validated, temporary input descriptors for one synchronous run.
+  class RowRunner;
+
 private:
   struct Ports {
     std::vector<rknn3_tensor_attr> attributes;
@@ -42,8 +47,11 @@ private:
   };
 
   void bind(Ports &ports, unsigned count, rknn3_query_cmd command);
+  void run(const rknn3_tensor *inputs);
   int release() noexcept;
 
+  std::string device_;
+  unsigned core_mask_{};
   rknn3_context context_{};
   bool open_ = false;
   Ports inputs_, outputs_;

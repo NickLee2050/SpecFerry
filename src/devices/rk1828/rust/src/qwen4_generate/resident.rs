@@ -108,9 +108,11 @@ impl Resident {
             .iter()
             .enumerate()
             .map(|(offset, graph)| {
-                graph.bind(options.kv, None).map_err(|error| {
-                    format!("Bind decoder layer {}: {error}", self.first + offset).into()
-                })
+                graph
+                    .bind(options.kv, None, options.device_rows)
+                    .map_err(|error| {
+                        format!("Bind decoder layer {}: {error}", self.first + offset).into()
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut front = self
