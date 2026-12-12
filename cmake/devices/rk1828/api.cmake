@@ -14,3 +14,9 @@ target_compile_options(rk1828_opt PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(specferry_rk1828_opt_generate src/cli/rk1828_opt_generate.cpp)
 target_link_libraries(specferry_rk1828_opt_generate PRIVATE rk1828_opt specferry_generation)
 set_target_properties(specferry_rk1828_opt_generate PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(specferry_rk1828_qwen_generate src/cli/rk1828_qwen_generate.cpp
+               src/models/qwen3_5/rk1828/generate.cpp)
+target_link_libraries(specferry_rk1828_qwen_generate PRIVATE rk1828_graph specferry_generation)
+target_compile_options(specferry_rk1828_qwen_generate PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(specferry_rk1828_qwen_generate PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
