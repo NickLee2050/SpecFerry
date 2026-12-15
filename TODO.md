@@ -19,6 +19,20 @@ rebuild the relevant graph and validate it against the archived fixtures. The fi
 timeout. An authorized retry of the original OPT control also timed out before generation. See the
 [RK1828 OPT comparison](docs/rk1828-opt-comparison.md) and [deployment guide](docs/rk1828-opt.md).
 
+## RK1828 Qwen3.5-0.8B Decode gap
+
+Use the [inference roadmap](docs/rk1828-inference-roadmap.md) for controls and the
+[measurement record](docs/rk1828-qwen35-performance.md) for baselines.
+
+1. Reproduce the layer 21 front discrepancy. Verify full FP32 state continuity,
+   reset and first Decode on the mixed graph before accepting the faster handoff.
+2. Compare the Session and SpecFerry on matched lengths through C512. Separate
+   chunk length, triangular solve granularity and core placement. Measure valid
+   rows, TTFT, output rate, steady Decode and phase transfer separately.
+3. Separate recurrent state cost from dense projections on matched histories.
+   Evaluate head placement only with a full-layer consumer and validate any win
+   on unseen prompts and retained histories.
+
 ## RK1828 Qwen recurrent precision
 
 Establish a device implementation that retains FP32 DeltaNet state across both complete prefill
@@ -42,42 +56,32 @@ Decode. Separate shared C++ code, handwritten bindings and equivalent driver cod
 
 ## RK1828 four-card Qwen4
 
-The [three-round comparison](docs/rk1828-qwen4-pipeline-results.md#main-result)
-keeps the W8A16 M1 graphs, ranged KV, one-position handoffs and RK3588 CPUs
-4–7. Use device rows and four workers per card as the reference for engineering
-changes. Five workers per card gave the lowest 96-to-16 wall time. Keep both
-opt-in. Recheck placement and cross-context buffer reuse after any model or SDK
-change. The [adaptive plan](docs/rk1828-qwen4-m8-pipeline.md) defines the gates.
+Follow the [board holds](docs/rk1828-inference-roadmap.md#before-any-future-board-work)
+and [acceptance criteria](docs/rk1828-qwen4-decode-results.md#evidence-and-promotion).
+Keep paired W8A16 opt-in and match placement and CPUs 4–7. W4A16 diverged at
+prediction 11. Revalidate shared buffers after model or SDK changes.
 
-1. Address the serial Decode path first. It still needs 94 graph calls and
-   242 explicit syncs per position. Quantify the cost of inter-layer hidden
-   handoffs and the host DeltaNet boundary before changing either. Check
-   placement, layout and allocation size before any new reuse. Compare complete
-   requests with the [same CPU policy](docs/rk1828-qwen4-pipeline-results.md#reproduction)
-   and require bitwise state agreement at the first Decode continuation.
-2. For Prefill, isolate the input and PLE history update on the first stage of
-   the 20-stage trace. Test whether lowering its port cost improves TTFT before
-   adding workers. Host spans include waits and cannot establish kernel utilization.
-3. Combine the [M8 graph banks](docs/rk1828-qwen4.md#eight-row-deltanet-prefill-on-w8a16)
-   with the pipeline. Compare M1 and M8 with identical eight-position handoffs, then
-   compare the winner against one-position M1. Keep the per-position injection gate.
-   Verify short final groups, retained history and the first Decode continuation.
-4. Isolate the [residency cost](docs/rk1828-qwen4.md#resident-control-and-shared-shape-prefill-probes)
-   by adding unused projection and gate graphs, then suffixes, without changing M1 placement.
-   Keep setup and Decode separate. A static M8 suffix could use one valid row at Decode.
-   Never send dummy rows to stateful layers. The dynamic suffix produced nonfinite results.
-5. Investigate the M8 bank's 2,880 individual injection gate calls per 96-position prompt.
-   Compare the pre-sigmoid values for independent M1 branches in one graph or a host
-   implementation. Direct M8 gating diverged at output 10. Check state and generation
-   before accepting a speedup. Profile FP32 recurrence and format conversion separately.
-6. Extend the [package checks](docs/rk1828-qwen4.md#four-card-dinner-request) to held-out
-   prompts, fixed-prefix logits, expert routing, state and device memory peaks. Resolve
-   streaming DeltaNet conversion and retained-state accuracy before comparing a full
-   vendor Session. Establish C128 accuracy before increasing context capacity.
+1. Measure layer 39 packed outputs without losing the 38→39 device row. Compare
+   residual/MoE execution and resident DeltaNet updates on a real four-layer
+   continuation. Include all IO in the [step budget](docs/rk1828-qwen4-decode-gap.md).
+2. Test [hybrid placement](docs/rk1828-qwen4-decode-gap.md#two-card-screen) only
+   with a measured saving on redistribution. Preserve router accumulation order.
+   Recheck the [position 108 tie](docs/rk1828-qwen4-decode-investigation-results.md#where-a-numerical-difference-became-a-routing-decision).
+3. Compare [M8 Prefill](docs/rk1828-qwen4.md#eight-row-deltanet-prefill-on-w8a16)
+   and M1 with equal eight-row handoffs, then compare with single-row M1.
+   Check partial groups, retained history and continuation.
+4. Measure unused bank residency by adding projections, gates and suffixes in
+   turn without changing M1 placement. The dynamic suffix produced nonfinite
+   results. Keep dummy rows out of stateful layers.
+5. Reduce 2,880 injection gate calls per 96 inputs. Compare pre-sigmoid values
+   for grouped independent M1 branches or host execution. Direct M8 gating
+   diverged at output 10. Separate recurrence and format conversion.
+6. Validate [packages](docs/rk1828-qwen4.md#four-card-dinner-request) on held-out
+   prompts, logits, routing, state and peak memory before expanding C128.
+   Resolve Session single-row dispatch and accuracy on streaming fragments
+   before attempting full conversion.
 
-Keep stage traces, queue depths and placement for later work on scheduling under a memory
-budget. Defer automated scheduling, state-commit fusion and the four-layer grouping
-comparison with NP101.
+Defer automatic scheduling, state-commit fusion and cross-platform grouping.
 
 ## Code organization
 

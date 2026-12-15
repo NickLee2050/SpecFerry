@@ -19,7 +19,7 @@ compiled ahead of time by the vendor tools. OpenVX/ovxlib provides the graph and
 
 The **RK1828** backend runs precompiled RKNN3 graphs on cards attached to an RK3588 host.
 The [Qwen4 guide](docs/rk1828-qwen4.md) covers the four-card runner and optional probes.
-The [prefill results](docs/rk1828-qwen4-pipeline-results.md) compare serial and pipelined execution.
+The [inference roadmap](docs/rk1828-inference-roadmap.md) links measurements, open questions and safety limits.
 
 ## Repository layout
 
@@ -75,6 +75,7 @@ existing checkpoint, the original model weights and configuration.
 ## Further reading
 
 - [RK1828 OPT comparison](docs/rk1828-opt-comparison.md) and [rebuild guide](docs/rk1828-opt.md).
+- [Qwen3.5 performance](docs/rk1828-qwen35-performance.md) compares Prefill, Decode and Session.
 - [RK1828 Qwen3.5](docs/rk1828-qwen.md) covers single-card, dual-card and vendor Session runs.
 - [Development guide](docs/development.md): code boundaries and contribution workflow.
 - [Tests and exporters](tests/README.md): local checks and model-package generation.
