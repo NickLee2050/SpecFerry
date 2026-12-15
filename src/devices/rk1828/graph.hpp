@@ -18,7 +18,7 @@ class Graph {
 public:
   Graph(std::string device, const std::filesystem::path &directory,
         std::initializer_list<unsigned> allowed_input_counts, unsigned outputs,
-        unsigned first_core = 0);
+        unsigned first_core = 0, std::size_t output_capacity = 0);
   ~Graph();
   Graph(const Graph &) = delete;
   Graph &operator=(const Graph &) = delete;
@@ -29,6 +29,9 @@ public:
   std::size_t input_count() const { return inputs_.bindings.size(); }
 
   std::size_t allocated_bytes() const { return bytes_; }
+
+  // Configured from the compiled graph's core count. This does not measure occupancy.
+  unsigned core_mask() const { return core_mask_; }
 
   void sync(const rknn3_tensor &tensor, rknn3_mem_sync_mode mode);
   void sync_range(const rknn3_tensor &tensor, rknn3_mem_sync_mode mode, std::size_t offset,
@@ -46,7 +49,7 @@ private:
     std::map<std::string, std::size_t> names;
   };
 
-  void bind(Ports &ports, unsigned count, rknn3_query_cmd command);
+  void bind(Ports &ports, unsigned count, rknn3_query_cmd command, std::size_t minimum = 0);
   void run(const rknn3_tensor *inputs);
   int release() noexcept;
 

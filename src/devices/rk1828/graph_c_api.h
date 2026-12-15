@@ -32,6 +32,13 @@ enum SpecFerryRk1828Layout {
 int specferry_rk1828_open(const char *device, const char *directory, unsigned inputs,
                           unsigned outputs, unsigned first_core, SpecFerryRk1828Graph **graph,
                           char *error);
+/* A nonzero capacity reserves at least that many bytes for a single output. The logical
+ * row length and the SDK tensor attributes remain unchanged. Zero uses the SDK size. */
+int specferry_rk1828_open_with_output_capacity(const char *device, const char *directory,
+                                               unsigned inputs, unsigned outputs,
+                                               unsigned first_core, size_t output_capacity,
+                                               SpecFerryRk1828Graph **graph, char *error);
+unsigned specferry_rk1828_core_mask(const SpecFerryRk1828Graph *graph);
 /* Graphs and their ports are single-threaded. Port handles expire when the graph closes.
  * fp16_row_bytes is zero for layouts outside the packed FP16 row contract. */
 int specferry_rk1828_bind(SpecFerryRk1828Graph *graph, const char *name, int output,
@@ -65,6 +72,11 @@ int specferry_rk1828_zero_state(SpecFerryRk1828Graph *graph, SpecFerryRk1828Port
                                 char *error);
 int specferry_rk1828_commit_state(SpecFerryRk1828Graph *graph, SpecFerryRk1828Port output,
                                   SpecFerryRk1828Port input, char *error);
+/* Exchange two dedicated compact FP16 state buffers in one single-core graph.
+ * Call only after a successful synchronous run and any required output reads.
+ * The next run consumes the previous output. All outputs become invalid until then. */
+int specferry_rk1828_swap_state(SpecFerryRk1828Graph *graph, SpecFerryRk1828Port output,
+                                SpecFerryRk1828Port input, char *error);
 /* Consumes the graph even if release reports an error. */
 int specferry_rk1828_close(SpecFerryRk1828Graph *graph, char *error);
 

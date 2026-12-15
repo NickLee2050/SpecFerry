@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using specferry::rk1828::Graph;
 using specferry::rk1828::invoke_bridge;
@@ -134,8 +136,8 @@ bool pack_recurrent_state(Graph &graph, rknn3_tensor &from, rknn3_tensor &to) {
 }
 } // namespace
 
-// Keep the borrowed descriptors on this stack. No caller can save them beyond
-// the synchronous call or run without the port, placement and layout checks.
+// Borrowed row descriptors stay on the stack for one synchronous run.
+// State exchanges keep both dedicated allocations owned by the same graph.
 class Graph::RowRunner {
 public:
   static void run(Graph &target, const SpecFerryRk1828RowLink *links, size_t count) {
@@ -151,7 +153,68 @@ public:
     target.run(bindings.data());
   }
 
+  static void swap_state(Graph &graph, SpecFerryRk1828Port output, SpecFerryRk1828Port input) {
+    if (!graph.open_ || !graph.core_mask_ || (graph.core_mask_ & (graph.core_mask_ - 1))) {
+      throw std::invalid_argument("State exchange requires a live single-core RK1828 graph");
+    }
+    auto &from = state_port(graph.outputs_, output);
+    auto &to = state_port(graph.inputs_, input);
+    const auto &source = *from.attr;
+    const auto &target = *to.attr;
+    if (!same_tensor_layout(source, target) || source.layout != RKNN3_TENSOR_UNDEFINED ||
+        !is_compact(source, 3, RKNN3_TENSOR_FLOAT16, 2) ||
+        !is_compact(target, 3, RKNN3_TENSOR_FLOAT16, 2) ||
+        source.aligned_size != static_cast<size_t>(source.n_elems) * 2 ||
+        source.aligned_size != target.aligned_size || from.mem->size != to.mem->size ||
+        from.mem->size < source.aligned_size) {
+      throw std::invalid_argument("State exchange requires matching compact FP16 allocations");
+    }
+    if (source.core_id != target.core_id || from.mem->core_id != to.mem->core_id ||
+        from.mem->mem_type != to.mem->mem_type) {
+      throw std::invalid_argument("Incompatible RK1828 state placement or memory type");
+    }
+    if (!exclusive(graph, from.mem) || !exclusive(graph, to.mem)) {
+      throw std::invalid_argument("State exchange requires two dedicated RK1828 allocations");
+    }
+    // Keep the port addresses, attributes and allocation ownership list intact.
+    // The next synchronous run receives the updated pair of memory descriptors.
+    std::swap(from.mem, to.mem);
+  }
+
 private:
+  static rknn3_tensor &state_port(Ports &ports, SpecFerryRk1828Port port) {
+    // Do not dereference a caller-supplied binding until its owner and direction are known.
+    auto found = std::find_if(ports.bindings.begin(), ports.bindings.end(),
+                              [port](const auto &tensor) { return &tensor == port.binding; });
+    if (found == ports.bindings.end() || !found->attr || !found->mem || !found->mem->virt_addr) {
+      throw std::invalid_argument("State exchange expects an output and input of the same graph");
+    }
+    return *found;
+  }
+
+  static bool exclusive(const Graph &graph, const rknn3_tensor_mem *memory) {
+    const auto references = [memory](const Ports &ports) {
+      return std::count_if(ports.bindings.begin(), ports.bindings.end(),
+                           [memory](const auto &tensor) { return tensor.mem == memory; });
+    };
+    if (references(graph.inputs_) + references(graph.outputs_) != 1 ||
+        std::count(graph.allocations_.begin(), graph.allocations_.end(), memory) != 1) {
+      return false;
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(memory->virt_addr);
+    for (const auto *other : graph.allocations_) {
+      if (other == memory) {
+        continue;
+      }
+      const auto base = reinterpret_cast<std::uintptr_t>(other->virt_addr);
+      if ((address >= base ? address - base < other->size : base - address < memory->size) ||
+          (memory->buffer_id != 0 && memory->buffer_id == other->buffer_id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static void bind(const Graph &target, const SpecFerryRk1828RowLink &link,
                    std::array<rknn3_tensor, max_ports> &bindings) {
     if (!link.source || link.from.fp16_row_bytes != link.to.fp16_row_bytes) {
@@ -200,10 +263,23 @@ private:
 int specferry_rk1828_open(const char *device, const char *directory, unsigned inputs,
                           unsigned outputs, unsigned first_core, SpecFerryRk1828Graph **graph,
                           char *error) {
+  return specferry_rk1828_open_with_output_capacity(device, directory, inputs, outputs, first_core,
+                                                    0, graph, error);
+}
+
+int specferry_rk1828_open_with_output_capacity(const char *device, const char *directory,
+                                               unsigned inputs, unsigned outputs,
+                                               unsigned first_core, size_t output_capacity,
+                                               SpecFerryRk1828Graph **graph, char *error) {
   *graph = nullptr;
   return invoke_bridge(error, [&] {
-    *graph = new SpecFerryRk1828Graph{Graph(device, directory, {inputs}, outputs, first_core)};
+    *graph = new SpecFerryRk1828Graph{
+        Graph(device, directory, {inputs}, outputs, first_core, output_capacity)};
   });
+}
+
+unsigned specferry_rk1828_core_mask(const SpecFerryRk1828Graph *handle) {
+  return handle->graph.core_mask();
 }
 
 int specferry_rk1828_bind(SpecFerryRk1828Graph *handle, const char *name, int output,
@@ -351,6 +427,16 @@ int specferry_rk1828_commit_state(SpecFerryRk1828Graph *handle, SpecFerryRk1828P
     } else {
       throw std::invalid_argument("Incompatible RK1828 state tensor allocation sizes");
     }
+  });
+}
+
+int specferry_rk1828_swap_state(SpecFerryRk1828Graph *handle, SpecFerryRk1828Port output,
+                                SpecFerryRk1828Port input, char *error) {
+  return invoke_bridge(error, [&] {
+    if (!handle) {
+      throw std::invalid_argument("Missing graph for RK1828 state exchange");
+    }
+    Graph::RowRunner::swap_state(handle->graph, output, input);
   });
 }
 
