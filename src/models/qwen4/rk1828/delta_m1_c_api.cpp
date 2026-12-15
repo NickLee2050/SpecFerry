@@ -9,6 +9,7 @@
 using specferry::models::qwen4::rk1828::advance_delta_m1;
 using specferry::models::qwen4::rk1828::DeltaM1Shape;
 using specferry::models::qwen4::rk1828::DeltaM1State;
+using specferry::models::qwen4::rk1828::DeltaM1Team;
 using specferry::models::qwen4::rk1828::DeltaM1Weights;
 using specferry::rk1828::invoke_bridge;
 
@@ -82,3 +83,33 @@ int specferry_qwen4_delta_advance(SpecFerryQwen4DeltaM1 *model, const float *pro
 }
 
 void specferry_qwen4_delta_close(SpecFerryQwen4DeltaM1 *model) { delete model; }
+
+struct SpecFerryQwen4DeltaTeam {
+  explicit SpecFerryQwen4DeltaTeam(size_t threads) : team(threads) {}
+
+  DeltaM1Team team;
+};
+
+int specferry_qwen4_delta_team_open(size_t threads, SpecFerryQwen4DeltaTeam **team, char *error) {
+  return invoke_bridge(error, [&] {
+    if (!team) {
+      throw std::invalid_argument("Missing DeltaNet team handle");
+    }
+    *team = nullptr;
+    *team = new SpecFerryQwen4DeltaTeam(threads);
+  });
+}
+
+int specferry_qwen4_delta_team_advance(SpecFerryQwen4DeltaTeam *team, SpecFerryQwen4DeltaM1 *model,
+                                       const float *projection, size_t projection_count,
+                                       float *output, size_t output_count, char *error) {
+  return invoke_bridge(error, [&] {
+    if (!team || !model) {
+      throw std::invalid_argument("Missing DeltaNet team or layer");
+    }
+    team->team.advance(model->weights, projection, projection_count, model->state, output,
+                       output_count);
+  });
+}
+
+void specferry_qwen4_delta_team_close(SpecFerryQwen4DeltaTeam *team) { delete team; }

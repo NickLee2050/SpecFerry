@@ -22,6 +22,7 @@ target_compile_options(specferry_rk1828_qwen_generate PRIVATE -Wall -Wextra -Wpe
 set_target_properties(specferry_rk1828_qwen_generate PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 add_library(rk1828_qwen4_delta src/models/qwen4/rk1828/delta_m1.cpp)
+target_link_libraries(rk1828_qwen4_delta PRIVATE Threads::Threads)
 target_compile_features(rk1828_qwen4_delta PUBLIC cxx_std_17)
 target_include_directories(rk1828_qwen4_delta PUBLIC src)
 target_compile_options(rk1828_qwen4_delta PRIVATE -Wall -Wextra -Wpedantic)
