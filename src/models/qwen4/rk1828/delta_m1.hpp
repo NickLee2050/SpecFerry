@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 namespace specferry::models::qwen4::rk1828 {
@@ -44,5 +45,22 @@ void advance_delta_m1(const DeltaM1Weights &weights, const float *projection,
                       std::size_t output_count);
 void advance_delta_m1(const DeltaM1Weights &weights, const std::vector<float> &projection,
                       DeltaM1State &state, std::vector<float> &output);
+
+// One synchronous Decode call at a time, including the calling thread.
+// Helpers own no graph handles and sleep between submissions.
+class DeltaM1Team {
+public:
+  explicit DeltaM1Team(std::size_t threads);
+  ~DeltaM1Team();
+  DeltaM1Team(const DeltaM1Team &) = delete;
+  DeltaM1Team &operator=(const DeltaM1Team &) = delete;
+
+  void advance(const DeltaM1Weights &weights, const float *projection, std::size_t projection_count,
+               DeltaM1State &state, float *output, std::size_t output_count);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 } // namespace specferry::models::qwen4::rk1828

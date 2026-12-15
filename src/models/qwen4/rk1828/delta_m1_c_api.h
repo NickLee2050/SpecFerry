@@ -27,6 +27,15 @@ int specferry_qwen4_delta_advance(SpecFerryQwen4DeltaM1 *model, const float *pro
                                   char *error);
 void specferry_qwen4_delta_close(SpecFerryQwen4DeltaM1 *model);
 
+/* Shared by Decode stages. Each call is synchronous, with the caller counted
+ * in threads. Calls must not overlap. Close only after the last call returns. */
+typedef struct SpecFerryQwen4DeltaTeam SpecFerryQwen4DeltaTeam;
+int specferry_qwen4_delta_team_open(size_t threads, SpecFerryQwen4DeltaTeam **team, char *error);
+int specferry_qwen4_delta_team_advance(SpecFerryQwen4DeltaTeam *team, SpecFerryQwen4DeltaM1 *model,
+                                       const float *projection, size_t projection_count,
+                                       float *output, size_t output_count, char *error);
+void specferry_qwen4_delta_team_close(SpecFerryQwen4DeltaTeam *team);
+
 #ifdef __cplusplus
 }
 #endif
