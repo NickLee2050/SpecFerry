@@ -8,13 +8,34 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+mod moe;
+
 const INPUT_BYTES: usize = 1024 * 2;
 const OUTPUT_BYTES: usize = 3584 * 2;
 const SAMPLE_COUNT: usize = 16;
 const TIMED_ROUNDS: usize = 8;
-const USAGE: &str = "Usage: specferry_rk1828_projection DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin";
+const USAGE: &str =
+    "Usage: specferry_rk1828_projection [--moe] DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin
+Default: 16 FP16 hidden-to-gate projections, 1024 to 3584 elements.
+--moe: 16 FP16 hidden-to-output rows of 2048 elements, with separate graph and end-to-end timings.";
+
+fn save_results(path: &Path, results: &[u8]) -> io::Result<()> {
+    let mut result_file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    result_file.write_all(results)?;
+    result_file.sync_all()
+}
 
 fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
+    if let [mode, device, model, samples, outputs] = arguments {
+        if mode == "--moe" {
+            return moe::measure(
+                device,
+                Path::new(model),
+                Path::new(samples),
+                Path::new(outputs),
+            );
+        }
+    }
     let [device, model_directory, samples_path, output_path] = arguments else {
         return Err(USAGE.into());
     };
@@ -49,12 +70,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     }
     graph.close()?;
 
-    let mut result_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_path)?;
-    result_file.write_all(&results)?;
-    result_file.sync_all()?;
+    save_results(Path::new(output_path), &results)?;
 
     let mut report = BufWriter::new(io::stdout().lock());
     writeln!(report, "round,calls,completed_run_us")?;
