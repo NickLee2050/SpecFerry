@@ -27,13 +27,29 @@ impl Processor for TestStage<'_> {
         Ok(())
     }
 
+    fn prepare_attention(&mut self, position: usize) -> Result<()> {
+        assert_eq!(self.next, Some(position));
+        Ok(())
+    }
+
+    fn commit_position(&mut self, position: usize) -> Result<()> {
+        assert_eq!(self.next, Some(position + 1));
+        assert!(self.index + 1 < self.end);
+        Ok(())
+    }
+
     fn process(
         &mut self,
         token: Option<u32>,
         position: usize,
         hidden: &mut Vec<u8>,
         predict: bool,
+        commit: KvCommit,
+        _: Phase,
     ) -> Result<Option<u32>> {
+        if commit == KvCommit::AfterHandoff {
+            assert!(predict && self.index + 1 < self.end);
+        }
         assert_eq!(self.next, Some(position));
         self.next = Some(position + 1);
         if self.index == 0 {
@@ -67,6 +83,8 @@ fn ordered_tail_decode_retain_and_reset_use_the_same_buffers() {
             |engine| {
                 for serial in [true, false, true] {
                     engine.set_serial(serial);
+                    engine.prepare_attention = !serial;
+                    engine.overlap_kv = !serial;
                     engine.reset()?;
                     let tokens: Vec<_> = (0..107).collect();
                     let first = engine.forward(&tokens, batch(0, 107, Phase::Prefill))?;
@@ -78,6 +96,7 @@ fn ordered_tail_decode_retain_and_reset_use_the_same_buffers() {
                     assert_eq!(
                         engine.take_events()?.len(),
                         stages * (107_usize.div_ceil(rows) + 1 + 2_usize.div_ceil(rows))
+                            + if serial { 0 } else { stages + stages - 1 }
                     );
                     assert!(engine.take_events()?.is_empty());
                     assert_eq!(engine.free.len(), 2 * stages - 1);
@@ -86,6 +105,203 @@ fn ordered_tail_decode_retain_and_reset_use_the_same_buffers() {
             },
         )
         .unwrap();
+    }
+}
+
+#[test]
+fn attention_policies_handle_consecutive_decodes_to_capacity_and_reset() {
+    let stages = 16;
+    with_workers(
+        stages,
+        1,
+        |index, worker| {
+            worker.serve(&mut TestStage {
+                full_queue: None,
+                index,
+                end: stages,
+                next: None,
+            })
+        },
+        |engine| {
+            for (prepare, commit) in [(true, false), (false, true), (true, true), (false, false)] {
+                engine.prepare_attention = prepare;
+                engine.overlap_kv = commit;
+                engine.reset()?;
+                let prompt = (0..112).collect::<Vec<_>>();
+                engine.forward(&prompt, batch(0, 112, Phase::Prefill))?;
+                for position in 112..CAPACITY as usize {
+                    let token =
+                        engine.forward(&[position as u32], batch(position, 1, Phase::Decode))?;
+                    assert_eq!(token, Some((position + stages) as u32));
+                }
+                assert_eq!(engine.free.len(), 2 * stages - 1);
+                let auxiliary = usize::from(prepare) * stages + usize::from(commit) * (stages - 1);
+                assert_eq!(
+                    engine.take_events()?.len(),
+                    stages * CAPACITY as usize + 16 * auxiliary
+                );
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn preparation_forwards_before_local_upload_and_cancels_on_error() {
+    struct Probe<'a> {
+        index: usize,
+        relay: &'a Barrier,
+        preparations: &'a AtomicUsize,
+    }
+    impl Processor for Probe<'_> {
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn prepare_attention(&mut self, position: usize) -> Result<()> {
+            assert_eq!(position, 1);
+            self.preparations.fetch_add(1, Ordering::Relaxed);
+            self.relay.wait();
+            if self.index == 1 {
+                return Err("test position upload failure".into());
+            }
+            Ok(())
+        }
+        fn commit_position(&mut self, _: usize) -> Result<()> {
+            panic!("Failed preparation cannot commit");
+        }
+        fn process(
+            &mut self,
+            _: Option<u32>,
+            position: usize,
+            _: &mut Vec<u8>,
+            _: bool,
+            _: KvCommit,
+            _: Phase,
+        ) -> Result<Option<u32>> {
+            assert!(position == 0 || self.index == 0);
+            Ok(None)
+        }
+    }
+    let (done, receive) = sync_channel(1);
+    let thread = thread::spawn(move || {
+        let relay = Barrier::new(3);
+        let preparations = AtomicUsize::new(0);
+        let result = with_workers(
+            3,
+            1,
+            |index, worker| {
+                worker.serve(&mut Probe {
+                    index,
+                    relay: &relay,
+                    preparations: &preparations,
+                })
+            },
+            |engine| {
+                engine.prepare_attention = true;
+                engine.reset()?;
+                engine.forward(&[0], batch(0, 1, Phase::Prefill))?;
+                engine.forward(&[1], batch(1, 1, Phase::Decode))?;
+                Ok(())
+            },
+        );
+        done.send((
+            preparations.load(Ordering::Relaxed),
+            result.unwrap_err().to_string(),
+        ))
+        .unwrap();
+    });
+    let (count, error) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread.join().unwrap();
+    assert_eq!(count, 3);
+    assert!(error.contains("test position upload failure"), "{error}");
+}
+
+#[test]
+fn decode_waits_for_all_kv_commits_and_does_not_predict_on_failure() {
+    struct Consumer<'a> {
+        index: usize,
+        committed: &'a AtomicUsize,
+        fail_at: Option<usize>,
+        predictions: &'a AtomicUsize,
+    }
+    impl Processor for Consumer<'_> {
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn prepare_attention(&mut self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn commit_position(&mut self, position: usize) -> Result<()> {
+            assert_eq!(position, 1);
+            if self.fail_at == Some(self.index) {
+                return Err("test KV write failure".into());
+            }
+            self.committed.fetch_or(1 << self.index, Ordering::SeqCst);
+            Ok(())
+        }
+        fn process(
+            &mut self,
+            _: Option<u32>,
+            position: usize,
+            _: &mut Vec<u8>,
+            _: bool,
+            commit: KvCommit,
+            _: Phase,
+        ) -> Result<Option<u32>> {
+            if position == 0 {
+                assert_eq!(commit, KvCommit::Inline);
+            } else if self.index < 3 {
+                assert_eq!(commit, KvCommit::AfterHandoff);
+            } else {
+                assert_eq!(commit, KvCommit::Inline);
+                assert_eq!(self.committed.load(Ordering::SeqCst), 0b111);
+                self.predictions.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(42));
+            }
+            Ok(None)
+        }
+    }
+    for fail_at in [None, Some(0), Some(1), Some(2)] {
+        let (done, receive) = sync_channel(1);
+        let thread = thread::spawn(move || {
+            let predictions = AtomicUsize::new(0);
+            let committed = AtomicUsize::new(0);
+            let result = with_workers(
+                4,
+                1,
+                |index, worker| {
+                    worker.serve(&mut Consumer {
+                        index,
+                        committed: &committed,
+                        fail_at,
+                        predictions: &predictions,
+                    })
+                },
+                |engine| {
+                    engine.prepare_attention = true;
+                    engine.overlap_kv = true;
+                    engine.reset()?;
+                    engine.forward(&[0], batch(0, 1, Phase::Prefill))?;
+                    let token = engine.forward(&[1], batch(1, 1, Phase::Decode))?;
+                    assert_eq!(token, Some(42));
+                    Ok(())
+                },
+            );
+            done.send((
+                predictions.load(Ordering::Relaxed),
+                result.err().map(|e| e.to_string()),
+            ))
+            .unwrap();
+        });
+        let (count, error) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(count, usize::from(fail_at.is_none()));
+        if fail_at.is_some() {
+            assert!(error.unwrap().contains("test KV write failure"));
+        } else {
+            assert!(error.is_none());
+        }
     }
 }
 
