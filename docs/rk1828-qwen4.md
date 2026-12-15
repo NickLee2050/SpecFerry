@@ -9,8 +9,9 @@ head. The reference workload has a context capacity of 128 tokens (C128), 96 inp
 tokens and 16 generated tokens.
 
 Start with the [board build](#board-build) and [package format](#native-c128-generation-entry-point).
-For the fastest measured W8A16 schedule, follow the
-[single-request pipeline commands](rk1828-qwen4-pipeline-results.md#reproduction).
+The fastest measured W8A16 Decode schedule uses [paired device rows](rk1828-qwen4-decode-investigation-results.md#reproduction).
+Keep the [original pipeline](rk1828-qwen4-pipeline-results.md#reproduction) as a control.
+Check [device holds](rk1828-inference-roadmap.md#before-any-future-board-work) before any run.
 The [capacity estimates](rk1828-qwen4-capacity.md) cover other model sizes and precision choices.
 
 ## Board build
@@ -19,8 +20,7 @@ Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.75 or later and the matching R
 runtime and headers. The board binary reads token IDs. Model conversion, tokenization
 and CPU reference generation happen separately. The Rust crate uses no external crates.
 The example assumes the locally archived RKNN3 1.2.0 headers and a system RKNN3 library.
-If Cargo is outside `PATH`, add its toolchain directory first. On the measured board
-this was `/tmp/specferry-rust-local/bin`.
+If Cargo is outside `PATH`, add its toolchain directory first.
 
 ```bash
 build_dir="$PWD/build/rk1828-rust"
@@ -44,7 +44,7 @@ Each executable supports `--help` without opening a card.
 | Target | Purpose |
 | --- | --- |
 | `specferry_rk1828_qwen4_generate` | Complete C128 generation, history reuse, prefill scheduling and tracing |
-| `specferry_rk1828_projection` | [FP16 projection benchmark](#rust-projection-runner) |
+| `specferry_rk1828_projection` | [FP16 projection benchmark](#rust-projection-runner) and [isolated MoE](rk1828-qwen4-decode-results.md#real-layer-0-mixture-of-experts) |
 | `specferry_rk1828_pipeline` | [Graph handoff replay](#four-card-pipeline-replay) with explicit state and external inputs |
 | `specferry_rk1828_attention` | [Attention core and complete layer replay](#incremental-w8a16-attention-kv-synchronization) |
 | `specferry_rk1828_delta` | Replay a DeltaNet layer with optional frozen convolution and recurrent states |
@@ -146,12 +146,15 @@ the Qwen4 decoder composition. A reduced-shape four-card Session carried the PLE
 callback input and generated different IDs with the real PLE feature slice and its
 zero control at both precisions. See `.cache/rk1828/vendor-residual-session-20261210-lLxhjv/`.
 
-A genuine full-attention decoder layer with a reduced 4,096-token vocabulary slice
-passed fresh four-token prefill in the vendor Session. Its greedy ID matched and
-relative L2 over the slice was 5.416%. Subsequent retained-state calls diverged.
-The genuine streaming DeltaNet layer still fails `exConvStreaming` conversion.
-The zero-history control compiles but fails the Session cache-control port check.
-See `.cache/rk1828/qwen4-output-diagnosis-YJ4jaX5S/vendor-real-layer/` for both controls.
+The first real full-attention decoder with a 4,096-logit vocabulary slice
+matched a fresh four-row Prefill at 5.416% relative L2. Retained single-row
+calls diverged. See `.cache/rk1828/qwen4-output-diagnosis-YJ4jaX5S/vendor-real-layer/`
+for the original Session and streaming-convolution failures. The
+[follow-up](rk1828-qwen4-decode-investigation-results.md#official-llm-session)
+preserved streaming state controls while folding the initial convolution
+state. It exercised layers 2 and 3 jointly under actual Session Decode.
+The result depends on the compiled shapes. Even a finite callback needs
+checking against the reference for that prefix.
 
 The Rust n-gram hash produces the checkpoint's 16 head indices in order and resets
 its history after EOS. Its 10-token sequence, including consecutive EOS tokens,
@@ -170,8 +173,8 @@ export, the vendor compiler, package assembly and the independent CPU reference.
 | Backend | Decoder precision | Vocabulary head | Verified scope |
 | --- | --- | --- | --- |
 | SpecFerry general graphs | W8A16 | W6A16 | Four-card C128 generation, incremental KV, history reuse and overlapped M1 prefill |
-| SpecFerry general graphs | W4A16 | W6A16 | Four-card C128 serial generation with a known divergence at output 11 |
-| Rockchip LLM Session | W8A16 and W4A16 | W6A16 planned | Synthetic and reduced controls only, with conversion and state limitations described above |
+| SpecFerry general graphs | W4A16 | W6A16 | Four-card C128 serial generation and a checked four-worker layout, with a known divergence at output 11 |
+| Rockchip LLM Session | Real W8A16 fragments and synthetic W8A16/W4A16 controls | 4,096-logit slice for real layers | Prescribed-history replay. No full Qwen4 Session generation rate established. |
 
 The W8A16 and W4A16 labels describe the quantized weights and activation boundary.
 Internal accumulator precision requires separate evidence. The graph executor caps
@@ -279,7 +282,12 @@ overlaps successive prompt groups on the four cards using these same M1 graphs.
 See the [implementation and controlled measurements](rk1828-qwen4-pipeline-results.md)
 for host affinity, timeline interpretation and diagnostic commands.
 
-The experimental `--device-rows` option requires W8A16 M1 graphs and ranged KV.
+The experimental `--device-rows` option requires M1 graphs and ranged KV.
+On W4A16, ranged KV requires a single prompt with `--prefill-pipeline 1`,
+`--workers-per-card 4`, `--device-rows` and four core groups per card. Keep other
+W4A16 configurations on the original serial full-KV path. See the
+[Decode measurements](rk1828-qwen4-decode-results.md) for the precision
+comparison, forced histories and four-layer diagnostics.
 Within each decoder layer the projection reads the residual graph's uploaded
 hidden input. The residual graph reads the projection's injection scales directly.
 The attention core also consumes the projection output and passes its result
@@ -295,6 +303,34 @@ and a 256 KiB residual input allocation. Only the latter fits both contracts.
 The RKNN3 1.2.0 header does not guarantee cross-context reuse. Keep this option
 off by default and validate it again after SDK, model or placement changes.
 
+The [Decode follow-up](rk1828-qwen4-decode-followup-results.md) uses W8A16,
+`--attention-kv ranged --prefill-pipeline 1 --device-rows` and four or five
+workers per card with the matching core groups. Its switches are opt-in.
+
+| Option | Scope | Behavior |
+| --- | --- | --- |
+| `--ranged-hidden` | Prefill and Decode | Write the live 16 KiB row to the existing 256 KiB DeltaNet residual allocation. |
+| `--prepare-attention` | Decode | Upload the current rotary rows and mask before the hidden row arrives. |
+| `--overlap-kv` | Decode | Pass the hidden row downstream before committing KV. The last stage waits for all previous commits. |
+| `--overlap-ple` | Prefill and Decode | Project the current n-gram concurrently with layer 0. Join before the gate. |
+| `--device-ple-history` | Prefill and Decode | Exchange the PLE tail's two dedicated FP16 history buffers before the next position. |
+| `--adjacent-rows` | Prefill and Decode | Borrow a DeltaNet output directly for both attention consumers on eligible same-core pairs. |
+| `--paired-rows` | Prefill and Decode | Use five workers per card. Place each pair after the input stage on one core, passing one row directly into the next DeltaNet or attention layer. |
+| `--delta-threads 2` or `4` | Decode | Split disjoint heads across the calling CPU thread and sleeping helpers. The default is one thread. |
+
+For `--trace-request`, the `decode_prepare` and `decode_commit` spans capture
+work outside the main row intervals. Sum the call counts across all three
+phases. Concurrent spans can overlap. Both PLE switches reject tracing,
+four-layer diagnostics and `--compare-pipeline`. The four-layer replay has
+no eligible adjacent pair in its normal layout. Build the generator with
+its matching bridge for PLE exchange, CPU teams and output reservation.
+
+The [paired placement](rk1828-qwen4-decode-investigation-results.md#borrowing-rows-across-layers)
+uses `--paired-rows` in place of `--adjacent-rows`. It enables 19 device
+links instead of four. Each of nine DeltaNet producers reserves space for a
+256 KiB residual binding while preserving the 16 KiB row shape. The first
+worker continues to process the PLE gate between its two layers.
+
 For the full W8A16 pipeline with `--prefill-pipeline 1`, the optional
 `--workers-per-card` switch assigns consecutive groups of decoder layers
 to separate workers on each card. Two workers get five layers and four
@@ -308,12 +344,14 @@ The [placement module](../src/devices/rk1828/rust/src/qwen4_generate/placement.r
 maps each decoder layer to a core and splits the card's range into stages.
 The core grouping follows the worker count. For placement controls, use
 `--core-groups 2` with one worker, or `--core-groups 4` with two workers.
-Each split layout preserves the number of decoder layers per core. Only
-the two-group split also preserves the per-core count of each layer type.
+The ordinary split layouts preserve the number of decoder layers per core.
+Only the two-group split also preserves the per-core count of each layer
+type. The optional paired layout changes layer counts per core.
 
 Each worker owns its graph handles and state for their full lifetime. A
 per-card lock permits concurrent rows and prevents graph release during a
-sibling's row. Channel operations are outside the lock. The first attempt
+sibling's row. Pipeline handoffs are outside the lock. The early PLE worker
+uses its own graph and never takes that lock. The first attempt
 with overlapping core sets failed during graph execution. The disjoint
 placement is specific to this 40-layer package with ten layers per card.
 

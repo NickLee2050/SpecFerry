@@ -10,7 +10,12 @@ The board ran RKNN3 1.2.0 with package version 1.2.0a1.
 
 ## Main result
 
-For a single 96-input, 16-output request the fastest observed configuration
+This section compares the original pipeline layouts. The
+[subsequent Decode study](rk1828-qwen4-decode-followup-results.md)
+keeps the five-worker layout and reduces the latency of individual steps.
+
+For later Decode improvements see the [paired-row comparison](rk1828-qwen4-decode-investigation-results.md).
+For a single 96-input, 16-output request the fastest configuration in this sweep
 uses five workers per card and device rows. A device row lets one graph
 read an activation directly from another graph on the same card and core.
 Four workers per card are the recommended starting point. The fifth worker

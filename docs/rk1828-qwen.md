@@ -1,5 +1,6 @@
 # Qwen3.5-0.8B on RK1828
 
+For the latest W6A16 comparisons see [Prefill and Decode measurements](rk1828-qwen35-performance.md).
 The [rebuild guide](#rebuilding-the-board-models) identifies the x86 inputs and
 board evidence for the benchmarks below.
 
