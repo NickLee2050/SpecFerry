@@ -32,6 +32,16 @@ const FIVE_GROUPS: [u32; LAYERS] = [
     0, 3, 6, 6, 1, 2, 4, 5, 7, 7, // card 3
 ];
 
+// The front worker keeps layer 0 separate from the concurrent PLE projection.
+// Every other worker owns one core for both layers. Keep layer 9 on core 4
+// and leave card 3's core 0 available for the output head.
+const PAIRED: [u32; LAYERS] = [
+    2, 1, 0, 0, 3, 3, 7, 7, 4, 4, // card 0
+    4, 4, 2, 2, 5, 5, 0, 0, 3, 3, // card 1
+    6, 6, 4, 4, 7, 7, 2, 2, 5, 5, // card 2
+    3, 3, 6, 6, 1, 1, 4, 4, 7, 7, // card 3
+];
+
 type CoreMap = &'static [u32; LAYERS];
 
 pub(super) fn core_map(workers: usize, groups: usize) -> Result<Option<CoreMap>> {
@@ -50,6 +60,40 @@ pub(super) struct StagePlan {
     pub range: Range<usize>,
     pub(super) cores: Option<CoreMap>,
     pub(super) shared: Option<Arc<SharedCard>>,
+    delta_pair: bool,
+}
+
+impl StagePlan {
+    /// Links never cross a worker or a card boundary. A second DeltaNet
+    /// layer needs a larger residual allocation than an attention layer.
+    pub(super) fn adjacent_rows(&self) -> bool {
+        let first = self.range.start;
+        self.range.len() == 2
+            && (first % 4 == 2 || self.delta_pair)
+            && self
+                .cores
+                .is_some_and(|cores| cores[first] == cores[first + 1])
+    }
+
+    pub(super) fn output_capacity(&self, index: usize) -> usize {
+        // The deployed W8 residual binds 256 KiB, even for a 16 KiB row.
+        // The bridge still checks the actual consumer capacity at each link.
+        if self.delta_pair && index == self.range.start {
+            256 * 1024
+        } else {
+            0
+        }
+    }
+}
+
+pub(super) fn paired_plan(package: &Package<'_>) -> Result<Vec<StagePlan>> {
+    let mut stages = plan(package, 5, 5)?;
+    for stage in &mut stages {
+        stage.cores = Some(&PAIRED);
+        let first = stage.range.start;
+        stage.delta_pair = first != 0 && first % 4 == 0;
+    }
+    Ok(stages)
 }
 
 pub(super) fn plan(package: &Package<'_>, workers: usize, groups: usize) -> Result<Vec<StagePlan>> {
@@ -64,6 +108,7 @@ pub(super) fn plan(package: &Package<'_>, workers: usize, groups: usize) -> Resu
                 range,
                 cores,
                 shared: None,
+                delta_pair: false,
             });
             continue;
         }
@@ -81,6 +126,7 @@ pub(super) fn plan(package: &Package<'_>, workers: usize, groups: usize) -> Resu
                 range: range.start + pair[0]..range.start + pair[1],
                 cores,
                 shared: Some(Arc::clone(&shared)),
+                delta_pair: false,
             });
         }
     }
@@ -91,6 +137,63 @@ pub(super) fn plan(package: &Package<'_>, workers: usize, groups: usize) -> Resu
 mod tests {
     use super::super::{CORES_PER_CARD, PLE_BEFORE_LAYER};
     use super::*;
+
+    #[test]
+    fn paired_workers_reserve_only_delta_producers_and_keep_disjoint_cores() {
+        let manifest = super::super::tests::test_manifest();
+        let package = Package::parse(&manifest).unwrap();
+        let stages = paired_plan(&package).unwrap();
+        assert_eq!(stages.len(), 20);
+        assert_eq!(PAIRED[PLE_BEFORE_LAYER], 1);
+        assert_ne!(PAIRED[0], PAIRED[1]);
+        assert_eq!(PAIRED[9], 4);
+        assert!(!PAIRED[30..].contains(&0));
+        for card in stages.chunks_exact(5) {
+            let mut used = 0_u32;
+            for stage in card {
+                let first = stage.range.start;
+                assert_eq!(stage.adjacent_rows(), first != 0);
+                let reserved = first != 0 && first % 4 == 0;
+                assert_eq!(
+                    stage.output_capacity(first),
+                    if reserved { 256 * 1024 } else { 0 }
+                );
+                assert_eq!(stage.output_capacity(first + 1), 0);
+                let mut mask = 0_u32;
+                for index in stage.range.clone() {
+                    let core = PAIRED[index];
+                    assert!(core < CORES_PER_CARD as u32);
+                    mask |= 1 << core;
+                }
+                assert_eq!(used & mask, 0);
+                used |= mask;
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_rows_use_only_same_core_delta_attention_stages() {
+        let manifest = super::super::tests::test_manifest();
+        let package = Package::parse(&manifest).unwrap();
+        for (workers, expected) in [(4, vec![18, 38]), (5, vec![2, 18, 22, 38])] {
+            let plans = plan(&package, workers, workers).unwrap();
+            let selected = plans
+                .iter()
+                .filter(|p| p.adjacent_rows())
+                .map(|p| {
+                    let first = p.range.start;
+                    assert_eq!(p.range.end, first + 2);
+                    assert_eq!(
+                        package.layers[first].card(),
+                        package.layers[first + 1].card()
+                    );
+                    assert_eq!(p.cores.unwrap()[first], p.cores.unwrap()[first + 1]);
+                    first
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(selected, expected);
+        }
+    }
 
     #[test]
     fn workers_cover_all_layers_on_disjoint_cores_with_fixed_layer_counts() {

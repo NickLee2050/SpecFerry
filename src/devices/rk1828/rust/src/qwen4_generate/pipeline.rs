@@ -1,7 +1,7 @@
 //! One worker owns each stage. The coordinator recycles a fixed number of
 //! messages. No SDK graph, port or mutable state moves between threads.
 use super::diagnostics::Event;
-use super::stage::Stage;
+use super::stage::{KvCommit, Stage};
 use super::{Batch, Engine, Phase, Result, CAPACITY, HIDDEN_BYTES};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -13,6 +13,7 @@ struct Block {
     tokens: Vec<u32>,
     hidden: Vec<Vec<u8>>,
     prediction: Option<u32>,
+    overlap_kv: bool,
 }
 
 impl Block {
@@ -29,24 +30,31 @@ impl Block {
             tokens: Vec::with_capacity(rows),
             hidden: (0..rows).map(|_| vec![0; HIDDEN_BYTES]).collect(),
             prediction: None,
+            overlap_kv: false,
         }
     }
 }
 
 enum Command {
     Reset,
+    Prepare(Batch),
+    Committed(usize),
     Run(Block),
     Collect(Vec<Event>),
 }
 
 pub(super) trait Processor {
     fn reset(&mut self) -> Result<()>;
+    fn prepare_attention(&mut self, position: usize) -> Result<()>;
+    fn commit_position(&mut self, position: usize) -> Result<()>;
     fn process(
         &mut self,
         token: Option<u32>,
         position: usize,
         hidden: &mut Vec<u8>,
         predict: bool,
+        commit: KvCommit,
+        phase: Phase,
     ) -> Result<Option<u32>>;
 }
 
@@ -55,19 +63,30 @@ impl Processor for Stage<'_, '_, '_> {
         self.reset()
     }
 
+    fn prepare_attention(&mut self, position: usize) -> Result<()> {
+        self.prepare_attention(position)
+    }
+
+    fn commit_position(&mut self, position: usize) -> Result<()> {
+        self.commit_position(position)
+    }
+
     fn process(
         &mut self,
         token: Option<u32>,
         position: usize,
         hidden: &mut Vec<u8>,
         predict: bool,
+        commit: KvCommit,
+        phase: Phase,
     ) -> Result<Option<u32>> {
-        self.run_row(token, position, hidden, predict)
+        self.run_row(token, position, hidden, predict, commit, phase)
     }
 }
 
 pub(super) struct Worker<'a> {
     index: usize,
+    last: bool,
     input: Receiver<Command>,
     output: SyncSender<Command>,
     ready: SyncSender<()>,
@@ -75,6 +94,18 @@ pub(super) struct Worker<'a> {
 }
 
 impl Worker<'_> {
+    // A position tag follows the row in the same bounded FIFO. A stage can
+    // acknowledge only after both its own KV and the upstream KV are ready.
+    // Never wait on a channel while holding the per-card release lock.
+    fn wait_for_commit(&self, position: usize) -> Result<()> {
+        if self.index != 0
+            && !matches!(self.input.recv(), Ok(Command::Committed(p)) if p == position)
+        {
+            return Err(format!("Missing upstream KV commit at position {position}").into());
+        }
+        Ok(())
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -88,7 +119,19 @@ impl Worker<'_> {
             }
             let token = block.tokens.get(offset).copied();
             let predict = batch.last && offset + 1 == batch.rows;
-            block.prediction = stage.process(token, batch.position + offset, hidden, predict)?;
+            let commit = if block.overlap_kv && !self.last {
+                KvCommit::AfterHandoff
+            } else {
+                KvCommit::Inline
+            };
+            block.prediction = stage.process(
+                token,
+                batch.position + offset,
+                hidden,
+                predict,
+                commit,
+                batch.phase,
+            )?;
         }
         // Only the input stage needs the IDs. The allocation circulates with the hidden rows.
         block.tokens.clear();
@@ -98,19 +141,59 @@ impl Worker<'_> {
     pub fn serve(&self, stage: &mut impl Processor) -> Result<()> {
         self.ready.send(()).map_err(|_| "Startup cancelled")?;
         let mut expected = None;
+        let mut prepared = None;
         let mut events = Vec::new();
         while let Ok(mut command) = self.input.recv() {
             if self.cancelled.load(Ordering::Acquire) {
                 break;
             }
             let mut event = None;
+            let mut commit_after_send = None;
             match &mut command {
+                Command::Committed(_) => return Err("Unexpected KV commit message".into()),
                 Command::Reset => {
                     stage.reset()?;
                     expected = Some(0);
+                    prepared = None;
+                }
+                Command::Prepare(batch) => {
+                    let position = batch.position;
+                    if prepared.is_some()
+                        || expected != Some(position)
+                        || position >= CAPACITY as usize
+                        || batch.phase != Phase::Decode
+                        || batch.rows != 1
+                    {
+                        return Err(format!(
+                            "Invalid preparation for position {position}, expected {expected:?}"
+                        )
+                        .into());
+                    }
+                    // Relay before uploading. Per-hop FIFO order ensures the hidden
+                    // row cannot be consumed until this worker finishes its writes.
+                    if !self.last {
+                        self.output
+                            .send(Command::Prepare(*batch))
+                            .map_err(|_| "Downstream worker disconnected during preparation")?;
+                    }
+                    Event::attention(&mut events, self.index, *batch, "decode_prepare", || {
+                        stage.prepare_attention(position)
+                    })?;
+                    prepared = Some(position);
+                    continue;
                 }
                 Command::Run(block) => {
                     let batch = block.batch;
+                    if let Some(position) = prepared.take() {
+                        if batch.phase != Phase::Decode
+                            || batch.rows != 1
+                            || position != batch.position
+                        {
+                            return Err(
+                                "Prepared position must be consumed by its Decode row".into()
+                            );
+                        }
+                    }
                     if expected != Some(batch.position)
                         || batch.rows == 0
                         || batch.rows > block.hidden.len()
@@ -120,6 +203,18 @@ impl Worker<'_> {
                         return Err(
                             format!("Expected position {expected:?}, received {batch:?}").into(),
                         );
+                    }
+                    if block.overlap_kv {
+                        if batch.phase != Phase::Decode || batch.rows != 1 || !batch.last {
+                            return Err("Deferred KV requires a single Decode position".into());
+                        }
+                        if self.last {
+                            // No prediction or result may escape before all earlier
+                            // stages have committed this exact position.
+                            self.wait_for_commit(batch.position)?;
+                        } else {
+                            commit_after_send = Some(batch);
+                        }
                     }
                     let (result, sample) =
                         Event::measure(self.index, batch, || self.process(stage, block));
@@ -138,6 +233,15 @@ impl Worker<'_> {
                 event.sent = send.elapsed();
                 events.push(event);
             }
+            if let Some(batch) = commit_after_send {
+                Event::attention(&mut events, self.index, batch, "decode_commit", || {
+                    stage.commit_position(batch.position)
+                })?;
+                self.wait_for_commit(batch.position)?;
+                self.output
+                    .send(Command::Committed(batch.position))
+                    .map_err(|_| "Downstream worker disconnected before KV commit")?;
+            }
         }
         Ok(())
     }
@@ -149,6 +253,8 @@ pub(super) struct Pipeline {
     free: Vec<Block>,
     rows: usize,
     window: usize,
+    pub prepare_attention: bool,
+    pub overlap_kv: bool,
 }
 
 impl Pipeline {
@@ -185,6 +291,9 @@ impl Engine for Pipeline {
         {
             return Err("Invalid pipeline input".into());
         }
+        if self.prepare_attention && batch.phase == Phase::Decode {
+            self.send(Command::Prepare(batch))?;
+        }
         let mut submitted = 0;
         let mut received = 0;
         let mut pending = 0;
@@ -195,6 +304,7 @@ impl Engine for Pipeline {
                 let end = (submitted + self.rows).min(tokens.len());
                 block.tokens.extend_from_slice(&tokens[submitted..end]);
                 block.prediction = None;
+                block.overlap_kv = self.overlap_kv && batch.phase == Phase::Decode;
                 block.batch = Batch {
                     position: batch.position + submitted,
                     rows: end - submitted,
@@ -257,6 +367,7 @@ pub(super) fn with_workers(
             let (signal, started) = sync_channel(0);
             let links = Worker {
                 index,
+                last: index + 1 == stages,
                 input: receiver,
                 output,
                 ready: signal,
@@ -286,6 +397,8 @@ pub(super) fn with_workers(
             output: receiver,
             rows,
             window,
+            prepare_attention: false,
+            overlap_kv: false,
             free: (0..window).map(|_| Block::new(rows)).collect(),
         };
         let result = if ready {

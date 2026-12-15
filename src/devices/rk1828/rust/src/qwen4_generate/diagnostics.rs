@@ -39,6 +39,7 @@ impl Diagnostics {
 pub(super) struct Event {
     stage: usize,
     batch: Batch,
+    phase: &'static str,
     start: Instant,
     end: Instant,
     totals: Totals,
@@ -59,12 +60,34 @@ impl Event {
         let event = Self {
             stage,
             batch,
+            phase: match batch.phase {
+                Phase::Prefill => "prefill",
+                Phase::Decode => "decode",
+            },
             start,
             end: Instant::now(),
             totals,
             sent: Duration::ZERO,
         };
         (result, Some(event))
+    }
+
+    /// Attribute transfers outside a stage's row processing to their own
+    /// intervals. No incoming queue time belongs to these local operations.
+    pub fn attention(
+        events: &mut Vec<Self>,
+        stage: usize,
+        mut batch: Batch,
+        phase: &'static str,
+        operation: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        batch.queued = None;
+        let (result, sample) = Self::measure(stage, batch, operation);
+        if let Some(mut event) = sample {
+            event.phase = phase;
+            events.push(event);
+        }
+        result
     }
 
     /// The incoming delay includes queueing and host scheduling. Outgoing send
@@ -75,10 +98,7 @@ impl Event {
         writeln!(file, "stage,phase,position,rows,start_ns,end_ns,incoming_ns,send_ns,graph_ns,read_ns,write_ns,transfer_ns,encoder_ns,delta_ns,graph_calls,reads,writes,transfers")?;
         for event in events {
             let batch = event.batch;
-            let phase = match batch.phase {
-                Phase::Prefill => "prefill",
-                Phase::Decode => "decode",
-            };
+            let phase = event.phase;
             let elapsed = |instant: Instant| instant.duration_since(origin).as_nanos();
             let incoming = batch
                 .queued
