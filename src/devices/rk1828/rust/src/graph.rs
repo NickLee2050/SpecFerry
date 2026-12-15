@@ -28,15 +28,17 @@ pub enum TensorLayout {
 }
 
 extern "C" {
-    fn specferry_rk1828_open(
+    fn specferry_rk1828_open_with_output_capacity(
         device: *const c_char,
         directory: *const c_char,
         inputs: c_uint,
         outputs: c_uint,
         first_core: c_uint,
+        output_capacity: usize,
         graph: *mut *mut c_void,
         error: *mut c_char,
     ) -> c_int;
+    fn specferry_rk1828_core_mask(graph: *const c_void) -> c_uint;
     fn specferry_rk1828_bind(
         graph: *mut c_void,
         name: *const c_char,
@@ -118,6 +120,12 @@ extern "C" {
         input: Binding,
         error: *mut c_char,
     ) -> c_int;
+    fn specferry_rk1828_swap_state(
+        graph: *mut c_void,
+        output: Binding,
+        input: Binding,
+        error: *mut c_char,
+    ) -> c_int;
     fn specferry_rk1828_close(graph: *mut c_void, error: *mut c_char) -> c_int;
 }
 
@@ -134,18 +142,32 @@ impl Graph {
         outputs: u32,
         first_core: u32,
     ) -> Result<Self, String> {
+        Self::open_with_output_capacity(device, directory, inputs, outputs, first_core, 0)
+    }
+
+    /// Reserve extra backing for a single output consumed by a more padded input.
+    /// This does not relax any row, device or core compatibility checks.
+    pub fn open_with_output_capacity(
+        device: &OsStr,
+        directory: &Path,
+        inputs: u32,
+        outputs: u32,
+        first_core: u32,
+        output_capacity: usize,
+    ) -> Result<Self, String> {
         let device = CString::new(device.as_bytes()).map_err(|error| error.to_string())?;
         let directory =
             CString::new(directory.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
         let mut handle = ptr::null_mut();
         // The strings and output pointer are live for the duration of open.
         call(|error| unsafe {
-            specferry_rk1828_open(
+            specferry_rk1828_open_with_output_capacity(
                 device.as_ptr(),
                 directory.as_ptr(),
                 inputs,
                 outputs,
                 first_core,
+                output_capacity,
                 &mut handle,
                 error,
             )
@@ -159,6 +181,12 @@ impl Graph {
 
     fn handle(&self) -> *mut c_void {
         self.handle.expect("graph already closed").as_ptr()
+    }
+
+    /// Requested placement using the width returned by the compiled graph.
+    pub fn core_mask(&self) -> u32 {
+        // The bridge only reads the placement of this live graph.
+        unsafe { specferry_rk1828_core_mask(self.handle()) }
     }
 
     pub fn bind(
@@ -209,6 +237,7 @@ impl Graph {
             graph: self,
             binding,
             output,
+            ranged_write: false,
         })
     }
 
@@ -310,6 +339,7 @@ pub struct Port<'graph> {
     graph: &'graph Graph,
     binding: Binding,
     output: bool,
+    ranged_write: bool,
 }
 
 pub struct Fp16Tensor<'graph>(Port<'graph>);
@@ -364,6 +394,25 @@ impl Fp16Tensor<'_> {
         self.0.commit_to(&input.0)
     }
 
+    /// Rotate dedicated buffers before the next run, after all snapshots and output reads.
+    pub(crate) fn swap_state_with(&self, input: &Self) -> Result<(), String> {
+        let (output, input) = (&self.0, &input.0);
+        if !output.output
+            || input.output
+            || !ptr::eq(output.graph, input.graph)
+            || !output.graph.output_ready.get()
+        {
+            return Err(
+                "State exchange requires an output and input of the completed graph".into(),
+            );
+        }
+        // Fail closed. On success the previous output now backs the input.
+        output.graph.output_ready.set(false);
+        call(|error| unsafe {
+            specferry_rk1828_swap_state(output.graph.handle(), output.binding, input.binding, error)
+        })
+    }
+
     pub fn write(&self, values: &[u16]) -> Result<(), String> {
         let _timer = Activity::Write.start();
         let port = &self.0;
@@ -401,6 +450,25 @@ impl Fp16Tensor<'_> {
 }
 
 impl Port<'_> {
+    /// Transfer just the contiguous FP16 row. The consumer still owns its
+    /// original, possibly larger, allocation for every graph invocation.
+    pub(crate) fn enable_ranged_write(&mut self, expected_allocation: usize) -> Result<(), String> {
+        // The port borrows this allocation for the lifetime of its owning graph.
+        let allocation = unsafe { specferry_rk1828_port_allocation_bytes(self.binding) };
+        if self.output
+            || self.row_bytes() == 0
+            || self.row_bytes() >= allocation
+            || allocation != expected_allocation
+        {
+            return Err(format!(
+                "Expected a padded input allocation of {expected_allocation} bytes, got {allocation} for {} bytes",
+                self.row_bytes()
+            ));
+        }
+        self.ranged_write = true;
+        Ok(())
+    }
+
     pub fn row_bytes(&self) -> usize {
         self.binding.fp16_row_bytes
     }
@@ -453,6 +521,22 @@ impl Port<'_> {
             return Err("Write requires a graph input".into());
         }
         self.graph.output_ready.set(false);
+        if self.ranged_write {
+            if source.len() != self.row_bytes() {
+                return Err("Expected a complete FP16 input row".into());
+            }
+            // The range bridge checks contiguity, type and allocation bounds.
+            return call(|error| unsafe {
+                specferry_rk1828_write_fp16_range(
+                    self.graph.handle(),
+                    self.binding,
+                    0,
+                    source.as_ptr().cast(),
+                    source.len(),
+                    error,
+                )
+            });
+        }
         // The bridge copies the slice into its bound buffer and synchronizes before returning.
         call(|error| unsafe {
             specferry_rk1828_write_row(

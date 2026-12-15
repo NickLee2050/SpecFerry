@@ -16,7 +16,7 @@ void check(int status, const char *operation) {
 
 Graph::Graph(std::string device, const std::filesystem::path &directory,
              std::initializer_list<unsigned> allowed_input_counts, unsigned outputs,
-             unsigned first_core)
+             unsigned first_core, std::size_t output_capacity)
     : device_(std::move(device)) {
   const auto model = directory / "model.rknn";
   const auto weights = directory / "model.weight";
@@ -52,14 +52,17 @@ Graph::Graph(std::string device, const std::filesystem::path &directory,
       throw std::invalid_argument("Compiled graph has an unexpected number of ports");
     }
     bind(inputs_, count.n_input, RKNN3_QUERY_INPUT_ATTR);
-    bind(outputs_, count.n_output, RKNN3_QUERY_OUTPUT_ATTR);
+    if (output_capacity && count.n_output != 1) {
+      throw std::invalid_argument("Reserved output capacity requires a single output");
+    }
+    bind(outputs_, count.n_output, RKNN3_QUERY_OUTPUT_ATTR, output_capacity);
   } catch (...) {
     release();
     throw;
   }
 }
 
-void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command) {
+void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command, std::size_t minimum) {
   constexpr std::size_t limit = 1ULL << 30;
   if (!count || count > max_ports) {
     throw std::runtime_error("Invalid RK1828 graph port count");
@@ -75,13 +78,18 @@ void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command) {
         attr.aligned_size > limit - bytes_) {
       throw std::runtime_error("Invalid tensor name, allocation size or duplicate port");
     }
-    auto *mem =
-        rknn3_create_mem(context_, attr.aligned_size, attr.core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    // A downstream residual can require a larger allocation for the same logical row.
+    // Leave the SDK's queried tensor descriptor untouched.
+    const auto size = std::max<std::size_t>(attr.aligned_size, minimum);
+    if (size > limit - bytes_) {
+      throw std::invalid_argument("Output capacity exceeds the tensor payload limit");
+    }
+    auto *mem = rknn3_create_mem(context_, size, attr.core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
     if (!mem) {
       throw std::runtime_error("Allocation failed for " + std::string(attr.name));
     }
     allocations_.push_back(mem);
-    if (!mem->virt_addr || mem->size < attr.aligned_size || mem->size > limit - bytes_) {
+    if (!mem->virt_addr || mem->size < size || mem->size > limit - bytes_) {
       throw std::runtime_error("Invalid buffer for " + std::string(attr.name));
     }
     bytes_ += mem->size;
