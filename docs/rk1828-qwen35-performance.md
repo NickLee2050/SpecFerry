@@ -104,6 +104,14 @@ and two consecutive M64 blocks per layer with serial FP64.
 | Board, isolated solve | Worst row and state errors 0.205% and 0.239%, both layer 4. Four repeats agreed bitwise. |
 | Board, two blocks | Median 10.48 ms graph, 34.58 ms with staging. Layer 0 took 10.45 ms vs 10.30 ms previously. |
 
+To reconstruct the isolated ONNX core, run
+`python -m tools.deploy.export.rk1828.qwen_delta_chunk --width 64 chunk.onnx`
+in the reference environment. Widths 32 and 64 use the same balanced solve.
+The [CPU test](../tests/unit/tools/test_qwen_delta_chunk.py) checks two
+consecutive chunks against serial FP64, including zero decay. Inputs come
+from the front projection and convolution. The core has no weights and
+does not include those operations, the FFN or the layer 8 fallback.
+
 ### Repeatability
 
 Keep the two known problems separate.
