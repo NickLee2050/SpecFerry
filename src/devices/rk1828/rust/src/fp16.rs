@@ -1,3 +1,8 @@
+/// Check little-endian binary16 data without converting or accepting a partial word.
+pub fn finite_fp16(bytes: &[u8]) -> bool {
+    bytes.len() % 2 == 0 && bytes.chunks_exact(2).all(|pair| pair[1] & 0x7c != 0x7c)
+}
+
 pub(crate) fn to_float(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let fraction = u32::from(bits & 0x03ff);
@@ -42,7 +47,15 @@ pub(crate) fn from_float(value: f32) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{from_float, to_float};
+    use super::{finite_fp16, from_float, to_float};
+
+    #[test]
+    fn rejects_truncated_and_nonfinite_half_words() {
+        assert!(finite_fp16(&[0, 0x80, 0xff, 0x7b]));
+        assert!(!finite_fp16(&[0]));
+        assert!(!finite_fp16(&[0, 0xfc]));
+        assert!(!finite_fp16(&[1, 0x7c]));
+    }
 
     #[test]
     fn preserves_every_binary16_bit_pattern() {
