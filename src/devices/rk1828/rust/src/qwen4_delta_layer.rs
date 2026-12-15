@@ -1,6 +1,6 @@
 use crate::fp16::{from_float, to_float};
 use crate::graph::{Fp16Tensor, Graph, Port, TensorLayout};
-use crate::qwen4_delta::DeltaM1;
+use crate::qwen4_delta::{DeltaM1, DeltaTeam};
 use crate::timing::Activity;
 
 const STREAM_WIDTH: usize = 8192;
@@ -151,6 +151,15 @@ impl<'graph> DeltaLayer<'graph> {
         })
     }
 
+    /// The W8 residual port holds one 16 KiB row in a 256 KiB allocation.
+    /// Both the projection and suffix consume only that first row.
+    pub fn enable_ranged_hidden(&mut self) -> Result<(), String> {
+        if !self.device_rows || self.block.is_some() {
+            return Err("Ranged hidden writes require device rows and M1 DeltaNet".into());
+        }
+        self.post_residual.enable_ranged_write(256 * 1024)
+    }
+
     pub fn with_device_rows(mut self, enabled: bool) -> Self {
         self.device_rows = enabled;
         self
@@ -182,10 +191,47 @@ impl<'graph> DeltaLayer<'graph> {
     }
 
     pub fn run(&mut self, hidden: &[u8], output: &mut [u8]) -> Result<(), String> {
+        self.run_with_team(hidden, output, None)
+    }
+
+    pub fn run_with_team(
+        &mut self,
+        hidden: &[u8],
+        output: &mut [u8],
+        team: Option<&DeltaTeam>,
+    ) -> Result<(), String> {
+        if output.len() != STREAM_WIDTH * 2 {
+            return Err("Unexpected Qwen4 hyper-connection row size".into());
+        }
+        self.execute_row(hidden, team)?;
+        self.post_output.read_row(output)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Lend the completed suffix row only within a synchronous downstream call.
+    /// The original host row becomes reusable once both DeltaNet graphs complete.
+    pub(crate) fn forward_row(
+        &mut self,
+        hidden: &mut [u8],
+        team: Option<&DeltaTeam>,
+        consume: impl FnOnce(&Port<'graph>, &mut [u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.device_rows || self.block.is_some() {
+            return Err("Forwarding requires a device-row M1 DeltaNet layer".into());
+        }
+        self.execute_row(hidden, team)?;
+        consume(&self.post_output, hidden)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    // Leave the layer invalid until the host read or downstream consumption succeeds.
+    fn execute_row(&mut self, hidden: &[u8], team: Option<&DeltaTeam>) -> Result<(), String> {
         if self.failed {
             return Err("Qwen4 layer must reset or restore state after a failed step".into());
         }
-        if hidden.len() != STREAM_WIDTH * 2 || output.len() != STREAM_WIDTH * 2 {
+        if hidden.len() != STREAM_WIDTH * 2 {
             return Err("Unexpected Qwen4 hyper-connection row size".into());
         }
         self.failed = true;
@@ -200,6 +246,36 @@ impl<'graph> DeltaLayer<'graph> {
                 .run()
                 .map_err(|error| format!("DeltaNet projection graph: {error}"))?;
         }
+        self.advance_projection(team)?;
+        self.finish(hidden, false)
+    }
+
+    /// The first layer owns the larger output backing until both consumers finish.
+    pub fn run_after_delta(
+        &mut self,
+        first: &mut DeltaLayer<'graph>,
+        hidden: &mut [u8],
+        team: Option<&DeltaTeam>,
+    ) -> Result<(), String> {
+        if self.failed || !self.device_rows || self.block.is_some() {
+            return Err("Linked DeltaNet requires healthy M1 device rows".into());
+        }
+        self.failed = true;
+        first.forward_row(hidden, team, |row, output| {
+            self.pre.run_with_rows([(row, &self.pre_input)])?;
+            self.advance_projection(team)?;
+            self.post_mixer.write_row(&self.mixer_bytes)?;
+            self.post.run_with_rows([
+                (&self.pre_scales, &self.post_scales),
+                (row, &self.post_residual),
+            ])?;
+            self.post_output.read_row(output)
+        })?;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn advance_projection(&mut self, team: Option<&DeltaTeam>) -> Result<(), String> {
         self.pre_projection.read_row(&mut self.projection_bytes)?;
         let conversion_and_state = Activity::Delta.start();
         for (value, raw) in self
@@ -209,10 +285,8 @@ impl<'graph> DeltaLayer<'graph> {
         {
             *value = to_float(u16::from_le_bytes([raw[0], raw[1]]));
         }
-        self.advance()?;
+        self.advance(team)?;
         drop(conversion_and_state);
-        self.finish(hidden, output, false)?;
-        self.failed = false;
         Ok(())
     }
 
@@ -252,8 +326,9 @@ impl<'graph> DeltaLayer<'graph> {
             {
                 *value = to_float(word);
             }
-            self.advance()?;
-            self.finish(input, output, true)?;
+            self.advance(None)?;
+            self.finish(input, true)?;
+            self.post_output.read_row(output)?;
         }
         self.failed = false;
         Ok(())
@@ -300,20 +375,23 @@ impl<'graph> DeltaLayer<'graph> {
         suffix.run(&block.inputs, output)
     }
 
-    fn advance(&mut self) -> Result<(), String> {
-        self.delta.advance(&self.projection, &mut self.mixer)?;
+    fn advance(&mut self, team: Option<&DeltaTeam>) -> Result<(), String> {
+        match team {
+            Some(team) => team.advance(&mut self.delta, &self.projection, &mut self.mixer)?,
+            None => self.delta.advance(&self.projection, &mut self.mixer)?,
+        }
         for (bytes, &value) in self.mixer_bytes.chunks_exact_mut(2).zip(&self.mixer) {
             bytes.copy_from_slice(&from_float(value).to_le_bytes());
         }
         Ok(())
     }
 
-    fn finish(&self, hidden: &[u8], output: &mut [u8], block: bool) -> Result<(), String> {
+    fn finish(&self, hidden: &[u8], block: bool) -> Result<(), String> {
         if self.device_rows && !block {
             self.post_mixer.write_row(&self.mixer_bytes)?;
-            self.post
-                .run_with_rows([(&self.pre_scales, &self.post_scales)])?;
-            return self.post_output.read_row(output);
+            return self
+                .post
+                .run_with_rows([(&self.pre_scales, &self.post_scales)]);
         }
         let scales = if block {
             // The original M1 gate preserves injection values at sigmoid saturation.
@@ -332,7 +410,6 @@ impl<'graph> DeltaLayer<'graph> {
         scales.transfer_to(&self.post_scales)?;
         self.post
             .run()
-            .map_err(|error| format!("DeltaNet residual and MoE graph: {error}"))?;
-        self.post_output.read_row(output)
+            .map_err(|error| format!("DeltaNet residual and MoE graph: {error}"))
     }
 }

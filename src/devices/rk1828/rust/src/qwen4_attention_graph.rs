@@ -1,5 +1,7 @@
 use crate::graph::{Fp16Tensor, Graph, Port, TensorLayout};
 use crate::qwen4_attention::AttentionCache;
+use crate::qwen4_delta::DeltaTeam;
+use crate::qwen4_delta_layer::DeltaLayer;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,25 @@ const SCALES_BYTES: usize = 4 * 2;
 const STRIPE: usize = (HEAD_WIDTH * LANES) as usize;
 const PRESENT: usize = (HEADS * CAPACITY * HEAD_WIDTH) as usize;
 const SCRATCH: usize = ((CAPACITY - 1) * HEAD_WIDTH) as usize;
+
+// Only the worker that owns the graph may write the position inputs.
+// Save the small rotary rows so an unrelated request can never consume them.
+#[derive(PartialEq, Eq)]
+struct PreparedPosition {
+    position: usize,
+    cos: [u8; ROTARY_BYTES],
+    sin: [u8; ROTARY_BYTES],
+}
+
+impl PreparedPosition {
+    fn new(position: usize, cos: &[u8], sin: &[u8]) -> Result<Self, String> {
+        Ok(Self {
+            position,
+            cos: cos.try_into().map_err(|_| "Invalid rotary cosine row")?,
+            sin: sin.try_into().map_err(|_| "Invalid rotary sine row")?,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum KvMode {
@@ -64,6 +85,13 @@ pub struct KvProfile {
     pub append: Duration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCommit {
+    Inline,
+    AfterHandoff,
+}
+
+#[derive(Clone, Copy)]
 enum AttentionInput<'a, 'graph> {
     Host(&'a [u8]),
     Device(&'a Port<'graph>),
@@ -86,6 +114,7 @@ pub struct AttentionStep<'graph> {
     values: Vec<u16>,
     mode: KvMode,
     initialized: bool,
+    prepared: Option<PreparedPosition>,
     failed: bool,
     profile: Option<KvProfile>,
 }
@@ -124,6 +153,7 @@ impl<'graph> AttentionStep<'graph> {
             values: vec![0; PRESENT],
             mode,
             initialized: false,
+            prepared: None,
             failed: false,
             profile: None,
         })
@@ -131,6 +161,7 @@ impl<'graph> AttentionStep<'graph> {
 
     pub fn reset(&mut self) {
         self.cache.reset();
+        self.prepared = None;
         self.initialized = false;
         self.failed = false;
     }
@@ -142,6 +173,7 @@ impl<'graph> AttentionStep<'graph> {
         values: &[u16],
     ) -> Result<(), String> {
         self.cache.restore_prefix(occupied, keys, values)?;
+        self.prepared = None;
         self.initialized = false;
         self.failed = false;
         Ok(())
@@ -167,6 +199,25 @@ impl<'graph> AttentionStep<'graph> {
             self.failed = false;
             self.initialized = true;
         }
+        Ok(())
+    }
+
+    fn prepare_position(&mut self, position: usize, cos: &[u8], sin: &[u8]) -> Result<(), String> {
+        if self.mode != KvMode::Ranged
+            || self.prepared.is_some()
+            || position != self.cache.occupied()
+        {
+            return Err("Unexpected attention preparation request".into());
+        }
+        let prepared = PreparedPosition::new(position, cos, sin)?;
+        self.initialize()?;
+        let (_, _, mask) = self.cache.inputs()?;
+        self.failed = true;
+        self.cos.write_row(cos)?;
+        self.sin.write_row(sin)?;
+        self.mask.write(mask)?;
+        self.prepared = Some(prepared);
+        self.failed = false;
         Ok(())
     }
 
@@ -250,6 +301,20 @@ impl<'graph> AttentionStep<'graph> {
         capture: bool,
         consume: impl FnOnce(&Port<'graph>) -> Result<(), String>,
     ) -> Result<Duration, String> {
+        let elapsed = self.evaluate(hidden, cos, sin)?;
+        self.read_present()?;
+        // Consume the result before KV writes invalidate the core's outputs.
+        consume(&self.attention)?;
+        self.update_cache(capture)?;
+        Ok(elapsed)
+    }
+
+    fn evaluate(
+        &mut self,
+        hidden: AttentionInput<'_, 'graph>,
+        cos: &[u8],
+        sin: &[u8],
+    ) -> Result<Duration, String> {
         self.initialize()?;
         let position = self.cache.occupied();
         let (keys, values, mask) = self.cache.inputs()?;
@@ -257,8 +322,15 @@ impl<'graph> AttentionStep<'graph> {
         if let AttentionInput::Host(bytes) = hidden {
             self.hidden.write_row(bytes)?;
         }
-        self.cos.write_row(cos)?;
-        self.sin.write_row(sin)?;
+        let prepared = self.prepared.take();
+        if let Some(ready) = &prepared {
+            if ready.position != position || ready.cos != cos || ready.sin != sin {
+                return Err("Attention position inputs do not match the prepared row".into());
+            }
+        } else {
+            self.cos.write_row(cos)?;
+            self.sin.write_row(sin)?;
+        }
         if self.mode == KvMode::Full {
             let start = self.profile.as_ref().map(|_| Instant::now());
             self.past_k.write(keys)?;
@@ -268,18 +340,21 @@ impl<'graph> AttentionStep<'graph> {
                 profile.write.record(start, 2, bytes);
             }
         }
-        self.mask.write(mask)?;
+        if prepared.is_none() {
+            self.mask.write(mask)?;
+        }
 
         let start = Instant::now();
         match hidden {
             AttentionInput::Host(_) => self.graph.run()?,
             AttentionInput::Device(port) => self.graph.run_with_rows([(port, &self.hidden)])?,
         }
-        let elapsed = start.elapsed();
+        // Stay invalid for subsequent calls until the cache update succeeds.
+        Ok(start.elapsed())
+    }
 
-        self.read_present()?;
-        // Consume the result before KV writes invalidate the core's outputs.
-        consume(&self.attention)?;
+    fn update_cache(&mut self, capture: bool) -> Result<(), String> {
+        let position = self.cache.occupied();
         let start = self.profile.as_ref().map(|_| Instant::now());
         self.cache.append(&self.keys, &self.values)?;
         if let (Some(profile), Some(start)) = (&mut self.profile, start) {
@@ -320,7 +395,7 @@ impl<'graph> AttentionStep<'graph> {
             }
         }
         self.failed = false;
-        Ok(elapsed)
+        Ok(())
     }
 }
 
@@ -337,6 +412,7 @@ pub struct AttentionLayer<'graph> {
     output: Port<'graph>,
     step: AttentionStep<'graph>,
     device_rows: bool,
+    pending_commit: Option<usize>,
     mixed_bytes: Vec<u8>,
     attention_bytes: Vec<u8>,
     failed: bool,
@@ -369,6 +445,7 @@ impl<'graph> AttentionLayer<'graph> {
             output: post.bind("output", true, STREAM_BYTES)?,
             step: AttentionStep::with_mode(core, mode)?,
             device_rows: false,
+            pending_commit: None,
             mixed_bytes: vec![0; ATTENTION_BYTES],
             attention_bytes: vec![0; ATTENTION_BYTES],
             failed: false,
@@ -382,11 +459,68 @@ impl<'graph> AttentionLayer<'graph> {
 
     pub fn reset(&mut self) {
         self.step.reset();
+        self.pending_commit = None;
         self.failed = false;
     }
 
     pub fn initialize_kv(&mut self) -> Result<(), String> {
-        self.step.initialize()
+        if let Err(error) = self.step.initialize() {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Upload position-only inputs before the hidden row arrives. This neither
+    /// advances KV nor predicts any token. The matching execution consumes them.
+    pub fn prepare_position(
+        &mut self,
+        position: usize,
+        cos: &[u8],
+        sin: &[u8],
+    ) -> Result<(), String> {
+        if self.failed || !self.device_rows {
+            return Err("Attention preparation requires a healthy device-row layer".into());
+        }
+        // A partial upload invalidates the whole layer, including access to
+        // its host mirror, until an explicit reset or verified prefix restore.
+        self.failed = true;
+        self.step.prepare_position(position, cos, sin)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Capture the two live lanes of the host KV mirror in the dense prefix
+    /// layout accepted by restore_prefix. Unoccupied positions stay zero.
+    pub fn snapshot_prefix(&self, occupied: usize) -> Result<(Vec<u16>, Vec<u16>), String> {
+        if self.failed || occupied != self.step.cache.occupied() {
+            return Err("Invalid attention checkpoint position".into());
+        }
+        let (keys, values, _) = self.step.next_inputs()?;
+        let unpack = |packed: &[u16]| {
+            let mut dense = vec![0; HEADS as usize * SCRATCH];
+            for head in 0..HEADS as usize {
+                for column in 0..occupied * HEAD_WIDTH as usize {
+                    dense[head * SCRATCH + column] = packed[column * LANES as usize + head];
+                }
+            }
+            dense
+        };
+        Ok((unpack(keys), unpack(values)))
+    }
+
+    pub fn restore_prefix(
+        &mut self,
+        occupied: usize,
+        keys: &[u16],
+        values: &[u16],
+    ) -> Result<(), String> {
+        self.failed = true;
+        self.step.restore_prefix(occupied, keys, values)?;
+        self.pending_commit = None;
+        self.initialize_kv()?;
+        self.failed = false;
+        Ok(())
     }
 
     pub fn enable_kv_profile(&mut self) {
@@ -397,6 +531,83 @@ impl<'graph> AttentionLayer<'graph> {
         self.step.profile.as_ref()
     }
 
+    fn check_device_position(&self, position: usize) -> Result<(), String> {
+        if self.failed
+            || !self.device_rows
+            || self.step.mode != KvMode::Ranged
+            || position != self.step.cache.occupied()
+        {
+            return Err(
+                "Expected the current ranged device row of a healthy attention layer".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Execute a same-worker DeltaNet and attention pair. Both attention graphs
+    /// borrow the same completed row, and only the final result returns to the host.
+    pub fn run_after_delta(
+        &mut self,
+        delta: &mut DeltaLayer<'graph>,
+        team: Option<&DeltaTeam>,
+        position: usize,
+        hidden: &mut [u8],
+        rotary: (&[u8], &[u8]),
+        commit: KvCommit,
+        capture: bool,
+    ) -> Result<Option<&AttentionStep<'graph>>, String> {
+        self.check_device_position(position)?;
+        let deferred = (commit == KvCommit::AfterHandoff).then_some(position);
+        // A deferred step cannot expose state until commit_position completes.
+        let capture_now = capture && deferred.is_none();
+        delta.forward_row(hidden, team, |row, output| {
+            self.run_step(
+                AttentionInput::Device(row),
+                rotary.0,
+                rotary.1,
+                output,
+                capture_now,
+                deferred,
+            )
+        })?;
+        Ok(capture_now.then_some(&self.step))
+    }
+
+    /// Publish only the hidden output. The same owner must finish this
+    /// position before exposing its KV state or starting another graph step.
+    pub fn run_before_commit(
+        &mut self,
+        position: usize,
+        hidden: &[u8],
+        cos: &[u8],
+        sin: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), String> {
+        self.check_device_position(position)?;
+        self.run_step(
+            AttentionInput::Host(hidden),
+            cos,
+            sin,
+            output,
+            false,
+            Some(position),
+        )
+    }
+
+    pub fn commit_position(
+        &mut self,
+        position: usize,
+        capture: bool,
+    ) -> Result<&AttentionStep<'graph>, String> {
+        if self.pending_commit.take() != Some(position) {
+            return Err("Missing or out-of-order attention commit".into());
+        }
+        self.step.read_present()?;
+        self.step.update_cache(capture)?;
+        self.failed = false;
+        Ok(&self.step)
+    }
+
     pub fn run(
         &mut self,
         hidden: &[u8],
@@ -404,7 +615,7 @@ impl<'graph> AttentionLayer<'graph> {
         sin: &[u8],
         output: &mut [u8],
     ) -> Result<(), String> {
-        self.run_step(hidden, cos, sin, output, false)
+        self.run_step(AttentionInput::Host(hidden), cos, sin, output, false, None)
     }
 
     /// Read the device's full present K/V before publishing the new input stripe.
@@ -416,41 +627,60 @@ impl<'graph> AttentionLayer<'graph> {
         sin: &[u8],
         output: &mut [u8],
     ) -> Result<&AttentionStep<'graph>, String> {
-        self.run_step(hidden, cos, sin, output, true)?;
+        self.run_step(AttentionInput::Host(hidden), cos, sin, output, true, None)?;
         Ok(&self.step)
     }
 
     fn run_step(
         &mut self,
-        hidden: &[u8],
+        hidden: AttentionInput<'_, 'graph>,
         cos: &[u8],
         sin: &[u8],
         output: &mut [u8],
         capture: bool,
+        deferred: Option<usize>,
     ) -> Result<(), String> {
         if self.failed {
             return Err("Qwen4 attention layer must reset after a failed step".into());
         }
-        if hidden.len() != STREAM_BYTES || output.len() != STREAM_BYTES {
+        let width = match hidden {
+            AttentionInput::Host(row) => row.len(),
+            AttentionInput::Device(row) => row.row_bytes(),
+        };
+        if width != STREAM_BYTES || output.len() != STREAM_BYTES {
             return Err("Unexpected Qwen4 hyper-connection row size".into());
         }
         self.failed = true;
         if self.device_rows {
-            self.pre
-                .run_with_shared_input(&self.post_hidden, &self.pre_hidden, hidden)?;
-            self.step.execute(
-                AttentionInput::Device(&self.mixed),
-                cos,
-                sin,
-                capture,
-                |attention| {
-                    self.post.run_with_rows([
-                        (attention, &self.post_attention),
-                        (&self.pre_scales, &self.post_scales),
-                    ])
-                },
-            )?;
+            match hidden {
+                AttentionInput::Host(bytes) => {
+                    self.pre
+                        .run_with_shared_input(&self.post_hidden, &self.pre_hidden, bytes)?
+                }
+                AttentionInput::Device(row) => self.pre.run_with_rows([(row, &self.pre_hidden)])?,
+            }
+            let consume = |attention: &Port<'graph>| {
+                let activation = (attention, &self.post_attention);
+                let scales = (&self.pre_scales, &self.post_scales);
+                match hidden {
+                    AttentionInput::Host(_) => self.post.run_with_rows([activation, scales]),
+                    AttentionInput::Device(row) => {
+                        self.post
+                            .run_with_rows([activation, scales, (row, &self.post_hidden)])
+                    }
+                }
+            };
+            let input = AttentionInput::Device(&self.mixed);
+            if deferred.is_some() {
+                self.step.evaluate(input, cos, sin)?;
+                consume(&self.step.attention)?;
+            } else {
+                self.step.execute(input, cos, sin, capture, consume)?;
+            }
         } else {
+            let AttentionInput::Host(hidden) = hidden else {
+                return Err("Borrowed attention inputs require device rows".into());
+            };
             self.pre_hidden.write_row(hidden)?;
             self.pre.run()?;
             self.mixed.read_row(&mut self.mixed_bytes)?;
@@ -467,7 +697,8 @@ impl<'graph> AttentionLayer<'graph> {
             self.post.run()?;
         }
         self.output.read_row(output)?;
-        self.failed = false;
+        self.pending_commit = deferred;
+        self.failed = deferred.is_some();
         Ok(())
     }
 }
