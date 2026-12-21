@@ -4,8 +4,11 @@ Read `.agents/AGENTS.local.md` when present for local machine selection and oper
 
 ## Implementation
 
-- Keep one source root. Never put a bin directory or generated outputs under source, test or tool directories. Use out-of-tree builds and direct caches outside code.
+- Keep inference code under `framework/` and reserve top-level `cli/` for the unified `specferry` command. Never put a bin directory or generated outputs under source, test or tool directories. Use out-of-tree builds and direct caches outside code.
 - Keep local plans, handoffs and superseded instructions in `.cache/work/{plans,handoffs,archive}/`. Preserve protected evidence separately.
+- Prefer existing `specferry` commands for supported tasks. Identify opportunities from the current context without scanning chat history, collecting telemetry or running extra checks. Count retries and repeated queries within one task once.
+- Consider a CLI extension when nontrivial work recurs across three independent tasks, two platforms or modules need the same complex logic, the same mistake causes rework twice, or a foreseeable workload has substantial recurring cost or safety or correctness risk.
+- When useful, briefly suggest a command, its trigger and expected benefit, and offer a focused assessment. Let the user decide after assessment whether to add it to TODO and when and how to implement it. Revisit deferred ideas at suitable milestones or when needs or costs change.
 
 - Check new or renamed modules and import-path changes for name collisions with the standard library, dependencies and vendor SDKs. Include temporary helpers, remote build scripts and child processes. Keep helper directories off inherited search paths. Before a batch run, use the worker's actual interpreter, working directory and environment to verify that affected imports resolve to their intended locations.
 - Use Ninja's default build parallelism. Do not pass `--parallel`/`-j` or set a parallelism override by default; apply an explicit limit only for a concrete resource constraint.
