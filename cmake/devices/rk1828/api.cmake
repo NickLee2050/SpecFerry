@@ -13,6 +13,19 @@ target_link_libraries(specferry_rk1828_qwen_generate PRIVATE rk1828_graph specfe
 target_compile_options(specferry_rk1828_qwen_generate PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_rk1828_qwen_generate PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+add_library(rk1828_session src/devices/rk1828/session.cpp)
+target_link_libraries(rk1828_session PUBLIC rk1828_graph specferry_generation)
+target_compile_options(rk1828_session PRIVATE -Wall -Wextra -Wpedantic)
+
+foreach(adapter IN ITEMS qwen gemma qwen_segmented)
+  set(session_cli specferry_rk1828_${adapter}_session)
+  add_executable(${session_cli} src/cli/rk1828_${adapter}_session.cpp)
+  target_link_libraries(${session_cli} PRIVATE rk1828_session)
+  target_compile_options(${session_cli} PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(${session_cli} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endforeach()
+target_sources(specferry_rk1828_gemma_session PRIVATE src/models/gemma4/rk1828/session.cpp)
+
 add_library(rk1828_qwen4_delta src/models/qwen4/rk1828/delta_m1.cpp)
 target_link_libraries(rk1828_qwen4_delta PRIVATE Threads::Threads)
 target_compile_features(rk1828_qwen4_delta PUBLIC cxx_std_17)
