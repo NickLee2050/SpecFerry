@@ -1,3 +1,4 @@
+pub mod bench;
 pub mod catalog;
 pub mod common;
 pub mod experiments;
@@ -28,6 +29,8 @@ pub enum Command {
     Context(catalog::Context),
     /// Count selected results by model, backend and precision.
     Coverage(experiments::Coverage),
+    /// Estimate benchmark grouping and regression scope offline.
+    Bench(bench::Bench),
     /// List recorded timings, including diagnostic and excluded requests.
     Results(experiments::Filters),
     /// Compare matched requests in baseline,candidate order.
@@ -46,6 +49,7 @@ impl Cli {
             Command::Experiments(a) => catalog::experiments(&path, opts, a),
             Command::Context(a) => catalog::context(&path, opts, a),
             Command::Coverage(a) => experiments::coverage(&path, opts, a),
+            Command::Bench(a) => bench::bench(&path, opts, a),
             Command::Results(f) => experiments::results(&path, opts, f),
             Command::Compare(c) => experiments::compare(&path, opts, c),
             Command::Status => status::status(&path, opts),
