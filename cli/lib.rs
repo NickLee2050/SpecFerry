@@ -12,7 +12,7 @@ use common::{locate, Options, Query, Report};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Inspect experiment records"
+    about = "Inspect experiment records and schedule supervised benchmarks"
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -29,7 +29,7 @@ pub enum Command {
     Context(catalog::Context),
     /// Count selected results by model, backend and precision.
     Coverage(experiments::Coverage),
-    /// Estimate benchmark grouping and regression scope offline.
+    /// Schedule supervised benchmarks or estimate regression scope offline.
     Bench(bench::Bench),
     /// List recorded timings, including diagnostic and excluded requests.
     Results(experiments::Filters),

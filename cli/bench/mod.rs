@@ -1,6 +1,7 @@
 //! Offline analysis and bounded scheduling through an explicit board supervisor.
 mod impact;
 mod plan;
+mod schedule;
 
 use crate::common::{Options, Platform, Query, Report};
 use clap::{Args, Subcommand};
@@ -15,6 +16,8 @@ pub struct Bench {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Group fresh requests or run independent regression controls under supervision.
+    Schedule(schedule::Schedule),
     /// Replay independent local Gemma Session launches from a released queue.
     Plan {
         /// Restrict the simulation to one historical series of task tags.
@@ -40,6 +43,7 @@ pub fn bench(location: &Path, opts: &Options, args: &Bench) -> Query<Report> {
         return Err("Only RK1828 benchmarking is supported".into());
     }
     match &args.action {
+        Action::Schedule(schedule) => schedule.run(location),
         Action::Plan {
             prefix,
             max_group,

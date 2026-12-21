@@ -361,3 +361,88 @@ fn coverage_counts_selected_rows_once() {
     assert_eq!(soc["summary"]["executed"], 1);
     assert!(soc["rows"][0]["model"].is_null());
 }
+
+#[cfg(unix)]
+#[test]
+fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("schedule");
+    let dir = &scratch.0;
+    let table = dir.join("inputs.tsv");
+    scratch.write(
+        "inputs.tsv",
+        concat!(
+            "tag\tkind\tcap\tseconds\tids\n",
+            "s\tseed\t2\t10\t1\n",
+            "a\trequest\t16\t10\t2\n",
+            "b\trequest\t6\t10\t3\n",
+            "a2\trequest\t16\t10\t2\n",
+        ),
+    );
+    let supervisor = dir.join("mock");
+    scratch.write(
+        "mock",
+        include_str!("../../fixtures/specferry/schedule/supervisor.sh"),
+    );
+    fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_specferry"));
+    cmd.args([
+        "bench",
+        "schedule",
+        "--mode",
+        "compare",
+        "--profile",
+        "qwen4-w6",
+        "--location",
+    ])
+    .arg(&table)
+    .arg("--json");
+    let preview = |profile: &str, budget: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
+            .args([
+                "bench",
+                "schedule",
+                "--profile",
+                profile,
+                "--budget",
+                budget,
+                "--json",
+                "--location",
+            ])
+            .arg(&table)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(preview("gemma12-w4", "30"), 4);
+    assert_eq!(preview("qwen4-w6", "20"), 3);
+    cmd.arg("--supervisor")
+        .arg(&supervisor)
+        .arg("--output")
+        .current_dir(dir);
+    let run = |bad: bool| {
+        let output = Command::new(cmd.get_program())
+            .args(cmd.get_args())
+            .current_dir(dir)
+            .env("CORRUPT", if bad { "1" } else { "" })
+            .arg(if bad { "bad" } else { "good" })
+            .output()
+            .unwrap();
+        assert_ne!(
+            output.status.success(),
+            bad,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(false);
+    run(true);
+    assert!(dir
+        .join("good/results/grouped-0005/accepted.json")
+        .is_file());
+    assert!(dir.join("bad/control/halt").is_file());
+    assert!(!dir.join("bad/results/grouped-0005/accepted.json").exists());
+}
