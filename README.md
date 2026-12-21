@@ -18,6 +18,7 @@ SpecFerry研究资源受限设备上的大模型推理，为后续推测执行�
 2. Python工具使用下方[环境命令](#np101)。RK1828板端运行器可独立执行，按[板端构建说明](docs/rk1828/deployment/qwen4.md#board-build)准备。
 3. 源码位于`framework/`，导出、验证和计时工具位于`tools/`。构建产物放在`build/`。实验原始数据和本地工作记录分开保存在`.cache/`下。
 4. 从[性能对照](docs/rk1828/performance/context-scaling.md)查看各输入长度的首词延迟和解码速度。按相同输入、实际输出和采样策略比较。
+5. 使用[specferry命令行工具](docs/specferry.md)离线查询历史性能、队列事件和错误日志，无需设备或厂商SDK。
 
 ## Overview
 
@@ -47,7 +48,10 @@ natural stopping, matched inputs and the limits of the cross-model comparison.
 
 ## Repository layout
 
+Use the [experiment CLI](docs/specferry.md) to inspect local records on either platform.
+
 ```text
+cli/                   Experiment queries and supervised benchmark scheduling
 framework/
   cli/                 C++ command-line entry points
   inference/           Shared requests, generation loop and reports

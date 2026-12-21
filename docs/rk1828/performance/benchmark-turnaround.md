@@ -82,6 +82,8 @@ fresh processes on an isolation discrepancy. Device faults stop the queue.
 
 #### First implementation after baseline publication
 
+Use [the bounded scheduler](../../specferry.md#schedule-bounded-rk1828-benchmarks) for the two validated profiles. Single A/B/A screens measured 202.81 to 65.91 seconds for Gemma4-12B W4A16 C2048 and 529.42 to 196.08 seconds for Qwen4-9B-A3B W6A16 C512. Both preserved output IDs and stop reasons after reset. These are turnaround measurements for the runner paths, including release. They do not establish internal state equality or a generation speedup.
+
 Start with a finite list known before launch. The queue controller owns the
 card lease, budgets, independent fault monitor and result directory. A child
 owns one deployment and its buffers until its last scheduled request. Use
