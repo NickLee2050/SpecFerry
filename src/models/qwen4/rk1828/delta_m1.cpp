@@ -119,7 +119,10 @@ struct HeadTask {
       const float square_sum = std::inner_product(result, result + Shape::head_width, result, 0.f);
       const float norm = 1.f / std::sqrt(square_sum / Shape::head_width + epsilon);
       for (std::size_t j = 0; j < Shape::head_width; ++j) {
-        result[j] = result[j] * norm * weights.norm[j] * sigmoid(gate[j]);
+        const auto activation = sigmoid(gate[j]);
+        const auto gain =
+            weights.gate == DeltaM1Weights::Gate::Silu ? gate[j] * activation : activation;
+        result[j] = result[j] * norm * weights.norm[j] * gain;
       }
     }
   }

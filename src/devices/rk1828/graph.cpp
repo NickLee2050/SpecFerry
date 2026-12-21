@@ -1,6 +1,7 @@
 #include "devices/rk1828/graph.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -14,9 +15,23 @@ void check(int status, const char *operation) {
 }
 } // namespace
 
+bool same_tensor_shape(const rknn3_tensor_attr &source, const rknn3_tensor_attr &target) {
+  return source.n_elems > 0 && source.n_elems == target.n_elems && source.dtype == target.dtype &&
+         source.layout == target.layout && source.qnt_type == RKNN3_TENSOR_QNT_NONE &&
+         target.qnt_type == RKNN3_TENSOR_QNT_NONE && source.n_dims > 0 &&
+         source.n_dims <= RKNN3_MAX_DIMS && source.n_dims == target.n_dims &&
+         std::equal(source.shape, source.shape + source.n_dims, target.shape);
+}
+
+bool same_tensor_layout(const rknn3_tensor_attr &source, const rknn3_tensor_attr &target) {
+  return same_tensor_shape(source, target) && source.n_stride > 0 &&
+         source.n_stride <= RKNN3_MAX_STRIDE_DIMS && source.n_stride == target.n_stride &&
+         std::equal(source.stride, source.stride + source.n_stride, target.stride);
+}
+
 Graph::Graph(std::string device, const std::filesystem::path &directory,
              std::initializer_list<unsigned> allowed_input_counts, unsigned outputs,
-             unsigned first_core, std::size_t output_capacity)
+             unsigned first_core, std::size_t output_capacity, bool shape_pair)
     : device_(std::move(device)) {
   const auto model = directory / "model.rknn";
   const auto weights = directory / "model.weight";
@@ -51,11 +66,26 @@ Graph::Graph(std::string device, const std::filesystem::path &directory,
             allowed_input_counts.end()) {
       throw std::invalid_argument("Compiled graph has an unexpected number of ports");
     }
+    if (shape_pair) {
+      rknn3_shape_config shapes{};
+      check(rknn3_query(context_, RKNN3_QUERY_DYNAMIC_SHAPE_CONFIG, &shapes, sizeof(shapes)),
+            "query shape count");
+      if (shapes.n_shapes != 2 || cores != 1 || output_capacity != 0) {
+        throw std::invalid_argument("Expected a single-core graph with two shapes");
+      }
+      active_shape_ = 0;
+    }
     bind(inputs_, count.n_input, RKNN3_QUERY_INPUT_ATTR);
-    if (output_capacity && count.n_output != 1) {
-      throw std::invalid_argument("Reserved output capacity requires a single output");
+    const bool joined = count.n_input == 3 && count.n_output == 3;
+    if (output_capacity && count.n_output != 1 && !joined) {
+      throw std::invalid_argument("Unsupported reserved output capacity");
     }
     bind(outputs_, count.n_output, RKNN3_QUERY_OUTPUT_ATTR, output_capacity);
+    if (output_capacity && joined &&
+        (!outputs_.names.count("output") || !outputs_.names.count("projection") ||
+         !outputs_.names.count("next_attn_scales"))) {
+      throw std::invalid_argument("Missing a joined consumer output");
+    }
   } catch (...) {
     release();
     throw;
@@ -68,6 +98,16 @@ void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command, std::siz
     throw std::runtime_error("Invalid RK1828 graph port count");
   }
   ports.attributes.resize(count);
+  if (active_shape_ == 0) {
+    ports.alternate.resize(count);
+    check(rknn3_set_shape(context_, 1), "select alternate shape");
+    for (unsigned index = 0; index < count; ++index) {
+      auto &attr = ports.alternate[index];
+      attr.index = index;
+      check(rknn3_query(context_, command, &attr, sizeof(attr)), "query alternate tensor");
+    }
+    check(rknn3_set_shape(context_, 0), "restore default shape");
+  }
   allocations_.reserve(allocations_.size() + count);
   for (unsigned index = 0; index < count; ++index) {
     auto &attr = ports.attributes[index];
@@ -80,7 +120,17 @@ void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command, std::siz
     }
     // A downstream residual can require a larger allocation for the same logical row.
     // Leave the SDK's queried tensor descriptor untouched.
-    const auto size = std::max<std::size_t>(attr.aligned_size, minimum);
+    const bool reserve = count == 1 || std::strcmp(attr.name, "output") == 0;
+    auto size = std::max<std::size_t>(attr.aligned_size, reserve ? minimum : 0);
+    if (!ports.alternate.empty()) {
+      const auto &other = ports.alternate[index];
+      if (std::strncmp(attr.name, other.name, sizeof(attr.name)) != 0 ||
+          attr.core_id != other.core_id || attr.dtype != other.dtype || !other.aligned_size ||
+          other.aligned_size > limit - bytes_) {
+        throw std::invalid_argument("Incompatible alternate tensor");
+      }
+      size = std::max<std::size_t>(size, other.aligned_size);
+    }
     if (size > limit - bytes_) {
       throw std::invalid_argument("Output capacity exceeds the tensor payload limit");
     }
@@ -97,6 +147,24 @@ void Graph::bind(Ports &ports, unsigned count, rknn3_query_cmd command, std::siz
   }
 }
 
+void Graph::select_shape(unsigned id) {
+  if (!open_ || active_shape_ < 0 || id > 1) {
+    throw std::invalid_argument("Expected an active graph with two compiled shapes");
+  }
+  if (active_shape_ == static_cast<int>(id)) {
+    return;
+  }
+  check(rknn3_set_shape(context_, id), "switch graph shape");
+  // Keep SDK buffers and tensor handles stable. Only the logical descriptors change.
+  for (auto *ports : {&inputs_, &outputs_}) {
+    auto &attributes = id == 0 ? ports->attributes : ports->alternate;
+    for (std::size_t i = 0; i < attributes.size(); ++i) {
+      ports->bindings[i].attr = &attributes[i];
+    }
+  }
+  active_shape_ = static_cast<int>(id);
+}
+
 rknn3_tensor &Graph::input(const std::string &name) {
   return inputs_.bindings.at(inputs_.names.at(name));
 }
@@ -106,6 +174,12 @@ rknn3_tensor &Graph::output(const std::string &name) {
 }
 
 void Graph::sync(const rknn3_tensor &tensor, rknn3_mem_sync_mode mode) {
+  // A shape pair reserves the larger port. During Decode the active bundle
+  // and result occupy only the first row of that allocation.
+  if (active_shape_ >= 0 && tensor.attr->aligned_size < tensor.mem->size) {
+    sync_range(tensor, mode, 0, tensor.attr->aligned_size);
+    return;
+  }
   check(rknn3_mem_sync(context_, tensor.mem, mode), "synchronize tensor");
 }
 
@@ -121,6 +195,66 @@ void Graph::sync_range(const rknn3_tensor &tensor, rknn3_mem_sync_mode mode, std
 }
 
 void Graph::run() { run(inputs_.bindings.data()); }
+
+void Graph::run_with_inputs(std::initializer_list<BorrowedInput> links) {
+  if (!links.size() || links.size() > input_count()) {
+    throw std::invalid_argument("Invalid borrowed RK1828 input count");
+  }
+  // Keep permanent ports untouched, including when validation or execution fails.
+  std::array<rknn3_tensor, max_ports> bindings;
+  std::copy(inputs_.bindings.begin(), inputs_.bindings.end(), bindings.begin());
+  for (const auto &link : links) {
+    bind_borrowed(link, bindings.data());
+  }
+  run(bindings.data());
+}
+
+void Graph::bind_borrowed(const BorrowedInput &link, rknn3_tensor *bindings) const {
+  const auto *source = link.source;
+  if (!source || source == this || !source->open_ || !open_ || device_.empty() ||
+      source->device_ != device_ || !source->core_mask_ ||
+      (source->core_mask_ & (source->core_mask_ - 1)) || !(source->core_mask_ & core_mask_)) {
+    throw std::invalid_argument(
+        "Expected separate RK1828 graphs sharing the source device and core");
+  }
+  // Verify ownership before reading either caller-supplied descriptor.
+  const auto owns = [&](const Ports &ports) {
+    return std::any_of(ports.bindings.begin(), ports.bindings.end(),
+                       [&](const auto &port) { return &port == link.from; });
+  };
+  const auto &inputs = inputs_.bindings;
+  const auto slot = std::find_if(inputs.begin(), inputs.end(),
+                                 [&](const auto &port) { return &port == link.to; });
+  if (slot == inputs.end() || (!owns(source->inputs_) && !owns(source->outputs_))) {
+    throw std::invalid_argument("Expected a producer port and a consumer input");
+  }
+  auto &binding = bindings[slot - inputs.begin()];
+  if (binding.mem != slot->mem) {
+    throw std::invalid_argument("Duplicate borrowed input");
+  }
+  // A multicore head may consume its single-core decoder row only when both
+  // descriptors resolve to the same memory core, with no reshape or conversion.
+  const auto &from = *link.from;
+  const auto &to = *slot;
+  const auto valid = [](const Graph &owner, const rknn3_tensor &port) {
+    const auto &allocations = owner.allocations_;
+    if (!port.attr || !port.mem ||
+        std::find(allocations.begin(), allocations.end(), port.mem) == allocations.end()) {
+      return false;
+    }
+    const auto element_bytes = port.attr->dtype == RKNN3_TENSOR_FLOAT16 ? 2u : 4u;
+    return port.attr->n_elems <= port.attr->aligned_size / element_bytes &&
+           port.attr->aligned_size <= port.mem->size;
+  };
+  if (!valid(*source, from) || !valid(*this, to) || !same_tensor_layout(*from.attr, *to.attr) ||
+      (from.attr->dtype != RKNN3_TENSOR_FLOAT16 && from.attr->dtype != RKNN3_TENSOR_FLOAT32) ||
+      from.attr->core_id != to.attr->core_id || from.mem->core_id != to.mem->core_id ||
+      from.mem->mem_type != to.mem->mem_type || from.mem->size < to.attr->aligned_size ||
+      from.mem == to.mem) {
+    throw std::invalid_argument("Incompatible borrowed RK1828 input " + std::string(to.attr->name));
+  }
+  binding.mem = from.mem;
+}
 
 void Graph::run(const rknn3_tensor *inputs) {
   check(rknn3_run(context_, inputs, inputs_.bindings.size(), outputs_.bindings.data(),

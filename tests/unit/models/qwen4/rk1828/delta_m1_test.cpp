@@ -28,8 +28,11 @@ void require_close(float actual, double expected, const char *message) {
   require(std::abs(actual - expected) < 1e-6, message);
 }
 
-void check_grouped_recurrent_update() {
+void check_grouped_recurrent_update(bool silu = false) {
   DeltaM1Weights weights{};
+  if (silu) {
+    weights.gate = DeltaM1Weights::Gate::Silu;
+  }
   weights.norm.fill(1.f);
   for (std::size_t channel = 0; channel < Shape::convolution_channels; ++channel) {
     weights.convolution[channel * Shape::convolution_taps + Shape::convolution_taps - 1] = 1.f;
@@ -85,7 +88,8 @@ void check_grouped_recurrent_update() {
       const double raw_output = expected_state[offset] * query;
       const double expected_output = raw_output /
                                      std::sqrt(raw_output * raw_output / Shape::head_width + 1e-6) *
-                                     sigmoid(projection[value_gate + coordinate]);
+                                     sigmoid(projection[value_gate + coordinate]) *
+                                     (silu ? projection[value_gate + coordinate] : 1.);
       require_close(
           state.recurrent[(head * Shape::head_width + key_coordinate) * Shape::head_width +
                           value_coordinate],
@@ -185,6 +189,7 @@ void check_archived_w8a16_projection(const Path &root) {
 int main(int argc, char **argv) {
   try {
     check_grouped_recurrent_update();
+    check_grouped_recurrent_update(true);
     if (argc == 2) {
       check_archived_w8a16_projection(argv[1]);
     } else {

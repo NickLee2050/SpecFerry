@@ -14,6 +14,9 @@ typedef struct SpecFerryQwen4DeltaM1 SpecFerryQwen4DeltaM1;
 /* The FP32 weights are packed as convolution, dt_bias, A_log and norm. */
 int specferry_qwen4_delta_open(const float *weights, size_t count, SpecFerryQwen4DeltaM1 **model,
                                char *error);
+/* Qwen3.5-9B uses the same layout and advance/reset/close functions with a SiLU output gate. */
+int specferry_qwen35_9b_delta_open(const float *weights, size_t count,
+                                   SpecFerryQwen4DeltaM1 **model, char *error);
 void specferry_qwen4_delta_reset(SpecFerryQwen4DeltaM1 *model);
 int specferry_qwen4_delta_restore(SpecFerryQwen4DeltaM1 *model, const float *convolution,
                                   size_t convolution_count, const float *recurrent,

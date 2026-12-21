@@ -39,6 +39,11 @@ int specferry_rk1828_open_with_output_capacity(const char *device, const char *d
                                                unsigned first_core, size_t output_capacity,
                                                SpecFerryRk1828Graph **graph, char *error);
 unsigned specferry_rk1828_core_mask(const SpecFerryRk1828Graph *graph);
+int specferry_rk1828_open_pair(const char *device, const char *directory, unsigned inputs,
+                               unsigned outputs, unsigned first_core, SpecFerryRk1828Graph **graph,
+                               char *error);
+/* Rebind ports after a shape change. The backing allocations remain live. */
+int specferry_rk1828_select_shape(SpecFerryRk1828Graph *graph, unsigned id, char *error);
 /* Graphs and their ports are single-threaded. Port handles expire when the graph closes.
  * fp16_row_bytes is zero for layouts outside the packed FP16 row contract. */
 int specferry_rk1828_bind(SpecFerryRk1828Graph *graph, const char *name, int output,

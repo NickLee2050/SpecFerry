@@ -14,6 +14,8 @@
 
 using specferry::rk1828::Graph;
 using specferry::rk1828::invoke_bridge;
+using specferry::rk1828::same_tensor_layout;
+using specferry::rk1828::same_tensor_shape;
 
 struct SpecFerryRk1828Graph {
   Graph graph;
@@ -38,19 +40,6 @@ rknn3_tensor &checked_row(SpecFerryRk1828Port port, size_t bytes) {
     throw std::invalid_argument("Unexpected FP16 row size");
   }
   return tensor;
-}
-
-bool same_tensor_shape(const rknn3_tensor_attr &source, const rknn3_tensor_attr &target) {
-  return source.dtype == target.dtype && source.layout == target.layout &&
-         source.qnt_type == RKNN3_TENSOR_QNT_NONE && target.qnt_type == RKNN3_TENSOR_QNT_NONE &&
-         source.n_dims > 0 && source.n_dims <= RKNN3_MAX_DIMS && source.n_dims == target.n_dims &&
-         std::equal(source.shape, source.shape + source.n_dims, target.shape);
-}
-
-bool same_tensor_layout(const rknn3_tensor_attr &source, const rknn3_tensor_attr &target) {
-  return same_tensor_shape(source, target) && source.n_stride > 0 &&
-         source.n_stride <= RKNN3_MAX_STRIDE_DIMS && source.n_stride == target.n_stride &&
-         std::equal(source.stride, source.stride + source.n_stride, target.stride);
 }
 
 void copy_tensor(Graph &source, rknn3_tensor &output, Graph &target, rknn3_tensor &input,
@@ -221,42 +210,14 @@ private:
       throw std::invalid_argument("Missing source or mismatched borrowed row size");
     }
     const auto &source = link.source->graph;
-    const auto *from = static_cast<const rknn3_tensor *>(link.from.binding);
-    const auto *to = static_cast<const rknn3_tensor *>(link.to.binding);
-    // Verify port ownership before dereferencing caller-supplied descriptors.
-    if ((target.core_mask_ & (target.core_mask_ - 1)) != 0 || &source == &target || !source.open_ ||
-        !target.open_ || source.device_.empty() || source.device_ != target.device_ ||
-        source.core_mask_ != target.core_mask_) {
-      throw std::invalid_argument("Borrowing requires separate graphs on the same device and core");
+    if (source.core_mask_ != target.core_mask_) {
+      throw std::invalid_argument("Row links require identical single-core placements");
     }
-    auto owns_source = [from](const Ports &ports) {
-      return std::any_of(ports.bindings.begin(), ports.bindings.end(),
-                         [from](const auto &tensor) { return &tensor == from; });
-    };
-    const auto &inputs = target.inputs_.bindings;
-    const auto slot = std::find_if(inputs.begin(), inputs.end(),
-                                   [to](const auto &tensor) { return &tensor == to; });
-    if (slot == inputs.end() || (!owns_source(source.outputs_) && !owns_source(source.inputs_))) {
-      throw std::invalid_argument(
-          "Expected a producer output or original input and a consumer input");
-    }
-    auto &binding = bindings[slot - inputs.begin()];
-    if (binding.mem != to->mem) {
-      throw std::invalid_argument("Duplicate borrowed input");
-    }
-    if (from->attr->core_id != to->attr->core_id || from->mem->core_id != to->mem->core_id ||
-        from->mem->mem_type != to->mem->mem_type || from->mem->size < to->attr->aligned_size) {
-      throw std::invalid_argument("Incompatible device memory for borrowed input " +
-                                  std::string(to->attr->name));
-    }
-
+    target.bind_borrowed({&source, static_cast<const rknn3_tensor *>(link.from.binding),
+                          static_cast<const rknn3_tensor *>(link.to.binding)},
+                         bindings.data());
     checked_row(link.from, link.from.fp16_row_bytes);
     checked_row(link.to, link.to.fp16_row_bytes);
-    if (!same_tensor_layout(*from->attr, *to->attr)) {
-      throw std::invalid_argument("Incompatible FP16 layout for borrowed input " +
-                                  std::string(to->attr->name));
-    }
-    binding.mem = from->mem;
   }
 };
 
@@ -276,6 +237,20 @@ int specferry_rk1828_open_with_output_capacity(const char *device, const char *d
     *graph = new SpecFerryRk1828Graph{
         Graph(device, directory, {inputs}, outputs, first_core, output_capacity)};
   });
+}
+
+int specferry_rk1828_open_pair(const char *device, const char *directory, unsigned inputs,
+                               unsigned outputs, unsigned first_core, SpecFerryRk1828Graph **graph,
+                               char *error) {
+  *graph = nullptr;
+  return invoke_bridge(error, [&] {
+    *graph =
+        new SpecFerryRk1828Graph{Graph(device, directory, {inputs}, outputs, first_core, 0, true)};
+  });
+}
+
+int specferry_rk1828_select_shape(SpecFerryRk1828Graph *handle, unsigned id, char *error) {
+  return invoke_bridge(error, [&] { handle->graph.select_shape(id); });
 }
 
 unsigned specferry_rk1828_core_mask(const SpecFerryRk1828Graph *handle) {

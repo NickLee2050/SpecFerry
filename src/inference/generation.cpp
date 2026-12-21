@@ -48,7 +48,8 @@ Generation generate_tokens(const GenerationPolicy &policy, const GenerationExecu
   if (!policy.capacity || !policy.vocabulary ||
       policy.vocabulary > std::numeric_limits<std::int32_t>::max() ||
       policy.bos >= policy.vocabulary || policy.eos >= policy.vocabulary || !executor.reset ||
-      !executor.consume || !executor.predict || (executor.prepare_prefill && !executor.prefill)) {
+      !executor.consume || !executor.predict || (executor.prepare_prefill && !executor.prefill) ||
+      (policy.turn_end && *policy.turn_end >= policy.vocabulary)) {
     throw std::invalid_argument("invalid generation policy or executor");
   }
   const auto ids = prompt.empty() ? std::vector<std::int32_t>{std::int32_t(policy.bos)} : prompt;
@@ -133,7 +134,7 @@ Generation generate_tokens(const GenerationPolicy &policy, const GenerationExecu
     if (on_token) {
       on_token(token);
     }
-    if (unsigned(token) == policy.eos) {
+    if (unsigned(token) == policy.eos || policy.turn_end == unsigned(token)) {
       result.stop_reason = "eos";
       break;
     }

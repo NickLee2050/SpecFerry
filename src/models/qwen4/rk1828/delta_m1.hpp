@@ -7,7 +7,7 @@
 
 namespace specferry::models::qwen4::rk1828 {
 
-// Single-token DeltaNet shape for the pinned Qwen4-9B-A3B checkpoint.
+// Qwen4-9B-A3B and Qwen3.5-9B share this shape, but use different output gates.
 struct DeltaM1Shape {
   static constexpr std::size_t query_key_heads = 16;
   static constexpr std::size_t value_heads = 32;
@@ -23,10 +23,12 @@ struct DeltaM1Shape {
 };
 
 struct DeltaM1Weights {
+  enum class Gate { Sigmoid, Silu };
   std::array<float, DeltaM1Shape::convolution_elements> convolution;
   std::array<float, DeltaM1Shape::value_heads> dt_bias;
   std::array<float, DeltaM1Shape::value_heads> a_log;
   std::array<float, DeltaM1Shape::head_width> norm;
+  Gate gate = Gate::Sigmoid;
 };
 
 struct DeltaM1State {

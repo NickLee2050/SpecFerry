@@ -2,12 +2,15 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace specferry::inference {
 struct GenerationPolicy {
   unsigned vocabulary, capacity, bos, eos;
+  // Some chat templates terminate a turn before the end-of-document token.
+  std::optional<unsigned> turn_end = std::nullopt;
 };
 
 struct Generation {

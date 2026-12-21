@@ -40,6 +40,15 @@ int specferry_qwen4_delta_open(const float *weights, size_t count, SpecFerryQwen
   });
 }
 
+int specferry_qwen35_9b_delta_open(const float *weights, size_t count,
+                                   SpecFerryQwen4DeltaM1 **model, char *error) {
+  const int status = specferry_qwen4_delta_open(weights, count, model, error);
+  if (status == 0) {
+    (*model)->weights.gate = DeltaM1Weights::Gate::Silu;
+  }
+  return status;
+}
+
 void specferry_qwen4_delta_reset(SpecFerryQwen4DeltaM1 *model) {
   std::fill(model->state.convolution.begin(), model->state.convolution.end(), 0.f);
   std::fill(model->state.recurrent.begin(), model->state.recurrent.end(), 0.f);
