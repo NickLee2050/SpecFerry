@@ -26,11 +26,29 @@ foreach(adapter IN ITEMS qwen gemma qwen_segmented)
 endforeach()
 target_sources(specferry_rk1828_gemma_session PRIVATE src/models/gemma4/rk1828/session.cpp)
 
+add_library(rk1828_qwen_mixed
+            src/models/qwen3_5/rk1828/mixed/deployment.cpp
+            src/models/qwen3_5/rk1828/mixed/graphs.cpp
+            src/models/qwen3_5/rk1828/mixed/plan.cpp
+            src/models/qwen3_5/rk1828/mixed/runtime.cpp)
+target_link_libraries(rk1828_qwen_mixed PUBLIC rk1828_graph specferry_generation Threads::Threads)
+target_compile_options(rk1828_qwen_mixed PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(specferry_rk1828_qwen_mixed src/cli/rk1828_qwen_mixed.cpp)
+target_link_libraries(specferry_rk1828_qwen_mixed PRIVATE rk1828_qwen_mixed)
+target_compile_options(specferry_rk1828_qwen_mixed PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(specferry_rk1828_qwen_mixed PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 add_library(rk1828_qwen4_delta src/models/qwen4/rk1828/delta_m1.cpp)
 target_link_libraries(rk1828_qwen4_delta PRIVATE Threads::Threads)
 target_compile_features(rk1828_qwen4_delta PUBLIC cxx_std_17)
 target_include_directories(rk1828_qwen4_delta PUBLIC src)
 target_compile_options(rk1828_qwen4_delta PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(specferry_rk1828_qwen4_state tools/validate/rk1828/qwen4_state.cpp)
+target_link_libraries(specferry_rk1828_qwen4_state PRIVATE rk1828_graph)
+target_compile_options(specferry_rk1828_qwen4_state PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(specferry_rk1828_qwen4_state PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 option(SPECFERRY_BUILD_RK1828_RUST "Build the Rust RK1828 runners" OFF)
 if(SPECFERRY_BUILD_RK1828_RUST)

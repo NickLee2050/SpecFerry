@@ -1,8 +1,14 @@
+#include "devices/rk1828/generation.hpp"
 #include "devices/rk1828/graph.hpp"
+#include "devices/rk1828/graph_tensor.hpp"
+#include "devices/rk1828/phase_timing.hpp"
+#include "devices/rk1828/tensor_io.hpp"
 #include "inference/generation.hpp"
 #include "inference/report.hpp"
 #include "inference/request.hpp"
 #include "models/qwen3_5/rk1828/generate.hpp"
+#include "models/qwen3_5/rk1828/qwen35_08b.hpp"
+#include "models/qwen3_5/rk1828/state.hpp"
 #include "rknn3_api.h"
 
 #include <algorithm>
@@ -11,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -18,63 +25,13 @@
 
 namespace specferry::rk1828 {
 namespace {
-constexpr unsigned capacity = 128;
-constexpr unsigned vocabulary = 248320;
-constexpr unsigned width = 1024;
+using qwen35::small::vocabulary;
+using qwen35::small::width;
 constexpr unsigned embedding_rows = 128;
 constexpr unsigned embedding_shards = 8;
 constexpr unsigned rows_per_shard = vocabulary / embedding_shards;
 constexpr std::size_t gib = 1ULL << 30;
 using HalfBits = std::uint16_t;
-
-HalfBits half(float number) {
-  const auto value = static_cast<__fp16>(number);
-  HalfBits bits;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits;
-}
-
-void require_port(const rknn3_tensor &port, std::size_t count, rknn3_tensor_type type) {
-  const auto &a = *port.attr;
-  if (a.n_elems != count || a.dtype != type || a.qnt_type != RKNN3_TENSOR_QNT_NONE || !a.n_dims ||
-      a.n_dims > RKNN3_MAX_DIMS || a.n_stride > RKNN3_MAX_STRIDE_DIMS ||
-      (a.n_stride && a.n_stride < a.n_dims) ||
-      port.mem->size < count * (type == RKNN3_TENSOR_FLOAT16 ? 2 : 4)) {
-    throw std::runtime_error("Unexpected RK1828 tensor contract for " + std::string(a.name));
-  }
-  std::size_t stride = 1;
-  for (unsigned i = a.n_dims; i > 0; --i) {
-    if (a.shape[i - 1] > 1 && a.n_stride && a.stride[a.n_stride - a.n_dims + i - 1] != stride) {
-      throw std::runtime_error("Expected dense tensor " + std::string(a.name));
-    }
-    stride *= a.shape[i - 1];
-  }
-  if (stride != count) {
-    throw std::runtime_error("Unexpected RK1828 tensor shape for " + std::string(a.name));
-  }
-}
-
-template <std::size_t N>
-void upload(Graph &graph, const char *name, const std::array<HalfBits, N> &data) {
-  auto &port = graph.input(name);
-  require_port(port, N, RKNN3_TENSOR_FLOAT16);
-  std::memcpy(port.mem->virt_addr, data.data(), N * sizeof(HalfBits));
-  graph.sync(port, RKNN3_MEMORY_SYNC_TO_DEVICE);
-}
-
-void read_hidden(Graph &graph, const char *name, std::array<HalfBits, width> &hidden) {
-  auto &port = graph.output(name);
-  require_port(port, width, RKNN3_TENSOR_FLOAT16);
-  graph.sync(port, RKNN3_MEMORY_SYNC_FROM_DEVICE);
-  std::memcpy(hidden.data(), port.mem->virt_addr, width * sizeof(HalfBits));
-}
-
-void save(const std::filesystem::path &path, const void *data, std::size_t bytes) {
-  std::ofstream out(path, std::ios::binary);
-  out.exceptions(std::ios::failbit | std::ios::badbit);
-  out.write(static_cast<const char *>(data), bytes);
-  out.close();
-}
 
 std::filesystem::path shard_path(const std::filesystem::path &directory, unsigned index) {
   return directory / ("embed-" + std::to_string(index));
@@ -105,16 +62,31 @@ public:
     }
   }
 
-  void lookup(unsigned id, std::array<HalfBits, width> &hidden) {
+  void lookup(unsigned id, std::array<HalfBits, width> &hidden, bool single_row) {
     auto &graph = *graphs_[weights_.is_open() ? 0 : id / rows_per_shard];
     if (weights_.is_open()) {
       std::array<HalfBits, embedding_rows> selector{};
-      selector[id % embedding_rows] = half(1);
       auto &weight = graph.input("weight");
-      weights_.seekg(std::streamoff(id / embedding_rows * embedding_rows) * width * 2);
-      weights_.read(static_cast<char *>(weight.mem->virt_addr), embedding_rows * width * 2);
-      graph.sync(weight, RKNN3_MEMORY_SYNC_TO_DEVICE);
-      upload(graph, "selector", selector);
+      const auto bytes = width * sizeof(HalfBits);
+      if (single_row) {
+        if (!selector_ready_) {
+          // Zero unused rows once: a zero selector cannot mask a NaN.
+          std::memset(weight.mem->virt_addr, 0, weight.mem->size);
+          graph.sync(weight, RKNN3_MEMORY_SYNC_TO_DEVICE);
+          selector[0] = float_to_fp16(1);
+          upload_fp16(graph, "selector", selector);
+          selector_ready_ = true;
+        }
+        weights_.seekg(std::streamoff(id) * bytes);
+        weights_.read(static_cast<char *>(weight.mem->virt_addr), bytes);
+        graph.sync_range(weight, RKNN3_MEMORY_SYNC_TO_DEVICE, 0, bytes);
+      } else {
+        selector[id % embedding_rows] = float_to_fp16(1);
+        weights_.seekg(std::streamoff(id / embedding_rows * embedding_rows) * bytes);
+        weights_.read(static_cast<char *>(weight.mem->virt_addr), embedding_rows * bytes);
+        graph.sync(weight, RKNN3_MEMORY_SYNC_TO_DEVICE);
+        upload_fp16(graph, "selector", selector);
+      }
     } else {
       auto &token = graph.input("token");
       *static_cast<std::int32_t *>(token.mem->virt_addr) =
@@ -122,7 +94,7 @@ public:
       graph.sync(token, RKNN3_MEMORY_SYNC_TO_DEVICE);
     }
     graph.run();
-    read_hidden(graph, "hidden", hidden);
+    download_fp16(graph, "hidden", hidden);
   }
 
   std::size_t allocated_bytes() const {
@@ -140,27 +112,38 @@ public:
   }
 
 private:
+  bool selector_ready_ = false;
   std::ifstream weights_;
   std::vector<std::unique_ptr<Graph>> graphs_;
 };
 
 struct DecoderGroup {
   Graph graph;
-  std::vector<std::pair<rknn3_tensor *, rknn3_tensor *>> states;
+  std::vector<qwen35::State> states;
 
-  DecoderGroup(const std::string &device, const std::filesystem::path &root, unsigned index)
-      : graph(device, root / ("stage" + std::to_string(index)), {13}, 9, 2 * (index % 4)) {
-    for (unsigned layer = index * 4; layer < (index + 1) * 4; ++layer) {
+  DecoderGroup(const std::string &device, const std::filesystem::path &directory, unsigned index,
+               const QwenRunOptions &options)
+      : graph(device, directory, {options.packed ? 53U : 13U}, options.packed ? 49 : 9,
+              options.packed ? 0 : 2 * (index % 4)) {
+    const unsigned capacity = options.capacity;
+    // The two-core decoder uses a host handoff to the eight-core head.
+    if (options.packed && graph.core_mask() != 1 &&
+        (graph.core_mask() != 3 || options.direct_head)) {
+      throw std::invalid_argument("Packed decoder requires core 0 or cores 0-1 with host handoff");
+    }
+    require_port(graph.input("hidden"), width, RKNN3_TENSOR_FLOAT16);
+    require_port(graph.output("next"), width, RKNN3_TENSOR_FLOAT16);
+    require_port(graph.input("mask"), capacity, RKNN3_TENSOR_FLOAT16);
+    require_port(graph.input("slot"), capacity, RKNN3_TENSOR_FLOAT16);
+    const unsigned layers = options.packed ? 24 : 4;
+    for (unsigned layer = index * layers; layer < (index + 1) * layers; ++layer) {
       const auto prefix = "L" + std::to_string(layer) + "_";
       const auto bind = [&](const char *name, unsigned count, rknn3_tensor_type type) {
-        auto &in = graph.input(prefix + "past_" + name);
-        auto &out = graph.output(prefix + "present_" + name);
-        require_port(in, count, type);
-        require_port(out, count, type);
-        if (in.attr->core_id != out.attr->core_id || in.mem->size != out.mem->size) {
-          throw std::runtime_error("Incompatible state buffers for " + prefix + name);
+        states.emplace_back(graph, prefix, name, count, type);
+        const auto &state = states.back();
+        if (options.packed && !same_tensor_layout(*state.past.attr, *state.present.attr)) {
+          throw std::invalid_argument("Packed state layout mismatch for " + prefix + name);
         }
-        states.emplace_back(&in, &out);
       };
       if (layer % 4 == 3) {
         bind("key", 2 * capacity * 256, RKNN3_TENSOR_FLOAT16);
@@ -177,14 +160,24 @@ struct DecoderGroup {
 void generate_qwen(const std::string &decoder_device, const std::filesystem::path &root,
                    const std::string &head_device, const std::filesystem::path &head_root,
                    const std::filesystem::path &request, unsigned maximum,
-                   const std::filesystem::path &output, const std::filesystem::path &shard_root) {
-  if (!maximum || maximum > capacity) {
-    throw std::invalid_argument("Invalid C128 output limit");
+                   const std::filesystem::path &output, const std::filesystem::path &shard_root,
+                   const QwenRunOptions &options) {
+  const auto capacity = options.capacity;
+  if ((capacity != 128 && capacity != 512 && capacity != 1024 && capacity != 2048) ||
+      (!options.packed && capacity != 128) || maximum == 0 || !options.repeats ||
+      options.repeats > 64 ||
+      (options.direct_head && (!options.packed || head_device != decoder_device)) ||
+      (options.single_row && !shard_root.empty())) {
+    throw std::invalid_argument("Invalid decoder capacity, placement or request options");
   }
   const auto prompts = inference::read_requests(request, vocabulary, capacity);
-  if (prompts.size() != 1) {
-    throw std::invalid_argument("Expected one prompt");
+  if (prompts.size() != 1 && !options.independent_prompts) {
+    throw std::invalid_argument("Multiple prompts require --independent-prompts");
   }
+  const unsigned group_count = options.packed ? 1 : 6;
+  const auto directory = [&](unsigned index) {
+    return root / (options.packed ? "decoder" : "stage" + std::to_string(index));
+  };
   auto constants = std::filesystem::file_size(head_root / "model.weight");
   if (shard_root.empty()) {
     // Count both the host and device copy of the streamed input tile.
@@ -195,10 +188,10 @@ void generate_qwen(const std::string &decoder_device, const std::filesystem::pat
       constants += std::filesystem::file_size(shard_path(shard_root, i) / "model.weight");
     }
   }
-  for (unsigned i = 0; i < 6; ++i) {
-    constants += std::filesystem::file_size(root / ("stage" + std::to_string(i)) / "model.weight");
+  for (unsigned i = 0; i < group_count; ++i) {
+    constants += std::filesystem::file_size(directory(i) / "model.weight");
   }
-  if (constants > 2 * gib) {
+  if (constants > (options.packed ? gib : 2 * gib)) {
     throw std::invalid_argument("Qwen fixed-head constant budget exceeded");
   }
   if (!std::filesystem::create_directory(output)) {
@@ -206,94 +199,147 @@ void generate_qwen(const std::string &decoder_device, const std::filesystem::pat
   }
   TokenEmbedding embed(decoder_device, root, shard_root);
   Graph head(head_device, head_root, {1}, 2);
+  if (options.packed && head.core_mask() != 255) {
+    throw std::invalid_argument("Packed deployment requires an eight-core output head");
+  }
   auto &selected = head.output("id");
   auto &logits = head.output("logits");
   require_port(selected, 1, RKNN3_TENSOR_INT32);
   require_port(logits, vocabulary, RKNN3_TENSOR_FLOAT16);
   std::vector<std::unique_ptr<DecoderGroup>> groups;
   auto bytes = embed.allocated_bytes() + head.allocated_bytes();
-  for (unsigned i = 0; i < 6; ++i) {
-    groups.push_back(std::make_unique<DecoderGroup>(decoder_device, root, i));
+  for (unsigned i = 0; i < group_count; ++i) {
+    groups.push_back(std::make_unique<DecoderGroup>(decoder_device, directory(i), i, options));
     bytes += groups.back()->graph.allocated_bytes();
     if (2 * bytes + (8ULL << 20) > gib) {
       throw std::invalid_argument("Qwen fixed-head mutable budget exceeded");
     }
   }
   std::array<HalfBits, width> hidden{};
-  std::array<HalfBits, capacity> slot{}, mask{};
-  std::array<std::array<HalfBits, 64>, capacity> cosine{}, sine{};
+  std::vector<HalfBits> slot(capacity), mask(capacity);
+  std::vector<std::array<HalfBits, 64>> cosine(capacity), sine(capacity);
   for (unsigned i = 0; i < capacity; ++i) {
     for (unsigned j = 0; j < 64; ++j) {
       const float angle = i / std::pow(10000000.0f, float(2 * (j % 32)) / 64);
-      cosine[i][j] = half(std::cos(angle));
-      sine[i][j] = half(std::sin(angle));
+      cosine[i][j] = float_to_fp16(std::cos(angle));
+      sine[i][j] = float_to_fp16(std::sin(angle));
     }
   }
   unsigned position = 0;
   const auto reset = [&]() {
     for (auto &group : groups) {
-      for (auto &pair : group->states) {
-        auto &in = *pair.first;
-        std::memset(in.mem->virt_addr, 0, in.mem->size);
-        group->graph.sync(in, RKNN3_MEMORY_SYNC_TO_DEVICE);
+      for (auto &state : group->states) {
+        state.reset();
       }
     }
     position = 0;
   };
+  PhaseTiming prefill, decode;
+  PhaseTiming *phase = &prefill;
   const auto consume = [&](std::int32_t id) {
     if (id < 0 || unsigned(id) >= vocabulary || position >= capacity) {
       throw std::out_of_range("Invalid Qwen token or position");
     }
-    embed.lookup(static_cast<unsigned>(id), hidden);
-    slot.fill(0);
-    slot[position] = half(1);
-    mask.fill(half(-65504));
+    phase->measure(options.profile, PhaseTiming::Embedding,
+                   [&] { embed.lookup(static_cast<unsigned>(id), hidden, options.single_row); });
+    std::fill(slot.begin(), slot.end(), 0);
+    slot[position] = float_to_fp16(1);
+    std::fill(mask.begin(), mask.end(), float_to_fp16(-65504));
     std::fill_n(mask.begin(), position + 1, 0);
     for (auto &group : groups) {
       auto &graph = group->graph;
-      upload(graph, "hidden", hidden);
-      upload(graph, "cos", cosine[position]);
-      upload(graph, "sin", sine[position]);
-      upload(graph, "mask", mask);
-      upload(graph, "slot", slot);
-      graph.run();
-      for (auto [in, out] : group->states) {
-        std::swap(in->mem, out->mem);
-      }
-      read_hidden(graph, "next", hidden);
+      phase->measure(options.profile, PhaseTiming::Upload, [&] {
+        upload_fp16(graph, "hidden", hidden);
+        upload_fp16(graph, "cos", cosine[position]);
+        upload_fp16(graph, "sin", sine[position]);
+        upload_fp16(graph, "mask", mask);
+        upload_fp16(graph, "slot", slot);
+      });
+      phase->measure(options.profile, PhaseTiming::Decoder, [&] { graph.run(); });
+      phase->measure(options.profile, PhaseTiming::Handoff, [&] {
+        for (auto &state : group->states) {
+          state.advance();
+        }
+        if (!options.direct_head) {
+          download_fp16(graph, "next", hidden);
+        }
+      });
     }
     ++position;
   };
+  auto &last = groups.back()->graph;
   const auto predict = [&]() {
-    upload(head, "hidden", hidden);
-    head.run();
-    head.sync(selected, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    phase->measure(options.profile, PhaseTiming::Head, [&] {
+      if (options.direct_head) {
+        head.run_with_inputs({{&last, &last.output("next"), &head.input("hidden")}});
+      } else {
+        upload_fp16(head, "hidden", hidden);
+        head.run();
+      }
+      head.sync(selected, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    });
+    phase = &decode;
     return *static_cast<const std::int32_t *>(selected.mem->virt_addr);
   };
-  const auto result = inference::generate_tokens(
-      {vocabulary, capacity, 0, 248044}, {reset, consume, predict}, prompts.front(), maximum);
-  head.sync(logits, RKNN3_MEMORY_SYNC_FROM_DEVICE);
-  save(output / "logits.bin", logits.mem->virt_addr, vocabulary * 2);
-  save(output / "hidden.bin", hidden.data(), width * 2);
-  auto &last = groups.back()->graph;
-  const auto snapshot = [&](const char *name, const char *filename, unsigned bytes_per_element) {
-    auto &port = last.input(name);
-    last.sync(port, RKNN3_MEMORY_SYNC_FROM_DEVICE);
-    save(output / filename, port.mem->virt_addr, port.attr->n_elems * bytes_per_element);
-  };
-  snapshot("L22_past_recurrent", "recurrent.bin", 4);
-  snapshot("L23_past_key", "keys.bin", 2);
-  snapshot("L23_past_value", "values.bin", 2);
+  inference::GenerationPolicy policy{vocabulary, capacity, 0, qwen35::small::eos};
+  if (options.chat) {
+    policy.turn_end = qwen35::small::turn_end;
+  }
+  const inference::GenerationExecutor executor{reset, consume, predict};
+  const bool single = prompts.size() == 1 && options.repeats == 1;
+  for (unsigned trial = 0; trial < options.repeats; ++trial) {
+    for (std::size_t index = 0; index < prompts.size(); ++index) {
+      const auto &prompt = prompts[index];
+      prefill = {};
+      decode = {};
+      phase = &prefill;
+      const auto result = inference::generate_tokens(policy, executor, prompt, maximum);
+      const auto destination =
+          single ? output : output / ("run-" + std::to_string(trial) + "-" + std::to_string(index));
+      if (!single && !std::filesystem::create_directory(destination)) {
+        throw std::runtime_error("Result already exists");
+      }
+      // Snapshot only the first pass, after the request timer has stopped.
+      if (!trial) {
+        head.sync(logits, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+        if (options.direct_head) {
+          download_fp16(last, "next", hidden);
+        }
+        write_tensor(destination / "logits.bin", logits.mem->virt_addr, vocabulary * 2);
+        write_tensor(destination / "hidden.bin", hidden.data(), width * 2);
+        const auto snapshot = [&](const char *name, const char *filename,
+                                  unsigned bytes_per_element) {
+          auto &port = last.input(name);
+          last.sync(port, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+          write_tensor(destination / filename, port.mem->virt_addr,
+                       port.attr->n_elems * bytes_per_element);
+        };
+        snapshot("L22_past_recurrent", "recurrent.bin", 4);
+        snapshot("L23_past_key", "keys.bin", 2);
+        snapshot("L23_past_value", "values.bin", 2);
+      }
+      std::ofstream report(destination / "generation.json");
+      report.exceptions(std::ios::badbit | std::ios::failbit);
+      report << "{\"input_tokens\":" << prompt.size() << ",\"max_new_tokens\":" << maximum
+             << ",\"context_capacity\":" << capacity << ',';
+      inference::write_generation(report, result);
+      if (options.profile) {
+        report << ",\"prefill_profile\":";
+        prefill.write(report);
+        report << ",\"decode_profile\":";
+        decode.write(report);
+      }
+      report << "}\n";
+      report.close();
+      if (options.independent_prompts) {
+        write_request(std::cout, index + 1, trial + 1, prompt.size(), result);
+      }
+    }
+  }
   for (auto &group : groups) {
     group->graph.close();
   }
   head.close();
   embed.close();
-  std::ofstream report(output / "generation.json");
-  report.exceptions(std::ios::badbit | std::ios::failbit);
-  report << '{';
-  inference::write_generation(report, result);
-  report << "}\n";
-  report.close();
 }
 } // namespace specferry::rk1828

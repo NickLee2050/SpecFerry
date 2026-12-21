@@ -61,6 +61,8 @@ if(TARGET rk1828_qwen4_delta)
     rk1828_host_contract rk1828_graph specferry_generation)
   specferry_cpu_test(rk1828_borrowed_input_test unit/devices/rk1828/borrowed_input_test.cpp
     rk1828_borrowed_input_contract rk1828_graph)
+  specferry_cpu_test(rk1828_mixed_test unit/models/qwen3_5/rk1828/mixed_test.cpp
+    rk1828_mixed_prefill_contract rk1828_qwen_mixed)
   specferry_cpu_test(qwen4_delta_m1_test unit/models/qwen4/rk1828/delta_m1_test.cpp
     rk1828_qwen4_delta_m1_contract rk1828_qwen4_delta)
 endif()
