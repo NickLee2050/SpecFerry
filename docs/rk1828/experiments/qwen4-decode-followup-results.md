@@ -1,6 +1,8 @@
 # Four-card Qwen4-9B-A3B Decode follow-up
 
-The [next experiment](rk1828-qwen4-decode-investigation-results.md) uses
+> **摘要**　96输入、16输出时，缩小状态写回范围并提前执行部分投影等组合改动，将每步中位耗时从457.45ms降至372.72ms，Decode提升22.7%。
+
+The [next experiment](qwen4-decode-investigation-results.md) uses
 this five-worker schedule as its control and tests device handoffs across
 19 adjacent layer pairs. The measurements below retain the original placement.
 
@@ -13,7 +15,7 @@ token fell 9.5% and generation wall fell 14.5%. The new schedule combines
 smaller DeltaNet writes, early attention inputs, KV commits after handoff,
 early RK1828 PLE, on-device PLE history, adjacent rows and four CPU threads
 for independent DeltaNet heads. It is opt-in. The default path is unchanged.
-See [reproduction](#reproduction) and [the remaining throughput gap](rk1828-qwen4-decode-gap.md).
+See [reproduction](#reproduction) and [the remaining throughput gap](../performance/qwen4-decode-gap.md).
 
 Each row below is a fresh process with the same Release executable and
 five workers per card. The second pair reverses the order. No profiling or
@@ -30,7 +32,7 @@ The pooled medians across six requests per setting are 5.724 → 5.177 s TTFT,
 12.584 → 10.760 s generation, 1.2715 → 1.4871 tok/s output and 107.7 → 107.5 ms
 reset. The forward and reverse step reductions are 17.5% and 19.4%. Neither
 step nor generation ranges overlap. Decode also exceeds the previous
-[one-worker result](rk1828-qwen4-pipeline-results.md#main-result) of 2.216 tok/s.
+[one-worker result](qwen4-pipeline-results.md#main-result) of 2.216 tok/s.
 The matched five-worker control is the basis for the improvement percentages.
 
 All twelve generations matched the 16 BF16 IDs. On 39 input IDs and two
@@ -65,7 +67,7 @@ number of adjacent pairs eligible for device rows.
 
 The five-worker layout saved 0.432 s before the first token. Its 0.95%
 Decode step advantage is below the 3% threshold. Keep the established
-five-worker schedule. The [layer-7 pilot](rk1828-qwen4-decode-gap.md#what-survived-in-the-four-card-pipeline)
+five-worker schedule. The [layer-7 pilot](../performance/qwen4-decode-gap.md#what-survived-in-the-four-card-pipeline)
 combined attention with its residual/MoE graph and returned new KV with the
 hidden output. Its 2.703 tok/s Decode result overlapped the fresh control.
 The four removed reads were already concurrent with downstream computation.
@@ -77,18 +79,18 @@ new kernel or storage faults.
 ## Workload and acceptance
 
 The RK3588 host used CPUs 4–7 and four RK1828 cards. The
-[existing package](rk1828-qwen4.md#four-card-dinner-request) uses W8A16 decoders,
+[existing package](../deployment/qwen4.md#four-card-dinner-request) uses W8A16 decoders,
 a W6A16 vocabulary head, 128 context positions, single-row (M1) graphs, incremental
 key/value (KV) updates and device rows. All scheduling comparisons reuse the
 original graphs and hold placement fixed within each worker count. The
-[previous Decode study](rk1828-qwen4-decode-results.md)
+[previous Decode study](qwen4-decode-results.md)
 found that W4A16 changed prediction 11 on this prompt.
 
 Each untraced generation starts from reset, consumes 96 input IDs and emits 16 greedy
 IDs. Time to first token (TTFT) includes the first prediction. Compute output rate as
 16 / generation wall and Decode rate as 15 / (wall − TTFT) for each request. The tables
 give medians of three requests per process and setting. Loading and reset are separate.
-The [promotion criteria](rk1828-qwen4-decode-results.md#evidence-and-promotion)
+The [promotion criteria](qwen4-decode-results.md#evidence-and-promotion)
 require a repeatable 3% reduction in median Decode step time, at most 3% TTFT
 regression, lower wall time and matching state.
 
@@ -140,7 +142,7 @@ PLE history and row handoffs, the estimated explicit sync lengths fall from
 10,799,616 to 3,426,816 bytes per nonterminal Decode step (−68.3%). This measures
 requested lengths. Physical bus traffic and SDK-internal copies remain unknown.
 
-The [four-layer replay](rk1828-qwen4-decode-results.md#four-layer-replay) at
+The [four-layer replay](qwen4-decode-results.md#four-layer-replay) at
 layers 4–7 uses three DeltaNet layers and one attention layer. The median per
 position fell from 37.916 to 34.646 ms and from 37.203 to 33.839 ms in reverse
 order. Each median covers five collections of 15 steps. Outputs, first continuation
@@ -274,7 +276,7 @@ generator without the multi-setting harness.
 
 ## Reproduction
 
-Use the [board build and pipeline variables](rk1828-qwen4-pipeline-results.md#reproduction)
+Use the [board build and pipeline variables](qwen4-pipeline-results.md#reproduction)
 with the matching C++ bridge. All switches are opt-in. Check the current boot,
 incident ledger, owners, deployment, memory and temperature first. Run one
 command at a time under exclusive, bounded board supervision. Check the exit

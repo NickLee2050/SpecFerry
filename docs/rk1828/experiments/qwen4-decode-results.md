@@ -1,20 +1,45 @@
 # Qwen4 single-request Decode on RK1828
 
+> **摘要**　按投影、专家计算和逐层嵌入拆解Decode。局部回放使用固定历史，只有完整生成才能验证优化后状态是否能延续到后续位置。
+
 ## Decision
 
-Keep W8A16 for validated generation. The W4A16 pipeline is faster on this
-prompt but changes the answer. This first campaign stopped at a host kernel
-fault before four-card validation of early PLE. The [follow-up after recovery](rk1828-qwen4-decode-followup-results.md)
+Keep W8A16 as the validated control. W4A16 was faster on this prompt
+and changed the wording. See the [matched schedule and quality plan](../../../TODO.md#rk1828-four-card-qwen4).
+This first campaign stopped at a host kernel
+fault before four-card validation of early PLE. The [follow-up after recovery](qwen4-decode-followup-results.md)
 covers four-card generation, on-chip offload and repeated transfers.
 
 | Four-card 96/16, three requests per arm | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | BF16 matching prefix |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | W8A16, W6 head | 6.073 | 13.009 | 1.230 | 2.168 | 16/16 |
+| W6A16, W6 head | 5.988 | 12.686 | 1.261 | 2.238 | 9/16 |
 | W4A16, W6 head | 5.946 | 12.239 | 1.307 | 2.377 | 10/16 |
+
+### W6 decoder coverage
+
+The W6 run reused the C128 schedule below, with three warm requests on
+2026-12-18. W4 and W8 are historical controls. Median reset was 107 ms
+and setup was 152.09 s. All three generations reached the cap with identical
+IDs. Only token 10 differed from BF16 and W8 (exclamation mark instead of
+period). Nine is the matching prefix length, 15 is the total matching count.
+
+Recompile both DeltaNet graphs for 30 layers and the attention core and
+suffix for ten layers with W6A16, group32, one core. Keep the ten FP16
+attention input graphs, per-layer embedding graphs and output pair.
+Assemble using `qwen4_package.py CONVERTED PACKAGE W6A16`. Transfer real files
+for host DeltaNet coefficients, including when the source uses symlinks.
+For the serial placement, use core 4 for layer 9 as in W8.
+
+Before timing, compare full KV serial generation and four-worker ranged
+KV with device rows on the first 39 dinner IDs and two predictions.
+All 384 common snapshots matched bitwise, including stage boundaries,
+logits, attention caches, masks and recurrent state. The pipeline also
+recorded 480 internal worker boundaries without serial counterparts.
 
 ## Control and measurement boundary
 
-The control uses the [four-card W8A16 package](rk1828-qwen4.md) with a W6
+The control uses the [four-card W8A16 package](../deployment/qwen4.md) with a W6
 vocabulary head, 128-position context, one input row per graph, incremental
 KV (key/value cache) synchronization and four workers per card. RK3588 CPUs
 4–7 run the host code. Each request starts from reset. The first prediction
@@ -27,13 +52,13 @@ Three untraced 96-input/16-output requests in the control process matched
 all 16 BF16 reference IDs. Setup took 177.24 s and median reset took 0.107 s.
 Median TTFT was 6.073 s (6.037–6.136), generation took 13.009 s (12.953–13.056),
 output reached 1.230 tok/s and post-first Decode reached 2.168 tok/s
-(2.163–2.169). The [previous pipeline comparison](rk1828-qwen4-pipeline-results.md#main-result)
+(2.163–2.169). The [previous pipeline comparison](qwen4-pipeline-results.md#main-result)
 uses the same workload.
 
 ## Four-layer replay
 
-Use the [board build](rk1828-qwen4.md#board-build) and the variables in
-[pipeline reproduction](rk1828-qwen4-pipeline-results.md#reproduction).
+Use the [board build](../deployment/qwen4.md#board-build) and the variables in
+[pipeline reproduction](qwen4-pipeline-results.md#reproduction).
 Run each command under exclusive board supervision with release and kernel
 checks between commands. Use a new directory for capture.
 
@@ -71,7 +96,7 @@ and residency. The two timings do not measure a speedup.
 
 The layer selects eight of 48 experts and also executes its shared expert.
 This diagnostic ends at the MLP output, before the residual merge. Use the
-[projection runner](../src/devices/rk1828/rust/probes/projection.rs) with
+[projection runner](../../../src/devices/rk1828/rust/probes/projection.rs) with
 16 contiguous FP16 rows of 2,048 elements each and a new output file.
 
 ```bash
@@ -165,8 +190,25 @@ including 1049 instead of 26760 at prediction 11. Feeding the same BF16
 history as W8 took 423.30 ms per post-first step (419.25–423.61) versus
 461.35 ms for W8 free generation, which exactly follows that history.
 At identical prefixes only prediction 11 disagreed. All remaining predictions
-matched when the reference token was supplied. W4 remains a diagnostic option
-because its free-running output diverges.
+matched when the reference token was supplied.
+
+Decoding the archived free-running IDs with the checkpoint's canonical
+vocabulary gives the following complete **16-token prefixes**.
+
+| Path | Text through the output limit |
+| --- | --- |
+| W8 and BF16 | Hey, neighbor! Let's grab dinner tomorrow. Starting at seven, I'll |
+| W4 | Hey, neighbor! Let's grab dinner tomorrow. It starts at seven, and |
+
+Both preserve the invitation and time. Neither prefix establishes whether
+the complete response meets the request. Test the optimized W4 implementation
+against its own reference and evaluate cross-precision quality separately.
+
+The original C128 package manifests report 5.153 GiB of W4 versus 8.959 GiB
+of W8 device weight files across four cards, including the common W6 head.
+These file totals exclude runtime memory. Both packages contain 94 graphs.
+The historical comparison used four workers per card. It does not measure
+the W4 gain with five workers, paired rows, compact KV or joined DeltaNet.
 
 ## Does active expert count change cost?
 
@@ -304,7 +346,7 @@ RK1828 PLE projection graph. It sends one reusable row after encoding, waits
 for its tagged reply even if layer 0 fails, and keeps the gate and PLE tail on
 the original stage. The projection and layer 0 require disjoint single-core
 placements. The candidate leaves the serial and original pipelined paths
-available. The [subsequent board comparison](rk1828-qwen4-decode-followup-results.md#moving-the-per-layer-embedding-projection)
+available. The [subsequent board comparison](qwen4-decode-followup-results.md#moving-the-per-layer-embedding-projection)
 tests this path at four and five workers per card.
 
 A CPU simulation replaced native graphs and DeltaNet arithmetic with stateful
@@ -348,7 +390,7 @@ Individual warm W8 MoE controls on all four cards matched the archived
 did not recur during warm replay. Inspect new warnings and the local
 incident ledger before further runs. Evidence is under
 `.cache/rk1828/transfer-recheck-54IAcCvT/`.
-The [follow-up](rk1828-qwen4-decode-followup-results.md) resumes from these
+The [follow-up](qwen4-decode-followup-results.md) resumes from these
 controls and applies the [same acceptance criteria](#evidence-and-promotion).
 C128 cannot run the planned 496/16 or 1,008/16 workloads. Both need a matching
 attention package and runtime.
@@ -363,7 +405,7 @@ and `suffix/check/fit.json`.
 
 ## Evidence and promotion
 
-Use the [shared measurement contract](rk1828-inference-roadmap.md#measurement-contract).
+Use the [shared measurement contract](../deployment/inference-roadmap.md#measurement-contract).
 Warm short probes, then collect at least five sets of 16 real rows or 15
 stateful steps. Separate graph time from complete latency. Repeat in reverse
 order before promoting a candidate.

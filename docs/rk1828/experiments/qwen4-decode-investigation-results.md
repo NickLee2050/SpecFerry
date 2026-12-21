@@ -1,7 +1,10 @@
 # Faster four-card Qwen4 Decode with paired device rows
 
-**Four-card testing remains on hold.** The full-model comparison completed before a
-separate two-layer Session failed to close. Read the [release status](#decision-and-outstanding-checks)
+> **摘要**　19对相邻层直接交接后，四卡Decode从2.692提升到2.828tok/s。该结果来自特定放置，原厂Session的故障路径仍暂停。
+
+The [subsequent four-card qualification](../performance/context-scaling.md#qualification)
+covers supervised paired W8 generation after reboot. The separate two-layer
+Session is still on hold. Read the [release status](#decision-and-outstanding-checks)
 and the local recovery ledger before using the board.
 
 ## Result
@@ -35,7 +38,7 @@ rate is 15 / (generation wall − TTFT). Aggregate each metric independently.
 
 Step latency improved by 5.37% in the first comparison and 4.55% in reverse
 order. Even the slowest paired request beat the fastest control. The previous
-[accepted schedule](rk1828-qwen4-decode-followup-results.md) measured 2.683 tok/s
+[accepted schedule](qwen4-decode-followup-results.md) measured 2.683 tok/s
 in an earlier campaign. The new comparison uses fresh controls. See
 `full-requests.tsv` for every request and `full-requests.json` for the gates.
 
@@ -106,7 +109,7 @@ returned all expected 96/16 IDs. It buffered per-worker timings in memory.
 The middle traced request averaged 355.768 ms per Decode step, 0.082% above
 its two clean neighbors (355.476 ms). Generation wall changed by +0.302%.
 The comparison uses the same trace method as the [previous five-worker
-trace](rk1828-qwen4-decode-gap.md#direct-measurement-of-the-selected-schedule).
+trace](../performance/qwen4-decode-gap.md#direct-measurement-of-the-selected-schedule).
 These are separate traces. The performance decision uses the clean processes.
 
 | Serial work per post-first step | Earlier control | Paired |
@@ -621,8 +624,8 @@ speedup is assigned to these cases.
 
 ## Reproduction
 
-Use the [build and fixture variables](rk1828-qwen4-pipeline-results.md#reproduction)
-and a fresh [supervised queue](rk1828-inference-roadmap.md#before-any-future-board-work).
+Use the [build and fixture variables](qwen4-pipeline-results.md#reproduction)
+and a fresh [supervised queue](../deployment/inference-roadmap.md#before-any-future-board-work).
 Build the Rust generator with its matching C++ bridge. The following are
 workload arguments inside that queue. Supply a fresh output directory.
 The original control and the candidate use the same executable.

@@ -1,13 +1,15 @@
 # Qwen3.5-0.8B on RK1828
 
-For the latest W6A16 comparisons see [Prefill and Decode measurements](rk1828-qwen35-performance.md).
+> **摘要**　复现Qwen3.5-0.8B时，先确定使用分段图还是原厂Session，再匹配权重精度、缓存和上下文容量。旧实验中的临时路径用于追溯原件。
+
+For the latest W6A16 comparisons see [Prefill and Decode measurements](qwen35-performance.md).
 The [rebuild guide](#rebuilding-the-board-models) identifies the x86 inputs and
 board evidence for the benchmarks below.
 
 The first-layer DeltaNet mixer runs on one RK1828 core with RKNN3 1.2.0. The source
 checkpoint revision is `2fc06364715b967f1860aea9cf38778875588b17`. The comparison uses
 the exact M1 and M8 ONNX sources behind the archived NP101 SoC first-layer test.
-The [adapter](../tools/deploy/export/rk1828/qwen_delta.py) replaces the convolution
+The [adapter](../../../tools/deploy/export/rk1828/qwen_delta.py) replaces the convolution
 history slice with an equivalent one-hot column selection. RKNN3 repeatedly rewrote the
 original slice into a gather and back. The adapted history shift retains all three live columns.
 
@@ -100,7 +102,7 @@ NP101 SoC. The RK1828 ran it three times with resident graphs and a state reset 
 requests. In-memory timers were off/on/off. Generation took 69.256, 69.317 and 69.231 s.
 The instrumented run was 0.106% above the off-run mean. All five final RK snapshots matched
 the earlier uninstrumented generation byte for byte. The NP101 breakdown below comes from
-the archived [two-layer M8 attribution](np101-status.md#current-bottlenecks-and-candidate-results).
+the archived [two-layer M8 attribution](../../np101-status.md#current-bottlenecks-and-candidate-results).
 The later complete-M8 control measured 39.076 s to the first token and 0.904 token/s after
 the first token. Its component timings are not used here.
 
@@ -181,7 +183,7 @@ normalization and emits the RKNN model, weights and SHA-256 digests in a new dir
 python -m tools.deploy.export.rk1828.qwen_head HEAD_ONNX EMBEDDING_BIN NEW_HEAD_DIR
 ```
 
-On the RK3588 host, use the same RKNN3 CMake configuration as the RK1828 OPT target.
+On the RK3588 host, configure the RKNN3 build with `-DSPECFERRY_TARGET=rk1828`.
 The following example uses the board-tested decoder, vocabulary and original dinner prompt.
 Run from the repository root with a fresh result directory.
 
@@ -658,7 +660,7 @@ The experiment files, SDK rejection logs, model hashes, fixed-input and generati
 results are under `.cache/rk1828/qwen3.5-0.8b/activation-layout-7hBtJoVw/`.
 `results.json` contains per-configuration counts, token IDs, decoded text, timing,
 fixed-prefix and matched-stage errors. `np101/` contains the source records for
-the [NP101 native and compiled comparisons](np101-status.md).
+the [NP101 native and compiled comparisons](../../np101-status.md).
 
 The archived native NP101 M1 comparison submitted one synchronous graph per row
 in all three arms. Ordinary MatMul, TTGT and the optimized fully connected path
@@ -678,12 +680,12 @@ downloaded community weight shards were retired. Original paths, sizes and SHA-2
 digests are in `.cache/rk1828/retired-payloads.tsv`. The local
 `.cache/rk1828/rebuild-sources/source-index.tsv` maps the archived fpga02 recipe paths
 to their board copies and SHA-256 digests. The board commands above assume a rebuilt
-deployment. Copy the relevant recipe into a fresh directory on fpga02 and update any
+deployment. Copy the relevant recipe into a fresh directory on fpga03 and update any
 historical `/tmp` paths to the new working paths.
 
 | Workload | Inputs and build procedure |
 |---|---|
-| SpecFerry C128 | Use RKNN3 1.2.0 and the fpga02 checkout's `.cache/runs/qwen-soc-initial-generation-20261106/bundle/weights/` deployment manifest and weight bank. The archived `generation-y4Mct79R/prepare.py` extracts the tied FP16 table. In the same recipe, run `export.py TARGET` once for each of `stage0` through `stage5`, `embed`, `head`, and `select`. The generated stage ONNX files also feed the group-32 and calibrated variants. The fixed-head command above accepts the retained `dual-head-A1pHa9Wv/streamed-head.onnx`. |
+| SpecFerry C128 | Use RKNN3 1.2.0 on fpga03 with a copy of the archived deployment manifest and weight bank (original fpga02 path `.cache/runs/qwen-soc-initial-generation-20261106/bundle/weights/`). The archived `generation-y4Mct79R/prepare.py` extracts the tied FP16 table. In the same recipe, run `export.py TARGET` once for each of `stage0` through `stage5`, `embed`, `head`, and `select`. The generated stage ONNX files also feed the group-32 and calibrated variants. The fixed-head command above accepts the retained `dual-head-A1pHa9Wv/streamed-head.onnx`. |
 | Eight-core LLM session | Use the pinned checkpoint from the introduction and the `export_llm.py` script in the `examples/Qwen3_5` model zoo example, revision `7f8c7d848448fa14cf16ba359ca98405c8bb94b5`. The exact ONNX export settings and public GRQ revision are in `vendor-quant-KY4u4zwt/evidence/conversion-provenance.json`. Run the appropriate archived `w4-compile.py`, `w6-compile.py`, `w8-compile.py` or W16 variant's `compile.py` with `--platform rk1828`, the exported ONNX and config, and a fresh output path. For the W16 decoder with W6 head, run from the directory containing its `decoder-precision.json`. Use `vendor-quant-KY4u4zwt/session.cpp` and its original IDs for the C512 board session. |
 | Community FP8 and MXFP8 | Each experiment's `manifest.json` pins the source revision, file sizes and upstream hashes. Its `download.py` reconstructs that snapshot. The native FP8 failures and the MXFP8 weights expanded to FP16 have separate compiler and numerical records. |
 

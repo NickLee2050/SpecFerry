@@ -1,5 +1,8 @@
 # OPT-350M on one RK1828 and NP101
 
+Archived on 2026-12-18. The RK1828 adapter and executable packages were retired.
+The results below use `facebook/opt-350m` revision `08ab08cc4b72ff5593870b5d527cf4230323703c`
+and RKNN3 Toolkit 1.2.0. Git revision `6ada157` retains the historical RK1828 implementation.
 The RK3588 host ran one RK1828 at `0001:11:00.0` with all eight cores. Each reported
 request uses the original NP101 input IDs, checkpoint and greedy policy. NP101 EP and
 SoC timings come from historical device runs. The SoC long-request results cover the
@@ -38,8 +41,7 @@ final-logit check. For the matched short-then-long sequence, M8 followed by M1 p
 both turns in three production processes. The long row reports those production runs.
 With M1 alone the long request delivered about 0.58 tok/s.
 
-The [deployment guide](rk1828-opt.md#prepare-on-x86_64) maps each selected result to its
-exporter arguments and input fixture. The C256 production export reproduced the SHA-256
+The C256 production export reproduced the SHA-256
 digests for the measured candidate's ONNX, RKNN and external weights.
 
 ## C512 direct-graph performance
@@ -95,17 +97,44 @@ failure. A subsequent original-model information query timed out. The failed pro
 exited and that card was left in its existing state. The reported runs use the independent
 second card specified above.
 
+## Original C256 M1 board configuration
+
+On 2026-11-25, RKNN3 1.2.0 ran the original NP101 C256 request on a single RK1828
+using its eight cores. The device exposes FP16 KV and logits, an FP32 attention-mask port
+and INT32 token IDs. The single-core full model failed during initialization. The eight-core
+build distributes the weights across the card. Keep the unused Gemm beta coefficient at one
+when exporting two-input projections. Toolkit 1.2.0 folds a following bias into Gemm;
+the zero-coefficient export reproduced the bias-free first-layer K and V on hardware.
+
+For 17 prompt tokens and 16 generated tokens, three independent runs matched all 16 reference
+IDs. The final 50,272 logits and both last-layer KV tensors (32,768 consumed elements each)
+passed the original device tolerances. Unused KV slots read back as zero. The three final
+snapshots were byte-identical. The post-prefill snapshot also passed. Median first-token time
+was 0.571 s, generation time 1.084 s, actual output 14.77 tok/s and post-first-token
+decode 29.13 tok/s over 15 intervals. Model initialization is outside these timings.
+
+A separate C256 run with 128 input tokens generated all 64 expected tokens and passed
+the final logit and KV checks. This single request recorded a first-token time of 4.236 s,
+generation time of 6.341 s, 10.09 tok/s actual output and 29.93 tok/s over 63 subsequent
+intervals. The original prompt, reference, generation record and validation are in
+`.cache/rk1828/opt-c256/long-128-64-dsfdNf1w/`.
+
+An additional teacher-forced comparison inspected the complete vocabulary at all 16 prediction
+steps. Eleven of 804,352 scores exceeded `atol=0.08, rtol=0.02` against the pinned CPU
+full-prefix reference, at steps 2, 3 and 13. The first and final steps passed. Expanding softmax
+in the source graph still produced fused attention in the compiler. A left-aligned additive
+KV update reproduced the same outlier counts. Running two groups of 12 layers on separate
+single cores increased the count to 36. The eight-core graph is the verified deployment for
+the original acceptance scope. Per-step logit equivalence and the internal precision of all
+fused arithmetic remain open.
+
 ## Evidence
 
-The local index `.cache/rk1828/opt-parity/comparison.json` lists the eight matched workloads,
-96 trial summaries including failures, and corresponding NP101/RK1828 segment
-timings. Its adjacent `compare-runs.py` regenerates the table. Each trial directory retains
-per-turn checks, timing records and board outputs. The `fixtures` directory contains the
-reference inputs and tensors. The `np101` directory contains the archived source reports.
-The saved runner, its digest and the converter records are in `accepted-runner`,
-`accepted-runner.sha256` and `compiler-records.tar.gz` in the same local evidence directory.
-The original C256 M1 three-run median and per-step logit checks are in
-`.cache/rk1828/opt-c256/acceptance.json`. The path, size and SHA-256 of retired payloads
-are indexed in `.cache/rk1828/retired-payloads.tsv`. The local
-`.cache/rk1828/rebuild-sources/source-index.tsv` maps the experiment-specific fpga02
-recipes to their board copies and SHA-256 digests.
+Under `.cache/rk1828/`, `opt-parity/comparison.json` lists eight matched
+workloads and 96 trials including failures. The trial directories retain
+the input fixtures, measurements, validation outputs and device history.
+The C256 M1 median and per-step checks are in `opt-c256/acceptance.json`.
+Compiler logs and manifests are in
+`retired-records-20261218/opt-compiler-evidence.tar.gz`. The old payload
+and runner digests identify historical runs only. The dynamic selection
+failure and the later failed original-model retry remain on record.

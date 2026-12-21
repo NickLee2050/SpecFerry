@@ -1,5 +1,7 @@
 # Why the four-card Decode rate is still low
 
+> **摘要**　在这次四卡回放对应的时间预算中，串行图调用耗时228.76ms，图外工作另占145.30ms。若目标为10tok/s，每步只有100ms，单独消除任一类开销仍达不到目标。
+
 **The measured step has two independent budget problems.** The serial graph
 calls alone take 228.76 ms. Work outside these calls takes another 145.30 ms.
 Even 10 tok/s allows only 100 ms for the entire step. Eliminating either
@@ -7,10 +9,10 @@ category in isolation would miss that target if the other costs stayed fixed.
 
 ## Which gap is measurable?
 
-The [four-card experiment](rk1828-qwen4-decode-followup-results.md) uses the
+The [four-card experiment](../experiments/qwen4-decode-followup-results.md) uses the
 pruned Qwen4-9B-A3B checkpoint, 40 hybrid decoder layers, W8A16 with a W6A16
 head, C128 and one 96/16 request at a time. The numbers in this analysis
-refer to the original five-worker placement. The [later Decode investigation](rk1828-qwen4-decode-investigation-results.md)
+refer to the original five-worker placement. The [later Decode investigation](../experiments/qwen4-decode-investigation-results.md)
 compiled streaming DeltaNet with attention and exercised real Session Decode
 callbacks using prescribed input rows. These fragments have a sliced head.
 A generation rate for an equivalent 40-layer vendor Session remains unknown.
@@ -18,8 +20,8 @@ A generation rate for an equivalent 40-layer vendor Session remains unknown.
 Two comparisons answer different questions.
 
 * On the **same checkpoint and same card**, the older Qwen3.5-0.8B W6A16
-  [general graphs](rk1828-qwen.md#group-32-integer-weights-on-one-rk1828)
-  and [dedicated Session](rk1828-qwen.md#fp16-decoder-and-vocabulary-controls)
+  [general graphs](qwen.md#group-32-integer-weights-on-one-rk1828)
+  and [dedicated Session](qwen.md#fp16-decoder-and-vocabulary-controls)
   both used a W6A16 head. They produced the same 16 IDs for the same 96-ID
   input. Pooling the post-first intervals as 15 / (mean wall − mean TTFT)
   gives 10.16 and 113.90 tok/s, an 11.21× gap. The older 114.38 figure uses
@@ -33,7 +35,7 @@ Two comparisons answer different questions.
   cards reached 33.19 tok/s with a 4K input and 128 outputs. That translates
   to 30.13 ms per step. The model architecture, precision, runtime, number of
   cards, board format and workload differ. It is useful as a latency target
-  only. On Qwen4 itself, [the earlier W4 trial](rk1828-qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
+  only. On Qwen4 itself, [the earlier W4 trial](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
   moved Decode from 2.168 to 2.377 tok/s on the old four-worker schedule and
   diverged at prediction 11. Its forced-history result was also far from 30 ms.
 
@@ -54,7 +56,7 @@ This describes the binding contract. Utilization inside a graph is unobserved.
 
 The software timestamps include SDK dispatch, device execution, waiting and
 any work hidden by the runtime. They cannot assign all synchronous graph time
-to launch, arithmetic or memory. The [single-layer top-k experiment](rk1828-qwen4-decode-results.md#does-active-expert-count-change-cost)
+to launch, arithmetic or memory. The [single-layer top-k experiment](../experiments/qwen4-decode-results.md#does-active-expert-count-change-cost)
 holds the weight file fixed and varies the number of selected experts. The
 isolated W8 layer-0 MoE graph takes 0.804, 1.972 and 3.401 ms for 1, 8 and 16
 experts. This disproves a purely fixed per-call explanation for that graph.
@@ -139,7 +141,7 @@ their common launch cost or predict the gain from combining graphs.
 There is also a conditional bound. If every synchronous RKNN3 launch had
 the same nonnegative fixed cost, independent of graph and residency, that
 cost could not exceed the 398 µs mean for a 16-row single-core 2048 × 512
-[projection collection](rk1828-qwen4-decode-results.md#projection-topology-and-two-card-measurements)
+[projection collection](../experiments/qwen4-decode-results.md#projection-topology-and-two-card-measurements)
 using this SDK. Even 94 such fees would total at most 37.4 ms. The assumption
 does not constrain graph-specific setup or completion waits.
 
@@ -163,7 +165,7 @@ would allow 37.27 ms per step and 3.73 ms per window before PLE and output.
 
 ### A concrete test at layers 4–7
 
-These are the same four layers as the [existing replay](rk1828-qwen4-decode-results.md#four-layer-replay).
+These are the same four layers as the [existing replay](../experiments/qwen4-decode-results.md#four-layer-replay).
 Use the interval from worker 2 starting its row through worker 3 producing
 its row in the real five-worker-per-card pipeline. Each column is the mean
 of 15 positions from one calibrated host trace. Each interval includes the
@@ -365,7 +367,7 @@ records are in `.cache/rk1828/qwen4-decode-recovery-02a6Ooaa/fallback/`.
    with device-resident recurrence and a faster residual/MoE path. Preserve
    FP32 state and include all handoffs. Count the extra IO when a wider suffix
    invalidates single-core row sharing. The
-   [previous layer-4 trial](rk1828-qwen4-decode-results.md#complete-layer-4)
+   [previous layer-4 trial](../experiments/qwen4-decode-results.md#complete-layer-4)
    changed output bits with both wider suffixes.
 4. For any target rate, compute the budget for the repeated unit first.
    Ten such four-layer windows must share the entire step with PLE and the
@@ -373,7 +375,7 @@ records are in `.cache/rk1828/qwen4-decode-recovery-02a6Ooaa/fallback/`.
    window and 33.19 tok/s allows 3.01 ms. Reject designs that only reduce
    payload sizes while leaving their measured serial component above budget.
 
-The local [follow-up evidence](rk1828-qwen4-decode-followup-results.md#reproduction)
+The local [follow-up evidence](../experiments/qwen4-decode-followup-results.md#reproduction)
 includes `gap-detail/critical-detail.json`, `gap-detail/trace/overlap.spans.tsv`,
 `gap-probe/README.md`, `gap-probe/window.json`, `gap-probe/switch.json` and
 `gap-audit/README.md`. Open `decode-budget.html` for the interactive budget

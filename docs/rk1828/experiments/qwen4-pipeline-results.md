@@ -1,8 +1,10 @@
 # Qwen4-9B-A3B single-request prefill on RK1828
 
-The [four-card generator](rk1828-qwen4.md#native-c128-generation-entry-point) can
+> **摘要**　在96输入、16输出的对照中，每卡五个工作线程配合设备内交接最快。第五个线程只再节省0.37s，后续实验需要同时考虑资源争用。
+
+The [four-card generator](../deployment/qwen4.md#native-c128-generation-entry-point) can
 overlap different positions of one prompt across cards. The CLI keeps the original
-serial execution as its default. All pipeline runs use the frozen C128 package with
+serial execution as its default. All runs in this comparison use the frozen C128 package with
 W8A16 decoders, W6 vocabulary head, single-row (M1) graphs and incremental
 key/value (KV) updates. The 40 layers occupy four consecutive ten-layer ranges.
 Layer 9 remains on core 4.
@@ -11,19 +13,20 @@ The board ran RKNN3 1.2.0 with package version 1.2.0a1.
 ## Main result
 
 This section compares the original pipeline layouts. The
-[subsequent Decode study](rk1828-qwen4-decode-followup-results.md)
+[subsequent Decode study](qwen4-decode-followup-results.md)
 keeps the five-worker layout and reduces the latency of individual steps.
 
-For later Decode improvements see the [paired-row comparison](rk1828-qwen4-decode-investigation-results.md).
+For later Decode improvements see the [paired-row comparison](qwen4-decode-investigation-results.md).
 For a single 96-input, 16-output request the fastest configuration in this sweep
 uses five workers per card and device rows. A device row lets one graph
 read an activation directly from another graph on the same card and core.
-Four workers per card are the recommended starting point. The fifth worker
-on each card saved another 0.37 s across the request, just below the 3%
-engineering threshold used to justify more threads. Both configurations passed the acceptance criteria
+The original sweep recommended four workers per card. The fifth saved
+another 0.37 s across the request, just below the original 3% threshold.
+The later [C512 control](qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank)
+uses five workers per card with paired rows. Both configurations passed the acceptance criteria
 against the original one-position pipeline. The CLI default remains serial.
 
-The [adaptive comparison](rk1828-qwen4-m8-pipeline.md) uses one prompt per
+The [adaptive comparison](../../archive/rk1828-qwen4-m8-pipeline.md) uses one prompt per
 request, 96 inputs, 16 greedy outputs and RK3588 CPUs 4–7. All rows use
 `--attention-kv ranged --prefill-pipeline 1`. See [reproduction](#reproduction)
 for the complete command. A worker owns consecutive layers on one card. The
@@ -77,7 +80,7 @@ describe a separate confirmation.
 
 ## Same-core device rows
 
-The [device row option](rk1828-qwen4.md#native-c128-generation-entry-point)
+The [device row option](../deployment/qwen4.md#native-c128-generation-entry-point)
 removes redundant hidden uploads and graph-to-graph round trips within a
 decoder layer. Keeping one worker per card and the original placement,
 this reduced median TTFT by 14.1% and generation wall by 14.6%.
@@ -223,7 +226,7 @@ does not assign a separate duration to each type of synchronization.
 | **Total** | **94** | **242** |
 
 The RKNN3 1.2.0 header does not guarantee that one graph can borrow another
-context's allocation. Recheck the [device row contracts](rk1828-qwen4.md#native-c128-generation-entry-point)
+context's allocation. Recheck the [device row contracts](../deployment/qwen4.md#native-c128-generation-entry-point)
 and both state checkpoints before using a different runtime, graph package
 or placement. No new device or storage fault was observed during the
 comparison. Each process released its workers before the next process started.
@@ -277,9 +280,9 @@ up to one active group per worker plus one waiting at each internal hop. The ori
 serial runner additionally supplies an independent end-to-end baseline. The scheduling
 group size does not change graph shape, graph count or precision.
 
-The [generator](../src/devices/rk1828/rust/src/qwen4_generate.rs) shares its
-[single-position execution](../src/devices/rk1828/rust/src/qwen4_generate/stage.rs)
-between serial and worker paths. The [scheduler](../src/devices/rk1828/rust/src/qwen4_generate/pipeline.rs)
+The [generator](../../../src/devices/rk1828/rust/models/qwen4/mod.rs) shares its
+[single-position execution](../../../src/devices/rk1828/rust/models/qwen4/stage.rs)
+between serial and worker paths. The [scheduler](../../../src/devices/rk1828/rust/models/qwen4/pipeline.rs)
 uses a pool of `2 × stages − 1` messages, including one waiting slot per
 internal hop. Each stage verifies the expected next position. Errors stop the
 request, close the channels and join the workers. A fresh request resets all
@@ -497,7 +500,7 @@ timestamps or reliable device memory high-water mark.
 
 ## Reproduction
 
-Follow the [board build instructions](rk1828-qwen4.md#board-build) from the checkout
+Follow the [board build instructions](../deployment/qwen4.md#board-build) from the checkout
 root. Keep the same shell and `build_dir`. The paths below use the existing board cache.
 
 ```bash

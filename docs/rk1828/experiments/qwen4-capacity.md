@@ -1,5 +1,7 @@
 # Qwen4 weight capacity on four RK1828 cards
 
+> **摘要**　表中给出四卡平均权重容量。实际放置还要逐卡、逐核核算KV、递归状态和工作区，平均值不能直接作为上板依据。
+
 Estimates as of 2026-12-10 for one text-generation request on the RK3588 host and four
 RK1828 cards, each with 5 GB of nominal device memory. The host holds the input token
 embeddings and the n-gram lookup table (PLE). Vision and multi-token prediction (MTP)
@@ -23,7 +25,6 @@ No Qwen4 configuration in the table has been compiled or measured on this board.
 
 | Candidate | Routed experts per layer | Published formats and source | W4A16 | W6A16 | W8A16 | FP16 |
 |---|---:|---|---:|---:|---:|---:|
-| 5.07B Dense (dense control) | No dynamic routing | BF16. The author reports errors on simple questions. [Model card](https://huggingface.co/North-ML1/Qwen4-5B-Dense) | 0.67 | 0.91 | 1.15 | 2.16 |
 | 9B-A3B (Theunixroot) | 48 | BF16 and Q4_K_M GGUF, with recovery training after pruning. [Model card](https://huggingface.co/Theunixroot/Qwen4-9B-A3B) | 1.39 | 1.88 | 2.37 | 4.17 |
 | 11.11B (anik-jha) | 66 | UD-Q4_K_XL GGUF. The required recovery adapter adds about 0.6 GiB outside these estimates. [Model card](https://huggingface.co/anik-jha/Qwen4-35B-A3B-10GB-GGUF) | 1.76 | 2.39 | 3.03 | — |
 | 14.89B (HOPE P62.5) | 96 | BF16, mixed GGUF at 3/3.5/4 BPW, and GSQ-RCO. [Inventory](https://huggingface.co/aadeshdev/Qwen4-35B-A3B-HOPE#v1-and-bf16-inventory) | 2.38 | 3.25 | 4.12 | — |
@@ -45,7 +46,7 @@ input embedding and untied output head, each with 508,559,360 parameters. For ea
 routed expert removed from every layer, subtract 40 × (3 × 2048 × 512 + 2048)
 parameters for the three projections and the corresponding router row. The dense
 control uses the author's 4.82B parameters outside its compact lookup table.
-[Per-tensor accounting](https://huggingface.co/aadeshdev/Qwen4-35B-A3B-HOPE/blob/main/evaluation/size-bpw.json) · [Dense control](https://huggingface.co/North-ML1/Qwen4-5B-Dense)
+[Per-tensor accounting](https://huggingface.co/aadeshdev/Qwen4-35B-A3B-HOPE/blob/main/evaluation/size-bpw.json)
 
 Exclude the input embedding from card memory. For the quantized columns, approximate
 decoder storage as `parameter count × (weight bits / 8 + group metadata bytes / 32)`.
@@ -55,7 +56,7 @@ the output head separately at W6 with 3 metadata bytes per group. The FP16 colum
 uses 2 bytes per device parameter, including the head. Divide total bytes by four
 and by 10⁹ for the table. Specific mixed-precision tensors, alignment and compiler
 packing can change the result. A GGUF-only release still needs a verified conversion
-path to RKNN3. [RKNN3 planner](https://github.com/airockchip/rknn3-model-zoo/blob/main/examples/multicard/python/qwen3_5/export_llm_segment.py#L730-L743) · [Packing formula](https://github.com/airockchip/rknn3-model-zoo/blob/main/py_utils/export_llm_helper.py#L382-L404) · [Earlier RK1828 precision measurements](rk1828-qwen.md#eight-core-llm-session-comparison)
+path to RKNN3. [RKNN3 planner](https://github.com/airockchip/rknn3-model-zoo/blob/main/examples/multicard/python/qwen3_5/export_llm_segment.py#L730-L743) · [Packing formula](https://github.com/airockchip/rknn3-model-zoo/blob/main/py_utils/export_llm_helper.py#L382-L404) · [Earlier RK1828 precision measurements](../performance/qwen.md#eight-core-llm-session-comparison)
 
 **Per-card peak.** With 10 layers per card and the output head on the last card,
 the 18.92B W4 estimate becomes 2.94, 2.94, 2.94 and 3.37 GB respectively when using

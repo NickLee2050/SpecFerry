@@ -126,13 +126,12 @@ splits separate from supervisor migration to make regressions diagnosable.
 
 ## Main-branch and documentation policy
 
-Include `docs/`, `AGENTS.md` and `TODO.md` in the main branch. Maintain project-authored guidance
-in English; preserve vendor originals and immutable historical evidence in their original language.
+Include `docs/`, `AGENTS.md` and `TODO.md` in the main branch. Use English technical text and Chinese summaries per AGENTS.md. Preserve vendor originals and immutable historical evidence in their original language.
 
 | Material | Policy |
 |---|---|
 | README, usage, architecture, tests | Keep concise supported behavior, prerequisites and working entry points. |
-| AGENTS.md | Keep shared coding, acceptance and device-safety rules. Separating personal authorization/machine details is future work; this plan does not revoke existing rules. |
+| AGENTS.md | Keep shared coding, acceptance and device-safety rules. Read operator-specific host and access settings from the ignored local instructions. |
 | TODO.md | Keep unfinished deliverables, dependencies, acceptance and reopening conditions; do not present plans as capabilities. |
 | This plan | Mark implementation status; fold completed architectural decisions into the development guide rather than maintaining duplicates forever. |
 | Status and incident records | Keep decision-relevant conclusions, limits and traceable evidence. Original incident narratives may be archived unchanged with an English operational index. |

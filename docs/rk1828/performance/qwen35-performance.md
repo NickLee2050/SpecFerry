@@ -1,13 +1,16 @@
 # Qwen3.5-0.8B on one RK1828
 
+> **摘要**　混合宽度图在九条输入上生成的99个token均与对照一致，但重复Prefill时内部状态仍可能不同。正式对照沿用单行图，混合宽度结果仅供定位问题。
+
 **Use the mixed-width run as a latency reference only.** It matched 99/99 greedy
 IDs across nine prompts, but repeated Prefill can produce different states.
-The later handoff optimizations passed fixed-state replay only. The production
-runner does not enable these experimental graphs.
+The mixed graph and its six handoff variants are available for controlled
+diagnostics only. The [C512 length study](context-scaling.md) uses
+the packed single-row decoder with streamed embedding and direct head input.
 
-See the [package and precision guide](rk1828-qwen.md), the
-[measurement contract](rk1828-inference-roadmap.md#measurement-contract) and
-the [next experiments](rk1828-inference-roadmap.md#next-work-in-order).
+See the [package and precision guide](qwen.md), the
+[measurement contract](../deployment/inference-roadmap.md#measurement-contract) and
+the [next experiments](../../../TODO.md#rk1828-qwen35-08b-decode-gap).
 All layer numbers start at zero. Each of six groups consists of three gated
 DeltaNet layers and one full attention layer. All 24 contain a feed-forward
 network (FFN). M denotes rows processed together, C denotes context capacity.
@@ -107,7 +110,7 @@ and two consecutive M64 blocks per layer with serial FP64.
 To reconstruct the isolated ONNX core, run
 `python -m tools.deploy.export.rk1828.qwen_delta_chunk --width 64 chunk.onnx`
 in the reference environment. Widths 32 and 64 use the same balanced solve.
-The [CPU test](../tests/unit/tools/test_qwen_delta_chunk.py) checks two
+The [CPU test](../../../tests/unit/tools/test_qwen_delta_chunk.py) checks two
 consecutive chunks against serial FP64, including zero decay. Inputs come
 from the front projection and convolution. The core has no weights and
 does not include those operations, the FFN or the layer 8 fallback.
@@ -136,13 +139,38 @@ The earlier 36.6% deviation has not been reproduced.
 
 The original layer 21 front alone on core 6 changed on the second pass
 with constant hidden input and zero convolution history. Relative to the
-first pass, all 31 later passes differed in the same zero-based row 77
+first pass, all 31 later passes first differed at zero-based row 77
 (prompt offset 45), affecting 34 key, 74 query and 40 value elements.
 Maximum absolute value difference was 0.000244141. This precedes the
 recurrent solve and does not require a tail or asynchronous transfer.
 An extra-output build exposing normalization, QKV and convolution sum
-was stable across two runs of 32 passes. Its execution may differ from
-the original. The first internal operation responsible remains unknown.
+was stable across two runs of 32 passes. Its weights match the original
+bitwise. The compiled operator counts differ by three extra reshapes, and
+reported memory rose from 39,680,000 to 43,090,432 bytes. Check temporary
+buffer lifetimes and layout before changing the weight precision. These
+differences do not identify the failing operation.
+
+**Position control.** Move rows 74–77 as a unit to preserve the four-tap
+convolution window, swapping with windows ending at 96 and 50. Use a
+fresh context for each arrangement and compare against that arrangement's
+first output. In three 12-pass sequences the differences in Q, K and V
+always began at row 77 when present and ended at 80. They did not move
+with the text. On restoring the original input, the fourth pass reached
+rows 77–84 and 3,443 value differences. The peak of 0.07422 tripped the
+0.05 diagnostic guard. Preserve the numerical hold. See the local
+`.cache/rk1828/triage-8XYSJHcu/results/shift/` records.
+
+For a separate CPU ONNX control, perturb hidden inputs with six seeded
+noise samples per scale and region, over all live rows, rows 74–77 or
+the last four rows. At nominal relative L2 of 0.1114% in the affected
+region the largest recurrent discrepancy was 0.1234%. Even 1% noise
+gave at most 0.987%. The 54 synthetic tests did not reproduce the previous
+36.6% drift. The failed run's actual hidden perturbation is unknown.
+The compiled task exposes a 128-position QKV projection followed by the
+convolution path. The available shapes do not locate a split at row 77.
+Check the projection and convolution separately before attributing this
+to weights or numerical amplification. See `scratch/archive/injection.json`
+in the [layer diagnostics](context-scaling.md#evidence).
 
 ## State handoff and Decode
 
@@ -339,7 +367,7 @@ In four layers, direct substitution reduced compiler barrier count from
 and a diagnostic process later received SIGSEGV. There is no valid fused
 timing. A single-core graph including the head also failed allocation
 before generation. Both paths and the failed M32 and wide runs remain
-on hold. Consult the [board rules](rk1828-inference-roadmap.md#before-any-future-board-work).
+on hold. Consult the [board rules](../deployment/inference-roadmap.md#before-any-future-board-work).
 
 ## Artifact index
 

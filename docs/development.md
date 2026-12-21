@@ -1,9 +1,25 @@
 # Development guide
 
 See the [project overview](../README.md) and [terminology/build guide](getting-started.md)
-for the hardware, execution modes and graph terminology. Maintained documentation, comments and
-user-facing messages use English; original vendor material and archived evidence retain their
+for the hardware, execution modes and graph terminology. Technical text and CLI messages use English. Research guides include Chinese summaries. Original vendor material and archived evidence retain their
 source language. Keep status, plans and incident evidence separate rather than duplicating diaries.
+
+## RK1828 source and output layout
+
+Use [the Rust package](../src/devices/rk1828/rust/README.md) for the graph
+bridge, shared request planning and text runners. C++ Session adapters live
+in `src/models/<family>/rk1828/`. A model owns its package schema and token
+policy. The runner owns argument parsing and reporting. Preserve the existing
+executable names when moving modules. Python exporters use family packages
+under `tools/deploy/export/rk1828/` and keep compatibility command modules.
+
+Configure with `-B build/<configuration>`. CMake places programs and the bridge
+in its own `bin/` and passes a separate Cargo target directory. Direct Cargo
+invocations from this checkout default to `build/cargo`. Use a separate target
+directory when invoking Cargo from outside this tree. The environment file
+disables Python bytecode and pytest's cache. In an existing environment use
+`PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider`. Ruff uses
+`.cache/ruff`.
 
 ## Read the code in this order
 
