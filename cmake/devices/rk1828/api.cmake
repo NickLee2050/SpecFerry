@@ -80,10 +80,15 @@ if(SPECFERRY_BUILD_RK1828_RUST)
 
   # Keep the aggregate target for full diagnostic builds. Normal builds need only generation.
   specferry_rk1828_runner(specferry_rk1828_qwen4_generate ALL)
+  specferry_rk1828_runner(specferry_rk1828_length_report)
+  specferry_rk1828_runner(specferry_rk1828_dense_generate)
+  specferry_rk1828_runner(specferry_rk1828_gemma_generate)
   set(rk1828_probes specferry_rk1828_projection specferry_rk1828_pipeline
       specferry_rk1828_attention specferry_rk1828_delta specferry_rk1828_output)
   foreach(runner IN LISTS rk1828_probes)
     specferry_rk1828_runner(${runner})
   endforeach()
-  add_custom_target(specferry_rk1828_rust DEPENDS specferry_rk1828_qwen4_generate ${rk1828_probes})
+  add_custom_target(specferry_rk1828_rust DEPENDS specferry_rk1828_qwen4_generate
+                    specferry_rk1828_length_report specferry_rk1828_dense_generate
+                    specferry_rk1828_gemma_generate ${rk1828_probes})
 endif()

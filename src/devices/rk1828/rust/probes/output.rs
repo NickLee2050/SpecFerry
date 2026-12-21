@@ -1,9 +1,9 @@
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::qwen4_output::{OutputHead, HIDDEN_BYTES, LOGIT_BYTES};
-use std::env;
+use specferry_rk1828::runtime::tensor::save_results;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -39,12 +39,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     drop(output);
     head.close()?;
     mixer.close()?;
-    let mut result = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(logits_file)?;
-    result.write_all(&logits)?;
-    result.sync_all()?;
+    save_results(Path::new(logits_file), &logits)?;
     let mut report = io::stdout().lock();
     for id in ids {
         writeln!(report, "{id}")?;
@@ -53,16 +48,5 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.len() == 1 && arguments[0] == "--help" {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    specferry_rk1828::runtime::main_entry(USAGE, run)
 }

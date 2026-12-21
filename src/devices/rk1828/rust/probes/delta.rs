@@ -1,27 +1,16 @@
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::qwen4_delta_layer::DeltaLayer;
-use std::env;
+use specferry_rk1828::runtime::tensor::read_f32;
+use specferry_rk1828::runtime::tensor::save_results;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 const ROW_BYTES: usize = 8192 * 2;
 const USAGE: &str = "Usage: specferry_rk1828_delta DEVICE PRE_DIR POST_DIR HOST_WEIGHTS.f32 FIXTURE_DIR OUTPUT.fp16";
-
-fn read_f32(path: &Path) -> Result<Vec<f32>, Box<dyn Error>> {
-    let data = fs::read(path)?;
-    if data.len() % 4 != 0 {
-        return Err(format!("{} has a trailing partial FP32 value", path.display()).into());
-    }
-    Ok(data
-        .chunks_exact(4)
-        .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-        .collect())
-}
 
 fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let [device, pre, post, weights, fixture, output] = args else {
@@ -55,12 +44,7 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     drop(layer);
     post.close()?;
     pre.close()?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?;
-    file.write_all(&results)?;
-    file.sync_all()?;
+    save_results(Path::new(output), &results)?;
     println!(
         "calls={} layer_wall_us={:.3}",
         inputs.len() / ROW_BYTES,
@@ -70,16 +54,5 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.len() == 1 && arguments[0] == "--help" {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    specferry_rk1828::runtime::main_entry(USAGE, run)
 }

@@ -1,8 +1,8 @@
 use specferry_rk1828::graph::Graph;
-use std::env;
+use specferry_rk1828::runtime::tensor::save_results;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,12 +18,6 @@ const USAGE: &str =
     "Usage: specferry_rk1828_projection [--moe] DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin
 Default: 16 FP16 hidden-to-gate projections, 1024 to 3584 elements.
 --moe: 16 FP16 hidden-to-output rows of 2048 elements, with separate graph and end-to-end timings.";
-
-fn save_results(path: &Path, results: &[u8]) -> io::Result<()> {
-    let mut result_file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    result_file.write_all(results)?;
-    result_file.sync_all()
-}
 
 fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     if let [mode, device, model, samples, outputs] = arguments {
@@ -83,16 +77,5 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.len() == 1 && arguments[0] == "--help" {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    specferry_rk1828::runtime::main_entry(USAGE, run)
 }

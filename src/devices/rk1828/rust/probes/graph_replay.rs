@@ -1,9 +1,9 @@
 use specferry_rk1828::graph::{Graph, Port};
+use specferry_rk1828::runtime::tensor::save_results;
 use std::collections::BTreeSet;
-use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -292,12 +292,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     let execution = result?;
     release?;
 
-    let mut result_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?;
-    result_file.write_all(&execution.results)?;
-    result_file.sync_all()?;
+    save_results(Path::new(output), &execution.results)?;
     let mut report = io::stdout().lock();
     writeln!(
         report,
@@ -320,18 +315,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.len() == 1 && arguments[0] == "--help" {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    specferry_rk1828::runtime::main_entry(USAGE, run)
 }
 
 #[cfg(test)]

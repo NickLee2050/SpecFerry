@@ -1,41 +1,22 @@
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::qwen4_attention_graph::{
-    AttentionLayer, AttentionStep, KvMode, ATTENTION_BYTES, CAPACITY, ROTARY_BYTES, STREAM_BYTES,
+    validate_capacity, AttentionLayer, AttentionStep, KvMode, ATTENTION_BYTES, CAPACITY,
+    ROTARY_BYTES, STREAM_BYTES,
 };
-use std::env;
+use specferry_rk1828::runtime::tensor::{read_words, write_words};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+
 const USAGE: &str = "Usage:
-  specferry_rk1828_attention DEVICE MODEL_DIR FIXTURE_DIR PREFIX_TOKENS OUTPUT_DIR [--attention-kv MODE]
-  specferry_rk1828_attention chain DEVICE PRE CORE POST FIXTURE_DIR OUTPUT_DIR [--profile-kv] [--attention-kv MODE]
-Modes: full, ranged";
+  specferry_rk1828_attention DEVICE MODEL_DIR FIXTURE_DIR PREFIX_TOKENS OUTPUT_DIR [--attention-kv MODE] [--capacity ROWS]
+  specferry_rk1828_attention chain DEVICE PRE CORE POST FIXTURE_DIR OUTPUT_DIR [--profile-kv] [--attention-kv MODE] [--capacity ROWS]
+Modes: full, ranged. ROWS must match the compiled graph, 128 (default) or 512.";
 
-fn read_words(path: &Path) -> Result<Vec<u16>, Box<dyn Error>> {
-    let bytes = fs::read(path)?;
-    if bytes.len() % 2 != 0 {
-        return Err(format!("{} has a trailing byte", path.display()).into());
-    }
-    Ok(bytes
-        .chunks_exact(2)
-        .map(|value| u16::from_le_bytes([value[0], value[1]]))
-        .collect())
-}
-
-fn write_words(path: &Path, words: &[u16]) -> Result<(), Box<dyn Error>> {
-    let mut file = BufWriter::new(fs::File::create(path)?);
-    for word in words {
-        file.write_all(&word.to_le_bytes())?;
-    }
-    file.flush()?;
-    Ok(())
-}
-
-fn run_core(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>> {
+fn run_core(arguments: &[OsString], mode: KvMode, capacity: usize) -> Result<(), Box<dyn Error>> {
     let [device, model, fixture, prefix, output] = arguments else {
         return Err(USAGE.into());
     };
@@ -50,13 +31,13 @@ fn run_core(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>> 
         || hidden.len() % ATTENTION_BYTES != 0
         || cos.len() != rows * ROTARY_BYTES
         || sin.len() != cos.len()
-        || prefix > CAPACITY as usize - 1
-        || rows > CAPACITY as usize - prefix
+        || prefix >= capacity
+        || rows > capacity - prefix
     {
         return Err("Invalid hidden or rotary fixture, or context capacity exceeded".into());
     }
     let graph = Graph::open(device, Path::new(model), 6, 3, 0)?;
-    let mut step = AttentionStep::with_mode(&graph, mode)?;
+    let mut step = AttentionStep::with_context(&graph, mode, capacity)?;
     if prefix != 0 {
         let keys = read_words(&fixture.join("past_k.bin"))?;
         let values = read_words(&fixture.join("past_v.bin"))?;
@@ -76,14 +57,22 @@ fn run_core(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>> 
     let (keys, values) = step.present();
     fs::create_dir(output)?;
     fs::write(output.join("attention.fp16"), &result)?;
-    write_words(&output.join("present_k.fp16"), keys)?;
-    write_words(&output.join("present_v.fp16"), values)?;
+    write_words(&output.join("present_k.fp16"), keys, u16::to_le_bytes)?;
+    write_words(&output.join("present_v.fp16"), values, u16::to_le_bytes)?;
     if let Ok((final_keys, final_values, final_mask)) = step.next_inputs() {
-        write_words(&output.join("next_past_k.fp16"), final_keys)?;
-        write_words(&output.join("next_past_v.fp16"), final_values)?;
-        write_words(&output.join("next_mask.fp16"), final_mask)?;
+        write_words(
+            &output.join("next_past_k.fp16"),
+            final_keys,
+            u16::to_le_bytes,
+        )?;
+        write_words(
+            &output.join("next_past_v.fp16"),
+            final_values,
+            u16::to_le_bytes,
+        )?;
+        write_words(&output.join("next_mask.fp16"), final_mask, u16::to_le_bytes)?;
     }
-    if prefix == CAPACITY as usize - 1 {
+    if prefix == capacity - 1 {
         let mut reset_output = vec![0; ATTENTION_BYTES];
         let extra = step.run(&hidden, &cos, &sin, &mut reset_output);
         if !matches!(extra, Err(message) if message == "Attention context capacity reached") {
@@ -102,7 +91,7 @@ fn run_core(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-fn run_chain(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>> {
+fn run_chain(arguments: &[OsString], mode: KvMode, capacity: usize) -> Result<(), Box<dyn Error>> {
     let (arguments, profile) = match arguments {
         [rest @ .., flag] if flag == "--profile-kv" => (rest, true),
         _ => (arguments, false),
@@ -116,7 +105,7 @@ fn run_chain(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>>
     let sin = fs::read(fixture.join("sin.f16"))?;
     let rows = hidden.len() / STREAM_BYTES;
     if rows < 2
-        || rows > CAPACITY as usize
+        || rows > capacity
         || hidden.len() != rows * STREAM_BYTES
         || cos.len() != rows * ROTARY_BYTES
         || sin.len() != cos.len()
@@ -126,7 +115,7 @@ fn run_chain(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>>
     let pre = Graph::open(device, Path::new(pre), 1, 2, 0)?;
     let core = Graph::open(device, Path::new(core), 6, 3, 0)?;
     let post = Graph::open(device, Path::new(post), 3, 1, 0)?;
-    let mut layer = AttentionLayer::with_mode(&pre, &core, &post, mode)?;
+    let mut layer = AttentionLayer::with_context(&pre, &core, &post, mode, capacity)?;
     let mut result = vec![0; hidden.len()];
     let mut expected = vec![0; hidden.len()];
     let mut times = Vec::new();
@@ -184,24 +173,20 @@ fn run_chain(arguments: &[OsString], mode: KvMode) -> Result<(), Box<dyn Error>>
 }
 
 fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
+    let (arguments, capacity) = match arguments {
+        [rest @ .., option, value] if option == "--capacity" => {
+            (rest, value.to_str().ok_or(USAGE)?.parse()?)
+        }
+        _ => (arguments, CAPACITY as usize),
+    };
+    validate_capacity(capacity)?;
     let (arguments, mode) = KvMode::split_flag(arguments)?;
     match arguments {
-        [command, rest @ ..] if command == "chain" => run_chain(rest, mode),
-        _ => run_core(arguments, mode),
+        [command, rest @ ..] if command == "chain" => run_chain(rest, mode, capacity),
+        _ => run_core(arguments, mode, capacity),
     }
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.len() == 1 && arguments[0] == "--help" {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    specferry_rk1828::runtime::main_entry(USAGE, run)
 }
