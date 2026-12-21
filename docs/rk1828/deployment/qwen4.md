@@ -20,7 +20,7 @@ and the [selective Prefill experiment](../experiments/qwen4-phase-handoff.md#liv
 Keep the [original pipeline](../experiments/qwen4-pipeline-results.md#reproduction) as a control.
 Check [device holds](inference-roadmap.md#before-any-future-board-work) before any run.
 For C512 packages, independent prompts, stopping and timing, use the
-[context study](../performance/context-scaling.md) and [runner contracts](../../../src/devices/rk1828/rust/README.md).
+[context study](../performance/context-scaling.md) and [runner contracts](../../../framework/devices/rk1828/rust/README.md).
 The [capacity estimates](../experiments/qwen4-capacity.md) cover other model sizes and precision choices.
 
 ## Board build
@@ -41,11 +41,11 @@ ctest --test-dir "$build_dir" --output-on-failure
 SPECFERRY_RK1828_BRIDGE_DIR="$build_dir/bin" \
   LD_LIBRARY_PATH="$build_dir/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   cargo test --offline --locked --lib --bin specferry_rk1828_qwen4_generate \
-  --manifest-path src/devices/rk1828/rust/Cargo.toml --target-dir "$build_dir/cargo"
+  --manifest-path framework/devices/rk1828/rust/Cargo.toml --target-dir "$build_dir/cargo"
 ```
 
 Keep `libspecferry_rk1828_bridge.so` next to each executable. The normal Rust
-build produces the generator. The [diagnostics](../../../src/devices/rk1828/rust/probes)
+build produces the generator. The [diagnostics](../../../framework/devices/rk1828/rust/probes)
 have separate targets. Build one with `cmake --build "$build_dir" --target NAME`,
 or request `specferry_rk1828_rust` to build the generator, five probes and the offline length report.
 Each executable supports `--help` without opening a card.
@@ -175,7 +175,7 @@ The canonical indices, checkpoint buffers and expected BF16 embedding vectors ar
 ## Runtime and package scope
 
 The Rust generator owns placement, request state, embedding lookup, n-gram history,
-sampling and handoffs. The [C++ bridge](../../../src/devices/rk1828/graph_c_api.h) exposes
+sampling and handoffs. The [C++ bridge](../../../framework/devices/rk1828/graph_c_api.h) exposes
 bound ports and synchronous graph operations. The host updates sensitive convolution
 and DeltaNet states in FP32. Python on the development host handles checkpoint
 export, the vendor compiler, package assembly and the independent CPU reference.
@@ -352,7 +352,7 @@ layer 9 stays on core 4. The output head runs after the last prompt row
 has reached the final worker. All three splits keep the same layer-to-card
 assignment, graph set and precision.
 
-The [placement module](../../../src/devices/rk1828/rust/models/qwen4/placement.rs)
+The [placement module](../../../framework/devices/rk1828/rust/models/qwen4/placement.rs)
 maps each decoder layer to a core and splits the card's range into stages.
 The core grouping follows the worker count. For placement controls, use
 `--core-groups 2` with one worker, or `--core-groups 4` with two workers.

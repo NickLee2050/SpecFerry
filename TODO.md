@@ -374,7 +374,7 @@ The [runtime plan](docs/inference-runtime-plan.md) records the C++ configuration
 loading, inference and supervision work. Directory migration and C++ loading/runtime extraction
 are accepted for the scoped SoC regressions. Native process supervision is accepted for the same requests; the Python
 adapter retains deployment and recovery policy. EP and SoC remain under
-`src/devices/np101/api/`; future vendor intermediate
+`framework/devices/np101/api/`; future vendor intermediate
 representation (IR) support starts independently, without a speculative common platform layer.
 
 | Order | Status | Deliverable and acceptance |

@@ -22,7 +22,7 @@ The [README](../README.md#repository-layout) shows the current tree and the
 [development guide](development.md) defines current responsibilities. Do not maintain a second
 copy of that tree here. The following rules govern further changes:
 
-- Root directories describe responsibilities: `src`, `tools`, `tests`, `docs`, `cmake`.
+- Root directories describe responsibilities: `framework`, `tools`, `tests`, `docs`, `cmake`.
   Siblings use one classification axis; file suffixes identify languages.
 - Product modules use nouns: `cli`, `inference`, `models`, `devices`; add `io` only for real
   shared file/package code. Avoid an unbounded `utils` or `common` module.
@@ -40,12 +40,12 @@ copy of that tree here. The following rules govern further changes:
 
 EP and SoC share model/operator code. CMake selects source files through `SPECFERRY_TARGET`,
 without preprocessor branches duplicating computation. Current API-specific differences live in
-`src/devices/np101/api/{ep,soc}`; there is no separate `platform` directory. Runtime profiles still
+`framework/devices/np101/api/{ep,soc}`; there is no separate `platform` directory. Runtime profiles still
 include model choices such as convolution coverage and embedding block size; move those into named
 execution plans later, without changing their behavior during a structural move.
 
 Future NP101 intermediate representation (IR) support starts separately under
-`src/devices/np101/ir`, likely for SoC only. Do not create it before the vendor interface exists,
+`framework/devices/np101/ir`, likely for SoC only. Do not create it before the vendor interface exists,
 assume it reuses API tensor ownership, or advertise every API/IR × EP/SoC combination. Existing
 Network Binary Graph (NBG) imports belong to the API implementation because they still execute
 through that SDK. Extract common code only after actual semantics and ownership agree.

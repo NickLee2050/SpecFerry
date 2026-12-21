@@ -6,9 +6,9 @@ source language. Keep status, plans and incident evidence separate rather than d
 
 ## RK1828 source and output layout
 
-Use [the Rust package](../src/devices/rk1828/rust/README.md) for the graph
+Use [the Rust package](../framework/devices/rk1828/rust/README.md) for the graph
 bridge, shared request planning and text runners. C++ Session adapters live
-in `src/models/<family>/rk1828/`. A model owns its package schema and token
+in `framework/models/<family>/rk1828/`. A model owns its package schema and token
 policy. The runner owns argument parsing and reporting. Preserve the existing
 executable names when moving modules. Python exporters use family packages
 under `tools/deploy/export/rk1828/` and keep compatibility command modules.
@@ -25,29 +25,29 @@ disables Python bytecode and pytest's cache. In an existing environment use
 
 ```text
 tools/deploy/execute/np101/soc/cli.py
-    → tools/deploy/pack/np101/                 assemble the deployment
-    → tools/deploy/execute/np101/soc/remote.py transfer and collect
-    → board_runner.py                        deployment and recovery policy
-        → src/cli/supervise.cpp              independent process watchdog
-        → src/cli/qwen_generate.cpp          check arguments and report errors
-        → src/models/qwen3_5/execution.cpp   load, generate, report and close
-        → src/models/qwen3_5/                order layers and advance state
-        → src/devices/np101/api/             graphs, tensors and vendor SDK
+    → tools/deploy/pack/np101/                  assemble the deployment
+    → tools/deploy/execute/np101/soc/remote.py  transfer and collect
+    → board_runner.py                           deployment and recovery policy
+        → framework/cli/supervise.cpp           independent process watchdog
+        → framework/cli/qwen_generate.cpp       check arguments and report errors
+        → framework/models/qwen3_5/execution.cpp  load, generate, report and close
+        → framework/models/qwen3_5/             order layers and advance state
+        → framework/devices/np101/api/          graphs, tensors and vendor SDK
 
-src/inference/ supplies request parsing, token scheduling and generation reports.
-src/io/ supplies shared binary file output, without device or model policy.
+framework/inference/ supplies request parsing, token scheduling and generation reports.
+framework/io/ supplies shared binary file output, without device or model policy.
 ```
 
 | Layer | Owns | Must not own |
 |---|---|---|
-| `src/cli/` | Argument count, usage and exception-to-exit conversion | Model loading or token loops |
-| `src/inference/` | Execution paths, token requests/options, token loop, EOS/capacity and result metrics | Model tensor names, SDK operators |
-| `src/io/` | Binary file output | Model state or deployment trust policy |
-| `src/supervision/` | Child process groups, readiness, fixed deadlines and termination | SDK calls, device recovery authorization |
-| `src/models/` | Checkpoint names, layer ordering, model-specific precision/state | SSH, deployment, shell commands |
-| `src/devices/np101/api/ops/` | Reusable graph construction and explicit tensor contracts | Model selection and conversational task codes |
-| `src/devices/np101/api/` | SDK lifetime, tensors, shared weights, budgets, package integrity | Request scheduling |
-| `src/devices/np101/api/{ep,soc}/` | Target SDK/runtime policy | A second implementation of model math |
+| `framework/cli/` | Argument count, usage and exception-to-exit conversion | Model loading or token loops |
+| `framework/inference/` | Execution paths, token requests/options, token loop, EOS/capacity and result metrics | Model tensor names, SDK operators |
+| `framework/io/` | Binary file output | Model state or deployment trust policy |
+| `framework/supervision/` | Child process groups, readiness, fixed deadlines and termination | SDK calls, device recovery authorization |
+| `framework/models/` | Checkpoint names, layer ordering, model-specific precision/state | SSH, deployment, shell commands |
+| `framework/devices/np101/api/ops/` | Reusable graph construction and explicit tensor contracts | Model selection and conversational task codes |
+| `framework/devices/np101/api/` | SDK lifetime, tensors, shared weights, budgets, package integrity | Request scheduling |
+| `framework/devices/np101/api/{ep,soc}/` | Target SDK/runtime policy | A second implementation of model math |
 | `tools/deploy/export/`, `tools/deploy/pack/` | Checkpoints, compiled artifacts and deployment packages | Device execution |
 | `tools/deploy/execute/np101/` | Request preparation, SSH, bounded execution and recovery | Model arithmetic |
 | `tools/reference/` | Independent CPU reference | Device recovery exceptions |

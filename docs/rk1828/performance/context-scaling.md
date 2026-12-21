@@ -350,7 +350,7 @@ same two IDs. Uninstrumented M128 runs at 384 inputs took 7.269 and
   occur anyway. If only steady steps are additional, six cost about
   1.76 s. These are screening estimates. Head selection, transfer
   and the unusual first step need a timed control.
-- Summing FP16 spans in the [history writer](../../../src/devices/rk1828/rust/models/text/rows.rs)
+- Summing FP16 spans in the [history writer](../../../framework/devices/rk1828/rust/models/text/rows.rs)
   gives 252 MiB for the first block, 70 MiB per additional full block
   and 195.78 MiB to initialize M1. Each steady M1 update writes 0.383 MiB.
   The earlier C128 M48 selective run needed 59.5 and 48.78 MiB for the
@@ -519,7 +519,7 @@ Compare **only the changed rows** to avoid averaging over the common
 | 12B | 0.223% / 0.289% | 0.343% / 0.504% |
 | E4B | 0.397% / 0.225% | 0.294% / 0.290% |
 
-The [common planner](../../../src/devices/rk1828/rust/runtime/prefill.rs)
+The [common planner](../../../framework/devices/rk1828/rust/runtime/prefill.rs)
 uses the absolute position of the first M1 row. The `--m1-tail 2` option
 to `specferry_rk1828_gemma_generate` runs the paired comparison. Supply
 one space-separated prompt per line via `--requests FILE`. In the length
@@ -1236,9 +1236,9 @@ model differs from BF16.
 
 | Location | Responsibility |
 | --- | --- |
-| [Shared C++](../../../src/devices/rk1828) | Graph ownership, synchronous borrowed ports, typed tensor IO, numerical error, ordered transfers, stage timing, request records and one-shot vendor Session execution. |
-| [Shared Rust](../../../src/devices/rk1828/rust/README.md) | Package and tensor readers, history retention, blocked KV, generation limits and reporting. The Qwen4 adapter owns model stages, placement and dependencies. |
-| [Qwen3.5](../../../src/models/qwen3_5/rk1828) | Checkpoint dimensions and stop IDs, streamed or fixed embeddings, packed or grouped M1 and the separately gated mixed-width diagnostic. |
+| [Shared C++](../../../framework/devices/rk1828) | Graph ownership, synchronous borrowed ports, typed tensor IO, numerical error, ordered transfers, stage timing, request records and one-shot vendor Session execution. |
+| [Shared Rust](../../../framework/devices/rk1828/rust/README.md) | Package and tensor readers, history retention, blocked KV, generation limits and reporting. The Qwen4 adapter owns model stages, placement and dependencies. |
+| [Qwen3.5](../../../framework/models/qwen3_5/rk1828) | Checkpoint dimensions and stop IDs, streamed or fixed embeddings, packed or grouped M1 and the separately gated mixed-width diagnostic. |
 | [Shared export](../../../tools/deploy/export/rk1828/common) | Typed ONNX ports, RKNN3 conversion, model files and the balanced triangular solve. Python stays on the development host. |
 | [Qwen3.5 export](../../../tools/deploy/export/rk1828/qwen35) and [Qwen4 export](../../../tools/deploy/export/rk1828/qwen4) | Attention port identities, head geometry, checkpoint loading, graph composition and package construction. Old entry points delegate to shared operations. |
 

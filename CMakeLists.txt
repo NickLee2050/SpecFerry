@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 file(RELATIVE_PATH build_location "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR OR build_location MATCHES "^(src|tools|tests|cmake)(/|$)")
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR OR build_location MATCHES "^(framework|cli|tools|tests|cmake)(/|$)")
   message(FATAL_ERROR "Configure outside source directories, for example with -B build/host")
 endif()
 

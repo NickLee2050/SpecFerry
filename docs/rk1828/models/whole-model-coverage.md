@@ -327,7 +327,7 @@ rounding. With 16 checkpoint embedding rows and 31 distinct selected experts,
 the FP32 expert output had relative L2 error 6.35e−7 against the reference.
 This does not establish the device failure mechanism or W6 equivalence.
 
-After fresh qualification, keep any [isolated trial](../../../src/devices/rk1828/rust/probes/row_probe.rs)
+After fresh qualification, keep any [isolated trial](../../../framework/devices/rk1828/rust/probes/row_probe.rs)
 separate from the baseline queue. Check layout, command size, per-core
 workspace and release before interpreting timing. Follow with a warm W8
 control before further work. The probe's 1 MiB file limit applies only to
@@ -413,7 +413,7 @@ and 617.14 MiB for W8 C1024. The largest free core had 639.50 MiB.
 Moving an intact graph to an empty core cannot cover W6. W8 would leave
 22.36 MiB, below even the 47 MiB used for the qualified 12B placement.
 The second allowance is conservative. The static M1 path in
-[`Graph::bind`](../../../src/devices/rk1828/graph.cpp) allocates one device buffer
+[`Graph::bind`](../../../framework/devices/rk1828/graph.cpp) allocates one device buffer
 per port and reuses it for synchronization and execution. The Rust history
 is on the host. Three archived 12B probes measured free node memory after
 model initialization and again after binding. The decrease was the summed

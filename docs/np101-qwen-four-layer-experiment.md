@@ -33,7 +33,7 @@ Start in `/home/lishuhan/code/SpecFerry`. These paths were checked on 2026-11-26
 | Accepted NP101 complete-block replay, bundle, numerical comparison and timings | `.cache/runs/qwen-full-block-replay-20261113/` |
 | Complete-block exporter and per-layer artifacts | `.cache/runs/qwen-full-block-coverage-20261113/` |
 | Longer-run and reset evidence | `.cache/runs/qwen-complete-block-sessions-20261114/` |
-| Existing layer loop, state commit and attention boundaries | `src/models/qwen3_5/model.cpp`, `decoder.cpp` and `attention.cpp` in the same directory |
+| Existing layer loop, state commit and attention boundaries | `framework/models/qwen3_5/model.cpp`, `decoder.cpp` and `attention.cpp` in the same directory |
 | RK grouping reference and 96-token dinner request | `/tmp/specferry-rk1828-qwen-generation-TMw6tuAk/export.py`, `stage0/model.onnx` through `stage5/model.onnx`, and `dinner.ids` under that temporary directory |
 
 Use the exact token IDs and greedy policy from the accepted NP101 request. Cross-check
