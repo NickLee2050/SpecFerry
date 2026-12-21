@@ -305,7 +305,8 @@ void initialize(Resources &resources, const SessionPackage &package, rknn3_llm_p
 
 std::vector<SessionResult> run_independent_sessions(const SessionPackage &package,
                                                     std::vector<std::vector<std::int32_t>> prompts,
-                                                    unsigned maximum, double &setup_seconds) {
+                                                    unsigned maximum, double &setup_seconds,
+                                                    const SessionProgress &progress) {
   if (prompts.empty()) {
     throw std::invalid_argument("Expected a Session request");
   }
@@ -392,6 +393,9 @@ std::vector<SessionResult> run_independent_sessions(const SessionPackage &packag
     generation.total_seconds = std::chrono::duration<double>(end - start).count();
     result.last_callback_seconds = std::chrono::duration<double>(observation.last - start).count();
     generation.consumed = prompt.size() + generation.tokens.size() - 1;
+    if (progress) {
+      progress(results.size(), result);
+    }
     results.push_back(std::move(result));
   }
   check(resources.release(), "Session release");
@@ -400,7 +404,8 @@ std::vector<SessionResult> run_independent_sessions(const SessionPackage &packag
 
 std::vector<SessionResult> run_two_stage_sessions(SessionPackage front, SessionPackage tail,
                                                   std::vector<std::vector<std::int32_t>> prompts,
-                                                  unsigned maximum, double &setup_seconds) {
+                                                  unsigned maximum, double &setup_seconds,
+                                                  const SessionProgress &progress) {
   if (prompts.empty() || front.device == tail.device || front.width != tail.width ||
       front.vocabulary != tail.vocabulary || front.embedding != tail.embedding ||
       front.capacity != tail.capacity || front.stop_ids != tail.stop_ids || front.width > 65536) {
@@ -520,6 +525,9 @@ std::vector<SessionResult> run_two_stage_sessions(SessionPackage front, SessionP
           is_stop_token(tokens.back(), front.stop_ids) ? "eos" : "max_new_tokens";
       result.last_callback_seconds =
           std::chrono::duration<double>(observation.last - start).count();
+      if (progress) {
+        progress(results.size(), result);
+      }
       results.push_back(std::move(result));
     }
     check(last.release(), "tail Session release");

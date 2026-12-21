@@ -3,8 +3,10 @@
 #include "inference/generation.hpp"
 #include "rknn3_api.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,13 +44,18 @@ struct SessionResult {
   bool terminal_id_hidden = false;
 };
 
+// Synchronous, zero-based and outside request timing. Records remain provisional until release.
+using SessionProgress = std::function<void(std::size_t, const SessionResult &)>;
+
 SessionResult run_session(const SessionPackage &package, std::vector<std::int32_t> prompt,
                           unsigned maximum);
 
 std::vector<SessionResult> run_independent_sessions(const SessionPackage &package,
                                                     std::vector<std::vector<std::int32_t>> prompts,
-                                                    unsigned maximum, double &setup_seconds);
+                                                    unsigned maximum, double &setup_seconds,
+                                                    const SessionProgress &progress = {});
 std::vector<SessionResult> run_two_stage_sessions(SessionPackage front, SessionPackage tail,
                                                   std::vector<std::vector<std::int32_t>> prompts,
-                                                  unsigned maximum, double &setup_seconds);
+                                                  unsigned maximum, double &setup_seconds,
+                                                  const SessionProgress &progress = {});
 } // namespace specferry::rk1828
