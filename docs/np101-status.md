@@ -147,10 +147,10 @@ inside the driver range. Concurrent use with another DLA consumer has not been v
 | SYSTEM | Reserved contiguous NPU pool containing application tensors and SDK allocations. |
 | VIRTUAL | Linux-backed memory; do not add it again to reserved SYSTEM capacity. |
 | EXTERNAL / EXCLUSIVE | No validated configuration for the current model; names do not imply const/nonconst. |
-| Application const/nonconst | Each capped at 1 GiB, counting shared backing once. Both consume physical pools; they are not separate physical regions. |
+| Application const/nonconst | Default cap of 1 GiB each, counting shared backing once. Only explicit Qwen M8/M16 prefill profiles raise the const cap. Both consume physical pools; they are not separate physical regions. |
 | Reserved/unregistered addresses | Require ownership evidence before allocation. Logical corruption offsets are not physical addresses. |
 
-Standard Qwen bundles pin the 768 MiB Linux layout. OPT packaging still pins the historical 512 MiB Linux /
+Qwen bundles pin 768 MiB Linux except for resident M16 prefill (640 MiB). OPT packaging still pins the historical 512 MiB Linux /
 2304 MiB pool by default and cannot be deployed unchanged onto the Qwen layout. Keep accepted
 bundles immutable; do not edit a manifest to pretend compatibility. C512 long requests failed with
 512 MiB Linux and both 2304/1792 MiB pools; neither Linux capacity nor address layout is proven causal.
@@ -412,7 +412,7 @@ are not republished. M1/M8 sequentially write shared next-state tensors, distinc
 current-state inputs. FFN commits once per block; this is not in-place or parallel recurrence.
 
 The complete graphs embed projection weights again. Their explicit SoC profile permits
-1408 MiB const / 1024 MiB nonconst; other configurations retain separate 1024 MiB caps.
+1408 MiB const / 1024 MiB nonconst. The C128 M16 profile has a separate budget.
 Neither const flags nor driver pools change. The original tokenwise model remains available.
 
 EP/SoC builds and offline contracts pass. The 11-14 formal process passed two C512 241→16
@@ -454,6 +454,181 @@ Evidence under `.cache/runs/`: `qwen-full-block-coverage-20261113/const-trial/`,
 `qwen-full-block-boundary-20261113/` (including `reset-review.json`),
 `qwen-release-acceptance-20261112/context-repeat-test/`, `qwen-block-prefill-formal-20261113/`
 and `qwen-block-prefill-soft-restart-20261114/` (`comparison.json`, `native-run/`).
+
+### Four-layer Qwen decode graphs
+
+On the SoC, six compiled graphs of four complete decoder layers reduced decoder submissions
+from 54 to 6 per generated token. Starting from the same real 96-token M8 prompt state,
+the next 15 decode steps took 13.45 s with device-side state copies in the final normalization
+graph, versus 16.76 s and 16.54 s in the two surrounding layer-internal controls. Copying states through the board CPU
+instead took 20.89 s. All 16 greedy IDs matched, and the final hidden vector, sampled
+recurrent state, KV and logits passed the frozen pipeline tolerances.
+
+The ordinary 1024 MiB const budget cannot accommodate both the six decode graphs
+(951.1 MiB charged) and the existing M8 prefill artifacts. Starting the six graphs from an
+empty state with tokenwise prefill took 56.63 s to first token and 70.05 s for 16 outputs,
+versus 39.35 s and 56.11 s for the original batched path. The decode result supports
+keeping state on the device; the batched path remains the faster complete request at 96→16.
+
+### Balanced DeltaNet prefill on SoC
+
+On Qwen layer 0, replacing eight serial recurrent updates with a balanced triangular
+solve reduced complete M8 mixer graph time from 109.43 to 29.11 ms (12 calls each).
+Both graphs include normalization, projections, causal convolution and gating. The
+exporter needed distinct operands for the transport matrix square, supplied by
+multiplying one operand by an all-ones matrix elementwise. State ports remain FP32.
+With the fixture uploading and reading back the full state each time, elapsed time
+fell from 134.31 to 54.18 ms. Production handoffs differ.
+
+Two consecutive blocks from nonzero state and one unchanged M1 continuation passed
+CPU pipeline tolerances and strict comparisons against the serial device control.
+Maximum state difference from that control was 0.0000461. Logical payload including
+M1 was 45.30 vs 45.29 MiB. In the same session, separate attention replay including
+KV writes took 157.46 ms for eight M1 steps vs 11.13 ms for M8. These tests do not
+establish full-model timing or accuracy.
+
+### Batched attention prefill on SoC
+
+For Qwen C128 with 96 inputs and 16 outputs, the 18-layer M8 DeltaNet path spent
+23.72 s in DeltaNet, 10.73 s in tokenwise attention (including 0.060 s in KV writes),
+3.82 s in feed-forward blocks and 0.88 s in embedding. Prefill took 38.96/39.16/39.20 s
+with timing disabled/enabled/disabled. All three runs generated identical IDs.
+
+Replaying the first attention layer on the same 96 reference hidden rows reduced time per
+eight rows from 154.78 ms (16 graph calls) to 12.19 ms (one compiled graph), including
+input, output and KV writes. Each mean covers 36 blocks after one validation pass.
+Both matched M1 history and independently accumulated history passed the fixed FP16
+tolerances for output, keys and values. Sampled SYSTEM pool peaks were 21.18 and
+17.01 MiB in separate processes. Keeping M1 for decode adds 15.69 MiB of constant
+payload per new M8 graph. Only three fit the remaining 60.17 MiB constant budget
+without further changes. The full-model comparison below tests two M16 loading policies.
+
+### Qwen prefill width comparison
+
+First DeltaNet and first attention mixers in separate contexts, same 96 prompt rows,
+three timed passes per width. Times are per 96 rows in ms, graph / including host
+transfers. DeltaNet diagnostics transfer the full state per call. Attention includes KV writes.
+
+| Mixer | M8 | M16 | M32 |
+|---|---:|---:|---:|
+| Balanced DeltaNet | 337.53 / 636.00 | 252.64 / 406.47 | 243.97 / 322.28 |
+| Attention | 134.78 / 143.75 | 68.46 / 77.51 | 45.12 / 52.39 rejected |
+
+DeltaNet passed CPU pipeline checks through one M1 continuation. Beyond M16, most
+of the measured wall saving came from fewer host transfers. Attention must reshape
+head-major results as [8, rows, 256] before transposing. With that correction M16
+passed, but M32 still failed on 583 of 98,304 output elements despite exact K/V
+agreement with M8 and passing CPU ONNX replay.
+
+### Streamed and resident FP16 prefill on SoC
+
+For Qwen C128, each 96→16 request ran six 16-row blocks per layer across 18 DeltaNet
+and six attention layers. Both M16 variants used the same binaries, two M8 FFN calls
+per block, FP32 recurrent state and M1 decode on the same boot. Streaming loaded
+one graph at a time during the request. The resident experiment prepared all 24
+before readiness under a 1472 MiB constant cap. The M8 control uses two
+uninstrumented requests from a different boot with the same SDK, driver settings,
+input and CPU reference. Times use the board clock.
+
+| Metric | M8 DeltaNet, tokenwise attention | Streamed M16 | Resident M16 |
+|---|---:|---:|---:|
+| Timed requests | 2 | 1 | 3 |
+| Preparation to ready | 168.67 s | 148.56 s | 166.99 s |
+| Mean prefill including any on-demand preparation | 39.08 s | 30.35 s | 9.39 s |
+| Mean TTFT | 39.40 s | 30.68 s | 9.71 s |
+| Mean generation wall | 55.95 s | 47.29 s | 26.29 s |
+| Output / post-first decode (token/s) | 0.286 / 0.906 | 0.338 / 0.903 | 0.609 / 0.905 |
+| Logical const / nonconst peak (MiB) | 1347.83 / 618.62 | 953.70 / 618.98 | 1453.16 / 618.98 |
+| Sampled SYSTEM / VIRTUAL peak (MiB) | 2041.91 / 0 | 1604.84 / 0 | 2131.12 / 0 |
+| Minimum sampled Linux available (MiB) | 149.03 | 158.36 | 152.72 |
+
+Each M16 request ran 144 blocks and matched all 16 reference IDs. Across three
+requests with history reset, hidden output, layer 22 (zero-based) recurrent state
+and final keys/values matched the streamed snapshots byte for byte. Maximum
+absolute CPU errors were 0.00391, 0.00248, 0.03369 and 0.03125 respectively.
+All checks passed, including unwritten KV slots and resource release. The driver
+recorded 44.33 MiB minimum free in the 2176 MiB SYSTEM pool.
+
+Loading, Setup and Verify cost 21.02 s per streamed request or 21.20 s once
+during resident preparation. The two runs took 195.85 and 193.21 s respectively
+from process start through the first generation, excluding teardown. Subsequent
+resident requests reused the graphs. Median resident TTFT was 9.72 s (9.65–9.78)
+and median output rate was 0.609 token/s (0.607–0.610). Mean resident prefill
+included 4.60 s DeltaNet, 0.55 s attention with KV, 3.29 s FFN and 0.95 s other
+work. The comparison covers one prompt and does not separate file access from
+SDK preparation or establish long-session stability.
+
+In-place verification avoided retransmitting 552,207,202 bytes. Host elapsed
+time between deployment checks fell from 146.17 s to 57.19 s. The earlier
+transfer encountered a storage timeout, so the difference is not a controlled
+speedup. Host elapsed intervals were about 1.23 times board monotonic intervals
+on both boots. Keep workflow and model timings in their respective clock domains.
+
+### Resident M16 integration
+
+The integrated C128 profile keeps all 24 prefill graphs resident. It passed a
+96→16 request on retry with 9.38 s prefill, 9.71 s TTFT, 0.606 output tokens/s
+and 0.898 post-first tokens/s. SYSTEM peaked at 2131.12 MiB of 2176 MiB.
+This covers one fixed request, not retained history or sustained reliability.
+
+Loading only the six attention graphs on demand saved about 82 MiB but increased
+prefill to 12.91 and 10.35 s in two untraced requests (0.561 output tokens/s
+combined). A traced request between them spent 1.00 s preparing those graphs,
+4.57 s in DeltaNet, 3.27 s in FFNs, 0.89 s in embedding and 0.56 s in attention.
+All three matched the resident tokens and sampled states byte for byte. Subsequent
+continuation failed, so the session did not pass acceptance. The on-demand path
+was retired. The failure does not establish a causal link to graph loading.
+
+### Qwen M16 weight precision (offline)
+
+The 24 FP16 M16 mixer binaries total 523.29 MiB (428.90 DeltaNet, 94.40 attention).
+They replace the 417.97 MiB M8 DeltaNet set. The standard constant limit remains
+1024 MiB. Resident M16 prefill explicitly permits 1472 MiB of constants.
+
+Keeping the floating-point graph and replacing only projection weights with
+asymmetric UINT8 preserved all port descriptors. Simulator execution emitted
+11.52 MiB for the first DeltaNet and 7.23 MiB for the first attention layer.
+Extrapolating those sizes gives about 1181 MiB of logical constants, still above
+the standard limit. Both original and modified binaries failed the standalone
+simulator import check. Device import, numerical results and speed remain open.
+The DeltaNet binary lost all five NN operation records, so compression could
+change the execution path.
+
+For the 96-input, 16-output request, CPU replay dequantized the M16 projection
+weights to FP16 and resumed the original M1 decoder. Per-tensor UINT8 matched
+all 16 tokens but exceeded the pipeline tolerances in 689 recurrent, 13047 key
+and 7294 value elements in the final snapshots. Signed dynamic fixed point
+first diverged at token 12. Neither candidate qualifies as a drop-in replacement.
+
+#### Why the projection path changes
+
+In the SDK simulator, `vxoGraphOptimization_getKernelType` calls
+`vxnneIsNNSupportFormat` before batched fully connected layers can become
+convolutions. With FP16 outputs, FP16/FP16 and UINT8/UINT8 activation/weight
+pairs passed. FP16/UINT8 failed and retained shader (SH) projections. Explicit
+1×1 convolution rejected the same mixed pair during Setup. The simulator and
+the pinned SoC library have identical convolution type tables.
+
+Both quantized inputs restored neural network (NN) commands. Counts below
+cover the first DeltaNet and first attention mixer including non-projection
+operations. They measure static records, not device latency or graph submissions.
+
+| M16 projection layout | DeltaNet NN / TP | Attention NN / TP |
+|---|---:|---:|
+| FP16 fully connected | 5 / 400 | 10 / 87 |
+| UINT8 weights only | 0 / 390 | 6 / 79 |
+| UINT8 pair, convolution batch of 16 | 80 / 398 | 70 / 87 |
+| UINT8 pair, convolution width of 16 | 5 / 420 | 10 / 103 |
+| UINT8 pair, fully connected with shared input conversion | 5 / 408 | 10 / 95 |
+
+The last three variants returned byte-identical mixer outputs and states in
+separate simulator executions on rows 81–96 with reference history. Their
+calibration used the first 80 rows. Quantizing only output projections left
+the same-layer states unchanged, but altered downstream layers. On this one
+96-to-16 CPU replay the fully quantized mixer projections matched the first
+10 tokens and output-only quantization matched the first 11. Both kept the
+original M1 decoder. Independent calibration, NBG import, physical memory
+and board speed remain unverified.
 
 ### Complete-block conversation and bounded repetition
 

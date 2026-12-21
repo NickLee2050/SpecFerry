@@ -1,6 +1,6 @@
 # Remaining work
 
-Updated: 2026-11-15. Validated behavior and performance belong in
+Updated: 2026-12-21. Validated behavior and performance belong in
 [status](docs/np101-status.md); execution rules belong in the
 [recovery guide](docs/np101-recovery.md). Per-run incidents remain in the local diagnostic archive.
 This file records deliverables, dependencies and acceptance boundaries. Task IDs are planning
@@ -40,16 +40,16 @@ numerics, release and kernel checks. EP hardware revalidation remains deferred.
 
 ## Recommended execution order
 
-Current user priority: endpoint-only state correction and local validation. Target-model calls,
-RPC, collaborative inference, tree candidates, wider contexts and new performance experiments
-are deferred. A supplied decision is a test input, not a measured target-model acceptance result.
+Prioritize [Qwen SoC performance and experiment turnaround](#qwen-soc-performance-plan).
+Keep target-model calls, RPC, tree candidates and wider contexts deferred. A supplied
+correction decision does not measure target-model acceptance.
 
 | Order | Work | Acceptance and boundary |
 |---|---|---|
 | Complete ✅ | Complete-block sessions and bounded repetition | All-18 M8 passed the C512 two-turn retained/replay comparison and a resident 241/96/241-input collection, each with 16 outputs. Reuse these results; longer sessions, C1024 and hours of stability require a concrete need. |
 | 1 ✅ | Endpoint correction protocol | C++ revision-bound decisions, accepted versus consumed history, EOS/capacity and fail-closed execution are implemented and CPU-tested. See [contract](docs/endpoint-correction.md). |
 | 2 ✅ Scoped Qwen acceptance | All-18 M8 passed one zero/partial/full-acceptance sequence and fresh replay, with CPU token/state acceptance, released resources and clean kernel. EOS/capacity and invalid/stale decisions are CPU-tested. No target model or transport. |
-| Deferred ⏸ | Target-model integration, tree candidates and further optimization | Wait for an explicit new scope or useful vendor IR. Do not prebuild a universal compiler framework or tree-serving system. |
+| Deferred ⏸ | Target-model integration and tree candidates | Wait for an explicit new scope. Do not prebuild a universal compiler framework or tree-serving system. |
 
 Keep split/shared DeltaNet projections retired from the formal path: independent state, mapped
 handoffs, separate commits and M1-only recurrence did not eliminate hangs. Preserve evidence and
@@ -61,13 +61,90 @@ Try at most three evidence-based candidates per optimization step; stop if none 
 Pause small head-grouping, CPU state-copy and fixed-row-copy experiments. Complete execution
 comes before performance.
 
-### Qwen prefill follow-up
+### Qwen SoC performance plan
 
-| Priority | Work | Decision gate |
+**Goal.** Seek 10× actual output throughput on the same C128, 96-input, 16-output
+request. Keep the all-18 M8 model as the fallback. At 55.74 s generation wall,
+the target is about 5.57 s or 2.87 output tokens/s. The 15 steps after the
+first token alone took 16.45 s. Even zero TTFT would cap speedup at 3.39×
+with unchanged decode. Track both phases and the time from editing a candidate
+to receiving a usable result. These are separate objectives.
+
+**Findings to preserve.** [DeltaNet and attention](docs/np101-status.md#batched-attention-prefill-on-soc)
+accounted for 34.45 of 39.16 s of profiled prefill. The [format check](docs/np101-status.md#why-the-projection-path-changes)
+rejects FP16 activations with UINT8 weights for the NN path. Quantizing both
+operands at the projection boundary restored NN records. Fully connected layers
+(FCL) with shared activation conversion used fewer tensor processor (TP) records
+than explicit width-16 convolution and produced identical simulator outputs.
+Keep the width layout as a control. Avoid batch-16 convolution, which expanded
+five DeltaNet projections to 80 NN records. None of these counts proves speed.
+
+**Current priority: prefill.** Keep decode unchanged and measure it as a regression
+control. Start decode optimization together with Rockchip when that effort enters
+the decode phase. The 15 decode steps took 63% of resident M16 generation time.
+
+Next, evaluate quantized prefill projections against the resident FP16 baseline.
+Prioritize DeltaNet (4.60 s) and FFN (3.29 s) out of 9.39 s of prefill.
+Compare one M16 FFN with two M8 calls including state updates and peak memory.
+Review Rockchip prefill results before selecting further experiments.
+
+| Order | Work | Acceptance and decision |
 |---|---|---|
-| Deferred | Reduce duplicated M1/M8 embedded projection weights | Preserve complete-block numerics and decode speed. Previous split sharing failed; do not repeat it unchanged. Await better SDK/IR support or a new source-bound representation. |
-| Deferred | Remove measured hidden movement or redundant submissions | Explicit IO was about 0.56% of profiled prefill. Require collection-level gains; fewer Map/Unmap calls alone are insufficient. Keep fixed bindings and avoid runtime Verify. |
-| External | Lower-level performance attribution | Completion waits contain outstanding execution; they do not prove an IO bottleneck. Obtain actionable counters or IR before another broad optimization sweep. |
+| 1 · Test workflow | Reuse matching model files from verified sibling deployments, or verify an unchanged deployment in place. | Fully verify the new inventory and SDK. Record transfer, verification and initialization separately. |
+| 2 · FP16 prefill ✅ C128 comparison | [Streamed and resident M16](docs/np101-status.md#streamed-and-resident-fp16-prefill-on-soc) passed 96→16. Three resident resets reproduced the streamed snapshots. | Keep the M8 fallback. This does not establish performance at other lengths. |
+| 3 · M16 integration ✅ 96→16 | [Resident C128](docs/np101-status.md#resident-m16-integration) passed on retry. | Keep the M8 fallback. Partial blocks and retained history still need comparison with fresh replay on the resident path. |
+| 4 · On-demand attention retired | Saving 82 MiB cost 24% more prefill time on average. | Revisit only if a concrete deployment needs that margin. |
+| 5 · Quantized projections | Resolve simulator re-import for an FP16 control and a UINT8 pair before testing shared activation conversion at M16 FCL projections. | Keep FP16 outputs and FP32 recurrence. Audit actual dispatch, footprint and answer quality. Estimated 1098 MiB still exceeds the standard limit. |
+| 6 · Decode ⏸ Await Rockchip decode work | [Grouped decode](docs/np101-status.md#four-layer-qwen-decode-graphs) reduced 15 steps to 13.45 s but used 951.1 MiB of constants. | Find a joint memory plan before combining the graphs. Use measured phase costs to prioritize single-request speed. |
+
+**Medium and long term (priority 7 onward).** Defer the larger answer-quality
+suite, longer contexts and endurance tests, memory-map changes, lower-level IR,
+independent fault research, EP exploration, interactive serving, target-model
+integration and release work. Keep mandatory correctness and recovery checks
+active. Near-term work focuses on prefill and experiment turnaround.
+
+#### Shorten the experimental cycle
+
+- Reuse immutable inputs, histories, controls and reference results when their
+  contracts match. Key compiled artifacts by source weights, layout, precision,
+  calibration, compiler and SDK. Rebuild only changed layers. Perform CPU work
+  and compilation concurrently, with one device workload at a time.
+- Record build, transfer, deployment verification, initialization, inference and
+  release separately. Reuse unchanged verified bundles. Fully verify changed
+  deployments. Preserve per-run health, timeout, release and observation checks.
+- Group compatible requests under one prepared model with explicit resets.
+  Never restart a deadline. The M8 timing control already ran three requests
+  in one process with 168.67 s of preparation. Reuse it instead of repeating
+  that comparison. Measure reset and teardown separately. Keep a cold-start control.
+- Use a single screening run to reject clear losses. Only finalists need
+  repeated untraced measurements, alternating order where feasible. Report the
+  median and range of at least three comparable runs. Reuse existing controls
+  when the environment matches. Keep diagnostic failures visible.
+
+#### Evaluate answers separately from arithmetic
+
+Adapt the Rockchip review at revision `6ada157` in `docs/rk1828-whole-model-coverage.md`
+and `docs/rk1828-model-portfolio.md`. Keep execution integrity, task quality and
+speed in separate fields.
+
+- Preserve existing same-precision regression checks, state continuity, reset,
+  finite values, valid lengths and stop reasons. Investigate stale or corrupt
+  state immediately. Do not weaken default validators for an experiment.
+- For changed precision, record first differing token, text, truncation and
+  fixed-history errors. Do not compare states after different generated inputs
+  as if their histories matched. A paraphrase or finite tolerance miss alone
+  need not stop performance screening. Keep diagnostic results distinct from
+  formal numerical acceptance.
+- Reuse the 20 short tasks with five held out, identical templates and greedy
+  policy. Compare to task targets, the original FP16 path and BF16 references.
+  Count lost facts, wrong numbers, instruction failures, repetition, formatting
+  and shared baseline errors separately. Inspect complete answers for retrieval
+  and writing through natural termination or a matched cap. A 16-token fragment
+  only checks wording. Keep calibration data separate from evaluation prompts.
+- As a proposed screening rule, review any new critical error or more than one
+  additional task failure in 20 before adoption. Do not claim statistical
+  equivalence from a small sample. Defer outlier smoothing, per-channel tuning
+  and layer sensitivity sweeps until a fast candidate shows material quality loss.
 
 ## S6: Qwen deployment, sessions and capacity
 
@@ -138,4 +215,4 @@ budgets are separate and cannot be extended while running.
 | S2.1–4 | KV output optimized. Attention layout and selective transpose–GEMM–transpose (TTGT) gave no robust gain; do not proactively investigate historical performance drift. |
 | S5.1–2 | Embedding/read organization, deployment checksums and startup metadata checks are in use. Prefetch/CPU overlap gave no robust gain. |
 | S5.3 | Parallel Verify lacks thread-safety and shared-budget validation; it is not a default solution. |
-| Multi-request batching, general quantization, training | Deferred; retain one endpoint/one request. Scope alternatives or IR work separately. |
+| Multi-request batching, general quantization, training | Deferred. The scoped Qwen M16 projection experiment follows FP16 prefill. Keep one endpoint and one request at a time. |

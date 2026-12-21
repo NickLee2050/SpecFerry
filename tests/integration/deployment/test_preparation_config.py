@@ -124,6 +124,16 @@ class PreparationConfigTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 QwenExecutionOptions.from_mapping(options | changed)
 
+    def test_resident_m16(self):
+        self.write_config(
+            request_options=self.options | {"delta_batch_tokens": 16}, prefill_package="prefill"
+        )
+        args = ["--config", str(self.config), "--output", str(self.root / "out")]
+        prepared, _ = self.invoke(args)
+        self.assertEqual(prepared.kwargs["delta_batch_tokens"], 16)
+        with self.assertRaises(ValueError):
+            QwenExecutionOptions.from_mapping(self.options | {"stream_attention": True})
+
     def test_opt_json_preserves_request_owned_options_and_prefill_path(self):
         output = ["--output", str(self.root / "out")]
         prefill = self.root / "prefill"

@@ -15,7 +15,8 @@ Model::Impl::Impl(Context &context, const WeightStore &weights, const Config &sp
                   const std::map<unsigned, CompiledBlock> &compiled_feed_forward,
                   const ModelOptions &options,
                   const std::function<void(const std::string &)> &phase)
-    : config(spec), policy(selection), bank(context), progress(phase) {
+    : config(spec), policy(selection), bank(context), progress(phase),
+      mixer_tokens(options.delta_batch_tokens) {
   const auto lookup = options.lookup;
   const bool combined_state_commit = options.state_commit != StateCommit::PerLayer;
   const bool commit_state_in_ffn = options.state_commit == StateCommit::FeedForward;
@@ -44,7 +45,6 @@ Model::Impl::Impl(Context &context, const WeightStore &weights, const Config &sp
               ? std::optional<TensorBinding>(layers.back()->block_output())
               : std::nullopt));
     }
-    block_prefill = options.delta_batch_tokens == 8;
     batch_tokens = layers.front()->feed_forward_batch_tokens();
     for (const auto &layer : layers) {
       if (layer->feed_forward_batch_tokens() != batch_tokens) {
@@ -193,20 +193,25 @@ Model::Model(Context &context, const WeightStore &weights, const Config &config,
                               kv_write_mode != KvWriteMode::MappedHost)) {
     throw std::invalid_argument("FFN state commit requires deferred mapped batched execution");
   }
-  if ((options.delta_batch_tokens != 1 && options.delta_batch_tokens != 8) ||
-      (options.delta_batch_tokens == 1 && !compiled_prefill.empty()) ||
-      (options.delta_batch_tokens == 8 &&
-       (compiled_prefill.size() != 18 || common_batch != 8 || !commit_state_in_ffn ||
-        layout != DecoderLayout::FusedAttentionNorm))) {
-    throw std::invalid_argument(
-        "block DeltaNet requires all 18 M8 artifacts and the fused FFN-commit chain");
+  const auto width = options.delta_batch_tokens;
+  const bool wide = width == 16;
+  if ((width != 1 && width != 8 && !wide) || (wide && config.kv.capacity != 128) ||
+      (width == 1 && !compiled_prefill.empty()) ||
+      (width > 1 && (compiled_prefill.size() != (wide ? 24u : 18u) || common_batch != 8 ||
+                     !commit_state_in_ffn || layout != DecoderLayout::FusedAttentionNorm))) {
+    throw std::invalid_argument("block prefill requires all 18 M8 or 24 C128 M16 mixer graphs "
+                                "and the fused M8 FFN-commit chain");
   }
   std::size_t prefill_constants = 0;
   for (const auto &entry : compiled_prefill) {
+    if (entry.second.batch_tokens != width) {
+      throw std::invalid_argument("Qwen prefill mixer width differs from requested width");
+    }
     validate_compiled_prefill(entry.second, weights, config, entry.first);
     prefill_constants += entry.second.graph.constant_bytes;
   }
-  if (constants + prefill_constants > std::size_t{1408} * 1024 * 1024) {
+  const auto limit = wide ? resident_prefill_limit : block_prefill_limit;
+  if (constants + prefill_constants > limit) {
     throw std::invalid_argument("Qwen block prefill exceeds the explicit constant profile");
   }
   // The exact budget is charged during construction. Reject an impossible lower
@@ -220,11 +225,12 @@ Model::Model(Context &context, const WeightStore &weights, const Config &config,
   try {
     impl_ = std::make_unique<Impl>(context, weights, config, policy, compiled,
                                    compiled_feed_forward, options, phase);
-    // Match the accepted allocation order: build M1/FFN/head first, then M8.
+    // Match the accepted allocation order: build M1/FFN/head first, then prefill.
     // Each block borrows M1 state; its graph must be destroyed before that owner.
     for (const auto &entry : compiled_prefill) {
       if (phase) {
-        phase("delta-prefill.layer." + std::to_string(entry.first));
+        phase((wide ? "mixer-prefill.layer." : "delta-prefill.layer.") +
+              std::to_string(entry.first));
       }
       impl_->layers.at(entry.first)->enable_block_prefill(context, entry.second);
     }

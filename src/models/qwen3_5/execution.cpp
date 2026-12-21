@@ -4,6 +4,7 @@
 #include "devices/np101/api/weights.hpp"
 #include "inference/report.hpp"
 #include "io/files.hpp"
+#include "models/qwen3_5/compiled.hpp"
 #include "models/qwen3_5/execution.hpp"
 #include "models/qwen3_5/request.hpp"
 
@@ -73,19 +74,18 @@ int execute(const inference::ExecutionPaths &paths, const std::filesystem::path 
   if (handwritten_ffn_layer >= 0) {
     feed_forward.erase(unsigned(handwritten_ffn_layer));
   }
-  const auto prefill = model_options.delta_batch_tokens == 8
-                           ? load_compiled_prefill(compiled / "prefill", weights, config)
+  const auto width = model_options.delta_batch_tokens;
+  const auto prefill = width > 1
+                           ? load_compiled_prefill(compiled / "prefill", weights, config, width)
                            : std::map<unsigned, CompiledBlock>{};
   fs::create_directories(output);
   platform::write_runtime_profile(output);
   np101::SdkTimings timings(output);
   phase(output, "initialize");
   const auto start = std::chrono::steady_clock::now();
-  // Only the explicit M8 configuration selects the validated larger const profile.
-  np101::Context context(
-      model_options.delta_batch_tokens == 8
-          ? np101::MemoryBudget::with_extended_constants(std::size_t{1408} * 1024 * 1024)
-          : np101::MemoryBudget{});
+  const auto limit = width == 16 ? resident_prefill_limit : block_prefill_limit;
+  np101::Context context(width > 1 ? np101::MemoryBudget::with_extended_constants(limit)
+                                   : np101::MemoryBudget{});
   models::qwen3_5::Model model(
       context, weights, config, policy, artifacts, feed_forward, model_options,
       [&](const std::string &name) {

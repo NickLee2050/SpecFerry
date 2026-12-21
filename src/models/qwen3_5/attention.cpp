@@ -3,8 +3,10 @@
 #include "devices/np101/api/ops/mixers.hpp"
 #include "devices/np101/api/tensor_spec.hpp"
 #include "models/qwen3_5/attention.hpp"
+#include "models/qwen3_5/compiled.hpp"
 #include "vsi_nn_pub.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -25,6 +27,21 @@ std::vector<std::uint8_t> integer_bytes(std::int32_t value) {
   std::vector<std::uint8_t> result(sizeof(value));
   std::memcpy(result.data(), &value, sizeof(value));
   return result;
+}
+
+std::vector<float> rotary_table(const Config &config, bool sine) {
+  std::vector<float> table(std::size_t(config.kv.capacity) * config.rotary_dim);
+  for (unsigned dim = 0; dim < config.rotary_dim; ++dim) {
+    const float frequency =
+        1.0f /
+        std::pow(config.rope_theta, float(2 * (dim % (config.rotary_dim / 2))) / config.rotary_dim);
+    for (unsigned position = 0; position < config.kv.capacity; ++position) {
+      const float angle = position * frequency;
+      table[std::size_t(position) * config.rotary_dim + dim] =
+          sine ? std::sin(angle) : std::cos(angle);
+    }
+  }
+  return table;
 }
 
 // Qwen weight names and normalization policy stay outside the generic builder.
@@ -96,18 +113,7 @@ public:
 
 private:
   Tensor rope_table(bool sine) {
-    std::vector<float> table(std::size_t(config.kv.capacity) * config.rotary_dim);
-    for (unsigned position = 0; position < config.kv.capacity; ++position) {
-      for (unsigned dim = 0; dim < config.rotary_dim; ++dim) {
-        const float frequency =
-            1.0f / std::pow(config.rope_theta,
-                            float(2 * (dim % (config.rotary_dim / 2))) / config.rotary_dim);
-        const float angle = position * frequency;
-        table[std::size_t(position) * config.rotary_dim + dim] =
-            sine ? std::sin(angle) : std::cos(angle);
-      }
-    }
-    auto data = floats(table, {config.rotary_dim, config.kv.capacity}, f16);
+    auto data = floats(rotary_table(config, sine), {config.rotary_dim, config.kv.capacity}, f16);
     auto row = tensor({f16, {config.rotary_dim, 1}});
     node(VSI_NN_OP_GATHER, {data, position}, row)->nn_param.gather.axis = 1;
     return row;
@@ -161,12 +167,98 @@ public:
     compile({query, gate, keys, values, valid_length}, {output, probabilities});
   }
 };
+
+// The compiled mixer reads both the fixed-capacity history and a causal
+// triangle of fresh rows. Only the fresh K/V rows are copied back to M1 storage.
+class AttentionBlock : public GraphBuilder {
+  KvSpec kv_;
+  Tensor hidden_, cos_, sin_, keys_, values_, mask_, fresh_keys_, fresh_values_, output_;
+  std::vector<std::uint8_t> cos_table_, sin_table_, rotations_, mask_bytes_, patch_;
+
+  static std::vector<std::uint8_t> packed_rotary(const Config &config, bool sine) {
+    const auto table = rotary_table(config, sine);
+    std::vector<std::uint8_t> result(table.size() * sizeof(std::uint16_t));
+    // The block exporter rounds sine and cosine to nearest FP16. The SDK
+    // conversion used for M1 truncates and flushes subnormals on this target.
+    // In [-1, 1] a single FP16 unit is 2^(exponent - 10), down to 2^-24.
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      const float magnitude = std::abs(table[i]);
+      const int exponent = std::ilogb(std::max(magnitude, 0x1p-14f));
+      const auto units = unsigned(std::nearbyint(std::ldexp(magnitude, 10 - exponent)));
+      const std::uint16_t packed =
+          (std::signbit(table[i]) ? 0x8000u : 0u) | ((exponent + 14) * 1024u + units);
+      std::memcpy(result.data() + i * sizeof(packed), &packed, sizeof(packed));
+    }
+    return result;
+  }
+
+  void upload_positions(unsigned position) {
+    const auto offset = position * rotations_.size() / rows;
+    std::copy_n(cos_table_.begin() + offset, rotations_.size(), rotations_.begin());
+    upload_tensor(graph, cos_.id, rotations_);
+    std::copy_n(sin_table_.begin() + offset, rotations_.size(), rotations_.begin());
+    upload_tensor(graph, sin_.id, rotations_);
+    // Reset only changes history visibility. Mask every stale slot after the
+    // active prefix, even if the preceding request was longer.
+    const auto stride = kv_.capacity + rows;
+    std::vector<float> mask(stride * rows, -1e9f);
+    for (unsigned row = 0; row < rows; ++row) {
+      auto start = mask.begin() + row * stride;
+      std::fill_n(start, position, 0.0f);
+      std::fill_n(start + kv_.capacity, row + 1, 0.0f);
+    }
+    std::memcpy(mask_bytes_.data(), mask.data(), mask_bytes_.size());
+    upload_tensor(graph, mask_.id, mask_bytes_);
+  }
+
+  void append(const Tensor &fresh, const Tensor &history, unsigned position) {
+    read_tensor_region_into(graph, fresh.id, {0, 0, 0}, {kv_.head_dim, rows, kv_.heads}, patch_);
+    upload_tensor_region(graph, history.id, {0, position, 0},
+                         {kv_.head_dim, position + rows, kv_.heads}, patch_);
+  }
+
+public:
+  static constexpr unsigned rows = 16;
+
+  AttentionBlock(Context &context, const Config &config, KvCache &cache,
+                 const CompiledBlock &artifact)
+      : GraphBuilder(context, 16, 1), kv_(cache.spec()),
+        hidden_(tensor({f16, {config.hidden, rows}})),
+        cos_(tensor({f16, {config.rotary_dim, 1, rows}})), sin_(tensor(cos_.spec)),
+        keys_{cache.retain_keys(graph), kv_.tensor()},
+        values_{cache.retain_values(graph), kv_.tensor()},
+        mask_(tensor({f32, {kv_.capacity + rows, rows, 1}})),
+        cos_table_(packed_rotary(config, false)), sin_table_(packed_rotary(config, true)),
+        rotations_(cos_.spec.bytes()), mask_bytes_(mask_.spec.bytes()) {
+    const std::vector<Tensor> inputs{hidden_, cos_, sin_, keys_, values_, mask_};
+    std::vector<Tensor> sdk_inputs(inputs.size());
+    for (unsigned i = 0; i < inputs.size(); ++i) {
+      sdk_inputs.at(artifact.input_order.at(i)) = inputs[i];
+    }
+    const auto outputs = compiled(artifact.graph, sdk_inputs);
+    fresh_keys_ = outputs.at(artifact.output_order.at(0));
+    fresh_values_ = outputs.at(artifact.output_order.at(1));
+    output_ = outputs.at(artifact.output_order.at(2));
+    compile(inputs, {fresh_keys_, fresh_values_, output_});
+  }
+
+  std::vector<std::uint8_t> run(const std::vector<std::uint8_t> &input, unsigned position) {
+    upload_tensor_region(graph, hidden_.id, {0, 0}, hidden_.spec.shape, input);
+    upload_positions(position);
+    check(sdk_call("vsi_nn_RunGraph", [&] { return vsi_nn_RunGraph(graph.get()); }),
+          "Qwen block attention");
+    append(fresh_keys_, keys_, position);
+    append(fresh_values_, values_, position);
+    return read_tensor(graph, output_.id, TensorReadback::MappedHost);
+  }
+};
 } // namespace
 
 struct Attention::Impl {
   ProjectionGraph producer;
   KvCache cache;
   ReaderGraph reader;
+  std::unique_ptr<AttentionBlock> prefill;
   unsigned length = 0;
   bool failed = false;
   bool has_output = false;
@@ -249,6 +341,28 @@ void Attention::step() {
   impl_->failed = false;
 }
 
+void Attention::enable_block_prefill(Context &context, const CompiledBlock &artifact) {
+  if (!impl_ || impl_->failed || impl_->prefill || artifact.kind != CompiledBlockKind::Attention ||
+      artifact.layer != impl_->producer.layer || artifact.batch_tokens != AttentionBlock::rows) {
+    throw std::logic_error("attention block requires a matching M16 graph");
+  }
+  impl_->prefill =
+      std::make_unique<AttentionBlock>(context, impl_->producer.config, impl_->cache, artifact);
+}
+
+std::vector<std::uint8_t> Attention::prefill_block(const std::vector<std::uint8_t> &hidden_fp16) {
+  if (!impl_ || impl_->failed || !impl_->prefill ||
+      impl_->length + AttentionBlock::rows > impl_->cache.capacity()) {
+    throw std::logic_error("attention block requires a live graph and space for 16 tokens");
+  }
+  impl_->failed = true;
+  impl_->has_output = false;
+  auto output = impl_->prefill->run(hidden_fp16, impl_->length);
+  impl_->length += AttentionBlock::rows;
+  impl_->failed = false;
+  return output;
+}
+
 void Attention::reset() {
   if (!impl_ || impl_->failed) {
     throw std::logic_error("closed or failed attention must be recreated");
@@ -265,7 +379,7 @@ unsigned Attention::length() const { return impl_ ? impl_->length : 0; }
 std::size_t Attention::kv_revalidations() const { return impl_ ? impl_->cache.revalidations() : 0; }
 
 std::vector<std::uint8_t> Attention::read(const std::string &name, TensorReadback method) {
-  if (!impl_ || impl_->failed || !impl_->has_output) {
+  if (!impl_ || impl_->failed || !impl_->length) {
     throw std::logic_error("attention has no completed output");
   }
   if (name == "keys") {
@@ -273,6 +387,9 @@ std::vector<std::uint8_t> Attention::read(const std::string &name, TensorReadbac
   }
   if (name == "values") {
     return impl_->cache.read_values(method);
+  }
+  if (!impl_->has_output) {
+    throw std::logic_error("scalar attention outputs are unavailable after block prefill");
   }
   if (name == "query" || name == "key" || name == "value") {
     auto &producer = impl_->producer;
@@ -289,6 +406,10 @@ std::vector<std::uint8_t> Attention::read(const std::string &name, TensorReadbac
 
 void Attention::close() {
   if (impl_) {
+    if (impl_->prefill) {
+      impl_->prefill->graph.close();
+      impl_->prefill.reset();
+    }
     impl_->reader.graph.close();
     impl_->cache.close();
     impl_->producer.graph.close();

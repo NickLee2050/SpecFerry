@@ -550,30 +550,74 @@ class SocTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RISC-V"):
             board.verify_bundle(self.root, check_sdk=False)
 
-    def test_verified_deployment_skips_payload_reads_and_rejects_changed_files(self):
-        binary = self.root / "bin/specferry_opt_graph_generate"
+    def make_bundle(self, root):
+        binary = root / "bin/specferry_opt_graph_generate"
         binary.parent.mkdir()
         header = bytearray(20)
         header[:6] = b"\x7fELF\x02\x01"
         struct.pack_into("<H", header, 18, 243)
         binary.write_bytes(header)
         binary.chmod(0o755)
-        payload = self.root / "model.nb"
+        payload = root / "model.nb"
         payload.write_bytes(b"model data")
+        runner = root / "board_runner.py"
+        adapter = root / "supervision.py"
+        shutil.copyfile(board.__file__, runner)
+        shutil.copyfile(board.supervision.__file__, adapter)
         manifest = {
             "schema_version": 1,
             "target": "np101-soc-riscv64",
             "sdk": {},
             "files": {
-                str(path.relative_to(self.root)): {
+                str(path.relative_to(root)): {
                     "bytes": path.stat().st_size,
                     "sha256": board.sha256(path),
                     "executable": path == binary,
                 }
-                for path in (binary, payload)
+                for path in (binary, payload, runner, adapter)
             },
         }
-        board.save(self.root / "bundle.json", manifest)
+        manifest["payload_bytes"] = sum(file["bytes"] for file in manifest["files"].values())
+        board.save(root / "bundle.json", manifest)
+        return manifest
+
+    @staticmethod
+    def local_transport(host, command, **kwargs):
+        args = shlex.split(command)
+        if args[0] == "python3":
+            args[0] = sys.executable
+        return subprocess.run(args, check=True, **kwargs)
+
+    def test_verify_only_reuses_files_and_detects_same_size_corruption(self):
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        manifest = self.make_bundle(bundle)
+        deployed = self.root / "deployed"
+        receipt = deployed / ".deployment-verified.json"
+
+        with (
+            patch.object(remote, "remote_path", return_value=str(deployed)),
+            patch.object(remote, "ssh", side_effect=self.local_transport),
+        ):
+            fresh = remote.deploy(bundle, "unused", str(deployed))
+            self.assertEqual(fresh["transferred_payload_bytes"], manifest["payload_bytes"])
+            receipt.unlink()
+            result = remote.deploy(bundle, "unused", str(deployed), verify_only=True)
+            self.assertEqual(result["transferred_payload_bytes"], 0)
+            self.assertEqual(result["payload_bytes"], manifest["payload_bytes"])
+            board.require_verified_deployment(deployed, manifest)
+            original = receipt.read_bytes()
+            (deployed / "model.nb").write_bytes(b"damaged nb")
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                remote.deploy(bundle, "unused", str(deployed), verify_only=True)
+            self.assertIn("identity differs: model.nb", failure.exception.stderr)
+            self.assertEqual(receipt.read_bytes(), original)
+            self.assertEqual(board.read_json(self.root / "bundle-deployment.json"), fresh)
+
+    def test_verified_deployment_skips_payload_reads_and_rejects_changed_files(self):
+        manifest = self.make_bundle(self.root)
+        binary = self.root / "bin/specferry_opt_graph_generate"
+        payload = self.root / "model.nb"
         with self.assertRaisesRegex(RuntimeError, "verification required"):
             board.require_verified_deployment(self.root, manifest)
         board.verify_deployment(self.root)
@@ -589,6 +633,92 @@ class SocTests(unittest.TestCase):
             board.require_verified_deployment(self.root, manifest)
         with self.assertRaisesRegex(ValueError, "identity differs"):
             board.verify_deployment(self.root)
+
+    def test_reuse_from_copies_only_matching_data_and_preserves_original_receipt(self):
+        source, bundle, deployed = (self.root / name for name in ("source", "bundle", "deployed"))
+        source.mkdir()
+        old = self.make_bundle(source)
+        board.verify_deployment(source)
+        bundle.mkdir()
+        manifest = self.make_bundle(bundle)
+        # One file moved into the prefill subdirectory, another layer has changed.
+        (bundle / "model").mkdir()
+        (bundle / "model.nb").rename(bundle / "model/prefill.nb")
+        changed = bundle / "model.nb"
+        changed.write_bytes(b"new data")
+        manifest["files"]["model/prefill.nb"] = manifest["files"]["model.nb"]
+        manifest["files"]["model.nb"] = dict(
+            bytes=8, sha256=board.sha256(changed), executable=False
+        )
+        manifest["payload_bytes"] += 8
+        board.save(bundle / "bundle.json", manifest)
+
+        with (
+            patch.object(remote, "remote_path", side_effect=str),
+            patch.object(remote, "ssh", side_effect=self.local_transport),
+        ):
+            record = remote.deploy(bundle, "unused", deployed, reuse_from=[source])
+            self.assertEqual(record["transferred_payload_bytes"], manifest["payload_bytes"] - 10)
+            self.assertFalse((source / "model.nb").samefile(deployed / "model/prefill.nb"))
+            board.require_verified_deployment(source, old)
+            board.require_verified_deployment(deployed, manifest)
+            (source / "model.nb").write_bytes(b"damaged nb")
+            with self.assertRaises(subprocess.CalledProcessError):
+                remote.deploy(bundle, "unused", self.root / "bad", reuse_from=[source])
+
+    def test_shared_qwen_data_requires_exact_verified_source_and_hashes_it_again(self):
+        source, bundle, deployed = (self.root / name for name in ("source", "bundle", "deployed"))
+        source.mkdir()
+        metadata = self.make_bundle(source)
+        metadata["model_family"] = "qwen3_5"
+        files = metadata["files"]
+        old, new = "bin/specferry_opt_graph_generate", "bin/specferry_qwen_generate"
+        (source / old).rename(source / new)
+        files[new] = files.pop(old)
+        (source / "model").mkdir()
+        (source / "weights").mkdir()
+        (source / "model.nb").rename(source / "model/mixer.nb")
+        files["model/mixer.nb"] = files.pop("model.nb")
+        weights = source / "weights/weights.bin"
+        weights.write_bytes(b"weights")
+        files["weights/weights.bin"] = dict(bytes=7, sha256=board.sha256(weights), executable=False)
+        metadata["payload_bytes"] += 7
+        board.save(source / "bundle.json", metadata)
+        shutil.copytree(source, bundle)
+        board.verify_deployment(source)
+        receipt = source / ".deployment-verified.json"
+        original = receipt.read_bytes()
+        metadata["request_options"] = {"capacity": 128}
+        board.save(bundle / "bundle.json", metadata)
+        with (
+            patch.object(remote, "remote_path", side_effect=str),
+            patch.object(remote, "ssh", side_effect=self.local_transport),
+        ):
+            record = remote.deploy(bundle, "unused", deployed, reuse_from=[source])
+        self.assertEqual(record["transferred_payload_bytes"], metadata["payload_bytes"] - 17)
+        self.assertFalse((deployed / "weights").exists())
+        self.assertFalse((deployed / "model").exists())
+        self.assertEqual(receipt.read_bytes(), original)
+        command = board.native_command(deployed, metadata, self.root / "result")
+        self.assertEqual(
+            command[:3], [str(deployed / new), str(source / "weights"), str(source / "model")]
+        )
+        board.require_verified_deployment(deployed, metadata)
+        with patch.object(board, "sha256", wraps=board.sha256) as hashes:
+            board.verify_deployment(deployed)
+            hashes.assert_any_call(weights)
+        extra = source / "model/stale.nb"
+        extra.touch()
+        with self.assertRaisesRegex(RuntimeError, "inventory differs"):
+            board.require_verified_deployment(deployed, metadata)
+        extra.unlink()
+        receipt.write_bytes(original + b" ")
+        with self.assertRaisesRegex(RuntimeError, "source identity"):
+            board.require_verified_deployment(deployed, metadata)
+        receipt.write_bytes(original)
+        weights.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "deployment changed"):
+            board.require_verified_deployment(deployed, metadata)
 
     def test_bundle_and_remote_paths_cannot_escape_their_roots(self):
         for name in ("../weights.bin", "/tmp/weights.bin"):

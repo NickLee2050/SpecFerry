@@ -44,8 +44,8 @@ def main():
     prepare.add_argument(
         "--qwen-delta-batch",
         type=int,
-        choices=(1, 8),
-        help="DeltaNet prefill width; M8 selects the 1408 MiB const profile",
+        choices=(1, 8, 16),
+        help="prefill width; M8 selects 1408 MiB const, resident M16 selects 1472 MiB",
     )
     prepare.add_argument("--binary", type=Path)
     prepare.add_argument(
@@ -59,14 +59,27 @@ def main():
     prepare.add_argument(
         "--prefill-package",
         type=Path,
-        help="source-bound OPT attention or Qwen M8 DeltaNet prefill package",
+        help="source-bound OPT attention or Qwen M8/M16 prefill package",
     )
     for name in ("deploy", "run", "collect"):
         command = commands.add_parser(name)
         command.add_argument("bundle", type=Path)
         if name != "collect":
             command.add_argument("--host", default="np101")
-            command.add_argument("--remote", help="new directory below /root/specferry-soc")
+            command.add_argument("--remote", help="bundle directory below /root/specferry-soc")
+        if name == "deploy":
+            transfer = command.add_mutually_exclusive_group()
+            transfer.add_argument(
+                "--verify-only",
+                action="store_true",
+                help="recheck an existing deployment and refresh its receipt without uploading",
+            )
+            transfer.add_argument(
+                "--reuse-from",
+                action="append",
+                default=[],
+                help="copy matching model binaries from a verified board directory before full verification; repeatable",
+            )
         if name != "deploy":
             command.add_argument("--output", type=Path, required=True)
         if name == "run":
@@ -131,7 +144,13 @@ def main():
     else:
         destination = args.remote or "/root/specferry-soc/bundles/" + args.bundle.resolve().name
         if args.command == "deploy":
-            result = deploy(args.bundle, args.host, destination)
+            result = deploy(
+                args.bundle,
+                args.host,
+                destination,
+                verify_only=args.verify_only,
+                reuse_from=args.reuse_from,
+            )
         else:
             diagnostic = (
                 json.loads(args.diagnostic_baseline.read_text())

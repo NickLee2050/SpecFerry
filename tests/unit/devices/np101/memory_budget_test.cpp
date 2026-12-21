@@ -56,8 +56,7 @@ void aliases_and_temporary_backing() {
   require(budget.live(false) == 0, "last alias did not release storage");
 }
 
-void explicit_const_profile() {
-  const auto limit = std::size_t{1408} * 1024 * 1024;
+void explicit_const_profile(std::size_t limit) {
   auto budget = MemoryBudget::with_extended_constants(limit);
   auto weights = budget.reserve(true, limit);
   auto state = budget.reserve(false, segment_payload_limit);
@@ -95,7 +94,8 @@ int main() {
     independent_segments_and_boundaries();
     aliases_and_temporary_backing();
     explicit_capacity_probe();
-    explicit_const_profile();
+    explicit_const_profile(std::size_t{1408} * 1024 * 1024);
+    explicit_const_profile(std::size_t{1472} * 1024 * 1024);
     std::cout << "Segment limits, shared storage and temporary allocation accounting passed\n";
     return 0;
   } catch (const std::exception &error) {

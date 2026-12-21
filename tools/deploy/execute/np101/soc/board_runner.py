@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -71,6 +72,70 @@ def memory_reserve_kib(manifest):
     return reserve * 1024
 
 
+MODEL_SOURCE = ".model-source.json"
+
+
+def model_files(manifest):
+    return {
+        name: item
+        for name, item in manifest["files"].items()
+        if name.startswith(("model/", "weights/"))
+    }
+
+
+def can_share_model(root, requested, source, existing):
+    # Only a self-contained sibling deployment can own a Qwen model.
+    return (
+        requested.get("model_family") == existing.get("model_family") == "qwen3_5"
+        and source.parent == root.parent
+        and source != root
+        and not (source / MODEL_SOURCE).exists()
+        and requested["sdk"] == existing["sdk"]
+        and model_files(requested) == model_files(existing)
+        and all((source / name).is_dir() for name in ("model", "weights"))
+    )
+
+
+def model_root(root, manifest):
+    """Resolve only an explicitly pinned, previously verified pair of data directories."""
+    binding = bundle_file(root, MODEL_SOURCE)
+    if not binding.exists():
+        return root
+    record = read_json(binding)
+    source = root.parent / record["sibling"]
+    if source.parent != root.parent or source.resolve() != source or source == root:
+        raise ValueError("invalid model source directory")
+    original = read_json(source / "bundle.json")
+    if (
+        sha256(source / "bundle.json") != record["manifest_sha256"]
+        or sha256(source / ".deployment-verified.json") != record["receipt_sha256"]
+        or not can_share_model(root, manifest, source, original)
+    ):
+        raise RuntimeError("model source identity differs from deployment")
+    require_verified_deployment(source, original)
+    actual = set()
+    for name in ("model", "weights"):
+        if (root / name).exists() or (root / name).is_symlink():
+            raise RuntimeError("deployment shadows shared model data")
+        folder = bundle_file(source, name)
+        for entry in folder.rglob("*"):
+            if entry.is_symlink():
+                raise ValueError("model source cannot contain links")
+            if not entry.is_dir():
+                actual.add(entry.relative_to(source).as_posix())
+    if actual != model_files(manifest).keys():
+        raise RuntimeError("model source inventory differs")
+    return source
+
+
+def payload_paths(root, manifest):
+    data = model_root(root, manifest)
+    return {
+        name: bundle_file(data if name.startswith(("model/", "weights/")) else root, name)
+        for name in manifest["files"]
+    }
+
+
 def native_command(root, manifest, output):
     """Keep model argument ordering explicit; never execute a manifest-provided command."""
     family = manifest.get("model_family", "opt")
@@ -82,10 +147,11 @@ def native_command(root, manifest, output):
             str(output / "native"),
         ]
     if family == "qwen3_5":
+        data = model_root(root, manifest)
         return [
             str(root / "bin/specferry_qwen_generate"),
-            str(root / "weights"),
-            str(root / "model"),
+            str(data / "weights"),
+            str(data / "model"),
             str(root / "request"),
             str(output / "native"),
         ]
@@ -104,8 +170,8 @@ def verify_bundle(root, check_sdk=True, *, verify_payload=True):
     ):
         raise ValueError("FFN Verify cache package is retired")
     checks = []
-    for name, expected in manifest["files"].items():
-        path = bundle_file(root, name)
+    for name, path in payload_paths(root, manifest).items():
+        expected = manifest["files"][name]
         if path.stat().st_size != expected["bytes"]:
             raise ValueError("bundle identity differs: " + name)
         if expected["executable"] and not os.access(path, os.X_OK):
@@ -150,8 +216,11 @@ def verify_bundle(root, check_sdk=True, *, verify_payload=True):
 
 def deployment_files(root, manifest):
     result = {}
-    for name in manifest["files"]:
-        state = bundle_file(root, name).stat()
+    paths = payload_paths(root, manifest)
+    if (root / MODEL_SOURCE).exists():
+        paths[MODEL_SOURCE] = bundle_file(root, MODEL_SOURCE)
+    for name, path in paths.items():
+        state = path.stat()
         result[name] = [
             state.st_dev,
             state.st_ino,
@@ -182,6 +251,47 @@ def require_verified_deployment(root, manifest):
     digest = sha256(root / "bundle.json")
     if record.get("bundle_sha256") != digest or record.get("files") != current:
         raise RuntimeError("deployment changed; repeat deployment verification")
+
+
+def is_model_payload(name):
+    return name == "weights/weights.bin" or name.endswith(".nb")
+
+
+def copy_verified_payloads(root, sources):
+    """Prefer a complete shared model, otherwise copy individual matching binaries."""
+    available = {}
+    requested = read_json(root / "bundle.json")
+    for source in sources:
+        if source.resolve() != source:
+            raise ValueError("reuse requires a direct deployment path")
+        manifest = read_json(source / "bundle.json")
+        require_verified_deployment(source, manifest)
+        if can_share_model(root, requested, source, manifest):
+            save(
+                root / MODEL_SOURCE,
+                dict(
+                    sibling=source.name,
+                    manifest_sha256=sha256(source / "bundle.json"),
+                    receipt_sha256=sha256(source / ".deployment-verified.json"),
+                ),
+            )
+            return list(model_files(requested))
+        if (source / MODEL_SOURCE).exists():
+            raise ValueError("reuse requires a self-contained deployment")
+        for name, item in manifest["files"].items():
+            if is_model_payload(name) and not item["executable"]:
+                available[item["sha256"]] = bundle_file(source, name)
+    copied = []
+    for name, item in requested["files"].items():
+        if is_model_payload(name) and not item["executable"] and item["sha256"] in available:
+            target = bundle_file(root, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # A hard link would change the old deployment's ctime and invalidate its receipt.
+            if target.exists():
+                raise FileExistsError(target)
+            shutil.copyfile(available[item["sha256"]], target)
+            copied.append(name)
+    return copied
 
 
 def fault_pattern(manifest):
@@ -255,12 +365,14 @@ def supervise(command, cwd, environment, output, timeout, monitor, **options):
 
 
 def payload_limits(manifest):
-    """Only the explicit, validated Qwen M8 composition selects larger constants."""
+    """Only explicitly selected Qwen block prefill may raise the constant limit."""
     options = manifest.get("request_options", {})
     width = options.get("delta_batch_tokens", 1)
-    if type(width) is not int or width not in (1, 8):
+    if type(width) is not int or width not in (1, 8, 16):
         raise ValueError("invalid DeltaNet memory profile")
-    if width == 8:
+    if options.get("stream_attention", False) is not False:
+        raise ValueError("on-demand Qwen attention is no longer supported")
+    if width > 1:
         if (
             manifest.get("model_family") != "qwen3_5"
             or any(
@@ -274,10 +386,12 @@ def payload_limits(manifest):
                     "head_backend": "shared-fcl-split",
                 }.items()
             )
-            or options.get("capacity") not in (128, 512)
+            or options.get("capacity") not in ((128,) if width == 16 else (128, 512))
         ):
-            raise ValueError("M8 constant profile requires the validated Qwen composition")
-    return {"const": 1408 * 2**20 if width == 8 else 2**30, "nonconst": 2**30}
+            raise ValueError("extended constants require a supported Qwen composition")
+        limit_mib = 1472 if width == 16 else 1408
+        return {"const": limit_mib * 2**20, "nonconst": 2**30}
+    return {"const": 2**30, "nonconst": 2**30}
 
 
 def native_complete(output, limits=None):

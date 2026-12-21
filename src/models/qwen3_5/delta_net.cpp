@@ -149,8 +149,8 @@ void DeltaNet::step() {
 }
 
 void DeltaNet::advance_external_pending(unsigned tokens) {
-  if (!impl_ || impl_->failed || impl_->pending_commit || impl_->compiled.commit || tokens != 8 ||
-      impl_->completed_steps > impl_->config.kv.capacity ||
+  if (!impl_ || impl_->failed || impl_->pending_commit || impl_->compiled.commit ||
+      (tokens != 8 && tokens != 16) || impl_->completed_steps > impl_->config.kv.capacity ||
       tokens > impl_->config.kv.capacity - impl_->completed_steps) {
     throw std::logic_error("external prefill requires a fixed block and no pending state");
   }

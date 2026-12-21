@@ -71,35 +71,49 @@ void Model::Impl::prefill(const std::vector<std::int32_t> &tokens) {
   failed = true;
   prediction_ready = false;
   const auto bytes_per_row = config.hidden_spec().bytes();
-  for (std::size_t offset = 0; offset < tokens.size(); offset += batch_tokens) {
-    const auto count = unsigned(std::min<std::size_t>(batch_tokens, tokens.size() - offset));
-    for (const auto &layer : layers) {
-      if (layer->length() != position) {
+  const auto prompt_end = position + tokens.size();
+  // M16 processes every block of one layer together. M8 shares an FFN output
+  // buffer between layers, so finish one block before the next overwrites it.
+  const bool layer_major = mixer_tokens == 16;
+  for (std::size_t offset = 0; offset < tokens.size();) {
+    const auto begin = offset;
+    std::vector<std::vector<std::uint8_t>> blocks;
+    do {
+      const auto remaining = tokens.size() - offset;
+      // A short tail uses M1 mixers with an M8 FFN. Never pad KV or recurrent state.
+      const auto count = layer_major && remaining >= mixer_tokens
+                             ? mixer_tokens
+                             : unsigned(std::min<std::size_t>(batch_tokens, remaining));
+      auto &rows = blocks.emplace_back();
+      rows.reserve(count * bytes_per_row);
+      for (unsigned row = 0; row < count; ++row) {
+        vocabulary->lookup(tokens[offset++]);
+        const auto binding = vocabulary->embedding();
+        const auto embedding = read_tensor(binding.owner, binding.id, TensorReadback::MappedHost);
+        rows.insert(rows.end(), embedding.begin(), embedding.end());
+      }
+    } while (layer_major && offset < tokens.size());
+
+    for (unsigned layer = 0; layer < layers.size(); ++layer) {
+      auto &decoder = *layers[layer];
+      if (decoder.length() != position) {
         throw std::logic_error("Qwen prefill layer positions disagree");
       }
-    }
-    std::vector<std::uint8_t> rows;
-    rows.reserve(count * bytes_per_row);
-    for (unsigned row = 0; row < count; ++row) {
-      vocabulary->lookup(tokens[offset + row]);
-      const auto binding = vocabulary->embedding();
-      const auto embedding = read_tensor(binding.owner, binding.id, TensorReadback::MappedHost);
-      rows.insert(rows.end(), embedding.begin(), embedding.end());
-    }
-    for (unsigned layer = 0; layer < layers.size(); ++layer) {
       if (trace_steps && progress) {
         progress("token." + std::to_string(position) + ".prefill.decoder." + std::to_string(layer));
       }
-      // Every mixer consumes real tokens in order and commits only its own
-      // recurrence. Padding exists solely inside the independent FFN rows.
-      const bool publish =
-          !block_prefill || (layer + 1 == layers.size() && offset + count == tokens.size());
-      rows = layers[layer]->prefill_block(rows, count, publish);
-      if (rows.size() != count * bytes_per_row || layers[layer]->length() != position + count) {
-        throw std::logic_error("Qwen prefill returned an incomplete layer block");
+      auto end = position;
+      for (auto &rows : blocks) {
+        const auto count = unsigned(rows.size() / bytes_per_row);
+        end += count;
+        const bool publish = mixer_tokens == 1 || (layer + 1 == layers.size() && end == prompt_end);
+        rows = decoder.prefill_block(rows, count, publish);
+        if (rows.size() != count * bytes_per_row || decoder.length() != end) {
+          throw std::logic_error("Qwen prefill returned an incomplete layer block");
+        }
       }
     }
-    position += count;
+    position += offset - begin;
   }
   prediction_ready = !tokens.empty();
   failed = false;

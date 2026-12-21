@@ -132,10 +132,16 @@ ExecutionRequest read_execution_request(const fs::path &request, std::string_vie
     throw std::invalid_argument("batched Qwen FFN requires a C128/C512 mapped shared FCL chain");
   }
   const auto delta_batch = read_option(request, "delta-batch-tokens.txt", "1");
-  if (delta_batch != "1" && delta_batch != "8") {
+  if (delta_batch != "1" && delta_batch != "8" && delta_batch != "16") {
     throw std::invalid_argument("unsupported Qwen DeltaNet batch width");
   }
-  if (delta_batch == "8" &&
+  if (read_option(request, "stream-attention.txt", "0") != "0") {
+    throw std::invalid_argument("on-demand attention is no longer supported");
+  }
+  if (delta_batch == "16" && policy.capacity != 128) {
+    throw std::invalid_argument("M16 attention requires the C128 prefill configuration");
+  }
+  if (delta_batch != "1" &&
       (target != "soc" || ffn_batch_tokens != 8 || state_commit != "ffn" ||
        layout != DecoderLayout::FusedAttentionNorm || !shared_fcl || kv_write_name != "mapped")) {
     throw std::invalid_argument(

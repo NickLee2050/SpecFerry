@@ -3,13 +3,18 @@
 #include "devices/np101/api/ops/graph_builder.hpp"
 #include "models/qwen3_5/config.hpp"
 
+#include <cstddef>
 #include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace specferry::models::qwen3_5 {
-enum class CompiledBlockKind { DeltaNet, FeedForward };
+enum class CompiledBlockKind { DeltaNet, FeedForward, Attention };
+
+// Only C128 with all 24 M16 prefill graphs resident needs the larger profile.
+inline constexpr std::size_t resident_prefill_limit = std::size_t{1472} * 1024 * 1024;
+inline constexpr std::size_t block_prefill_limit = std::size_t{1408} * 1024 * 1024;
 
 struct CompiledBlock {
   CompiledBlockKind kind = CompiledBlockKind::DeltaNet;
@@ -27,7 +32,7 @@ void validate_compiled_prefill(const CompiledBlock &artifact, const np101::Weigh
                                const Config &config, unsigned layer);
 std::map<unsigned, CompiledBlock> load_compiled_prefill(const std::filesystem::path &package,
                                                         const np101::WeightStore &weights,
-                                                        const Config &config);
+                                                        const Config &config, unsigned rows = 8);
 void validate_compiled_feed_forward(const CompiledBlock &artifact,
                                     const np101::WeightStore &weights, const Config &config,
                                     unsigned layer);

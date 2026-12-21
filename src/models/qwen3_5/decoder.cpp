@@ -46,19 +46,15 @@ public:
 class DeltaBlock {
   GraphBuilder graph_;
   Tensor input_, output_;
-  unsigned rows_;
 
 public:
   DeltaBlock(Context &context, const CompiledBlock &artifact, DeltaNet &layer, unsigned hidden)
-      : graph_(context, 16, 1), rows_(artifact.batch_tokens) {
-    if (rows_ != 8) {
-      throw std::invalid_argument("Delta prefill requires an eight-token block");
-    }
+      : graph_(context, 16, 1) {
     const auto state = layer.state_copies();
     if (state.size() != 2) {
       throw std::logic_error("Delta block needs exactly two state tensors");
     }
-    input_ = graph_.tensor({DataType::Float16, {hidden, rows_}});
+    input_ = graph_.tensor({DataType::Float16, {hidden, artifact.batch_tokens}});
     const auto recurrent = graph_.bind(state[0].destination, state[0].spec);
     const auto convolution = graph_.bind(state[1].destination, state[1].spec);
     // Both sequential producers write the very same next-state tensors. Inputs
@@ -101,6 +97,7 @@ struct DecoderLayer::Impl {
   std::unique_ptr<DeltaNet> delta;
   std::unique_ptr<Attention> attention;
   std::unique_ptr<DeltaBlock> delta_prefill;
+  unsigned mixer_tokens = 0;
   DecoderGraph feed_forward;
   std::unique_ptr<GraphBuilder> local_commit;
   vsi_nn_tensor_id_t residual_row = VSI_NN_TENSOR_ID_NA, mixer_row = VSI_NN_TENSOR_ID_NA;
@@ -247,7 +244,8 @@ struct DecoderLayer::Impl {
     }
   }
 
-  std::vector<std::uint8_t> run_batch_ffn(unsigned count, bool publish_output) {
+  std::vector<std::uint8_t> run_batch_ffn(unsigned count, bool publish_output,
+                                          bool last_batch = true) {
     const std::vector<std::uint32_t> start{0, 0}, end{config.hidden, batch_tokens};
     if (!shared_residual) {
       upload_tensor_region(feed_forward.graph, residual_batch, start, end, residual_bytes);
@@ -255,7 +253,7 @@ struct DecoderLayer::Impl {
     upload_tensor_region(feed_forward.graph, mixer_batch, start, end, mixer_bytes);
     check(sdk_call("vsi_nn_RunGraph", [&] { return vsi_nn_RunGraph(feed_forward.graph.get()); }),
           "decoder batched residual and MLP");
-    if (commit_state_in_ffn && delta) {
+    if (commit_state_in_ffn && delta && last_batch) {
       // A failed RunGraph must leave the pending state unconfirmed and the
       // decoder failed; no subsequent token may consume a partial state update.
       delta->confirm_state_commit();
@@ -267,6 +265,32 @@ struct DecoderLayer::Impl {
       upload_tensor_region(storage, public_output, start, {config.hidden, 1}, row_bytes);
     }
     return output;
+  }
+
+  std::vector<std::uint8_t> run_compiled_block(const std::vector<std::uint8_t> &rows,
+                                               bool publish_output) {
+    auto mixed = delta_prefill ? delta_prefill->run(rows) : attention->prefill_block(rows);
+    if (mixed.size() != rows.size()) {
+      throw std::runtime_error("compiled mixer block output length mismatch");
+    }
+    if (delta_prefill) {
+      delta->advance_external_pending(mixer_tokens);
+    }
+    // M16 uses the existing M8 FFN twice. Each half copies the same pending
+    // DeltaNet state. Confirm it only after both calls have completed.
+    const auto bytes = mixer_bytes.size();
+    for (std::size_t offset = 0; offset < mixed.size(); offset += bytes) {
+      if (!shared_residual) {
+        std::copy_n(rows.begin() + offset, bytes, residual_bytes.begin());
+      }
+      std::copy_n(mixed.begin() + offset, bytes, mixer_bytes.begin());
+      const bool last = offset + bytes == mixed.size();
+      const auto output = run_batch_ffn(batch_tokens, publish_output && last, last);
+      std::copy(output.begin(), output.end(), mixed.begin() + offset);
+    }
+    completed += mixer_tokens;
+    require_position();
+    return mixed;
   }
 };
 
@@ -292,12 +316,22 @@ DecoderLayer::DecoderLayer(Context &context, const WeightStore &weights, const C
 }
 
 void DecoderLayer::enable_block_prefill(Context &context, const CompiledBlock &artifact) {
-  if (!impl_ || impl_->failed || impl_->completed || !impl_->delta || impl_->batch_tokens != 8 ||
-      !impl_->commit_state_in_ffn || impl_->delta_prefill) {
-    throw std::logic_error("block prefill requires a fresh M8 FFN-commit Delta layer");
+  const auto width = artifact.batch_tokens;
+  if (!impl_ || impl_->failed || impl_->completed || impl_->batch_tokens != 8 ||
+      !impl_->commit_state_in_ffn || impl_->mixer_tokens || (width != 8 && width != 16) ||
+      (width == 16 && impl_->shared_residual)) {
+    throw std::logic_error("block prefill requires compatible mixer and M8 FFN bindings");
   }
-  impl_->delta_prefill =
-      std::make_unique<DeltaBlock>(context, artifact, *impl_->delta, impl_->config.hidden);
+  if (impl_->delta) {
+    if (artifact.kind != CompiledBlockKind::DeltaNet) {
+      throw std::logic_error("DeltaNet prefill must bind before the first token");
+    }
+    impl_->delta_prefill =
+        std::make_unique<DeltaBlock>(context, artifact, *impl_->delta, impl_->config.hidden);
+  } else {
+    impl_->attention->enable_block_prefill(context, artifact);
+  }
+  impl_->mixer_tokens = width;
 }
 
 DecoderLayer::~DecoderLayer() = default;
@@ -353,7 +387,8 @@ std::vector<std::uint8_t> DecoderLayer::prefill_block(const std::vector<std::uin
   }
   auto &state = *impl_;
   const auto row_size = state.config.hidden_spec().bytes();
-  if (state.batch_tokens == 1 || !count || count > state.batch_tokens ||
+  const bool block_mixer = count == state.mixer_tokens;
+  if (state.batch_tokens == 1 || !count || (!block_mixer && count > state.batch_tokens) ||
       packed_rows.size() != count * row_size) {
     throw std::invalid_argument("prefill requires a valid fixed-batch FFN block");
   }
@@ -363,26 +398,18 @@ std::vector<std::uint8_t> DecoderLayer::prefill_block(const std::vector<std::uin
   }
   state.require_position();
   state.failed = true;
+  if (block_mixer) {
+    auto output = state.run_compiled_block(packed_rows, publish_output);
+    state.readback = {false, publish_output};
+    state.failed = false;
+    return output;
+  }
   if (!state.shared_residual) {
     std::fill(state.residual_bytes.begin(), state.residual_bytes.end(), 0);
     std::copy(packed_rows.begin(), packed_rows.end(), state.residual_bytes.begin());
   }
   std::fill(state.mixer_bytes.begin(), state.mixer_bytes.end(), 0);
-  unsigned first_row = 0;
-  const bool block_mixer = state.delta_prefill && count == 8;
-  if (block_mixer) {
-    const auto mixed = state.delta_prefill->run(packed_rows);
-    if (mixed.size() != packed_rows.size()) {
-      throw std::runtime_error("Delta block output length mismatch");
-    }
-    state.mixer_bytes = mixed;
-    state.delta->advance_external_pending(count);
-    state.completed += count;
-    // M1 and M8 write the same next-state storage. FFN commits it once;
-    // partial blocks and decode retain the original M1 implementation.
-    first_row = count;
-  }
-  for (unsigned row = first_row; row < count; ++row) {
+  for (unsigned row = 0; row < count; ++row) {
     std::copy_n(packed_rows.begin() + row * row_size, row_size, state.row_bytes.begin());
     upload_tensor_region(state.incoming.owner, state.incoming.id, {0, 0}, {state.config.hidden, 1},
                          state.row_bytes);
@@ -400,7 +427,7 @@ std::vector<std::uint8_t> DecoderLayer::prefill_block(const std::vector<std::uin
     ++state.completed;
   }
   auto output = state.run_batch_ffn(count, publish_output);
-  state.readback = {!block_mixer, publish_output};
+  state.readback = {true, publish_output};
   state.failed = false;
   return output;
 }

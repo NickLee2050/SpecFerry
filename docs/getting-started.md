@@ -118,6 +118,17 @@ python tools/deploy/execute/np101/soc/cli.py run .cache/deploy/qwen --host np101
   --output .cache/runs/qwen-dinner --prepare-timeout 240 --timeout 300
 ```
 
+For an unchanged deployment, repeat only `run` with a fresh output directory.
+For up to three identical Qwen measurements, set `--repeats` when preparing the
+request. Each generation resets its history and shares one model initialization
+and one inference deadline. Use a single request for an initial performance check.
+
+If a transfer may already be complete, `deploy --verify-only` checks the existing
+board directory against the local manifest and rechecks all payloads and the SDK.
+It refreshes the board receipt only on success, without uploading or launching a model.
+Use the original `--remote` path if one was supplied. Preserve failed deployments
+and use a fresh destination for changed bundles. Verification never clears a recovery gate.
+
 `np101` is an SSH alias configured by the operator. The current SoC runner requires a root account
 on the board: it uses `/root/specferry-soc`, `/dev/kmsg` and the driver's debugfs memory counters.
 The host account also needs permission to run noninteractive, read-only `sudo -n journalctl`
@@ -177,6 +188,14 @@ SoC 1408 MiB const / 1024 MiB nonconst profile, with 768 MiB Linux and a 2048 Mi
 C128/C512 are supported; C512 also uses some VIRTUAL memory. It is not an EP profile or a general
 memory-limit override. See [measured scope](np101-status.md#complete-block-qwen-prefill).
 
+For resident M16 prefill, use a C128 request, the same fused M8 FFN options and
+`"delta_batch_tokens": 16`. Point `prefill_package` at all 18 DeltaNet and six
+attention graphs. To import an existing export containing `stream.json` and
+`0.nb` through `23.nb`, run
+`python -m tools.deploy.pack.qwen3_5.resident SOURCE M1_PACKAGE DEPLOYMENT OUTPUT`.
+This profile requires 640 MiB Linux and a 2176 MiB SYSTEM pool, with limits of
+1472 MiB const and 1024 MiB nonconst. See [validation scope](np101-status.md#resident-m16-integration).
+
 To retain the original tokenwise DeltaNet fallback, omit `prefill_package` and leave
 `delta_batch_tokens` absent or set it to `1`. Keep its existing M8 FFN package and options;
 this restores the original graph composition and separate 1024 MiB budgets. Retain the old
@@ -203,7 +222,7 @@ Conflicting request files or metadata aliases are rejected.
 
 OPT uses the same SoC workflow with `--model opt`, a compiled model package and an OPT request;
 `--prefill-package` adds a source-bound M16 prefill package. Current OPT packaging pins a legacy
-512 MiB Linux/2304 MiB NPU layout; Qwen pins 768 MiB Linux/2048 MiB NPU. **Do not deploy a bundle
+512 MiB Linux/2304 MiB NPU layout; Qwen defaults to 768 MiB Linux/2048 MiB NPU except for M16 prefill. **Do not deploy a bundle
 onto a different layout.** Existing accepted bundles retain their original parameters.
 
 For local EP generation, use `tools/deploy/execute/np101/ep/opt.py` or

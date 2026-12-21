@@ -35,7 +35,8 @@ struct ModelOptions {
 };
 
 // Complete text-only model: shared tied vocabulary, 18 compiled DeltaNet mixers,
-// six handwritten gated-attention layers, SwiGLU and device greedy selection.
+// six gated-attention layers, SwiGLU and device greedy selection. Optional prefill
+// graphs retain the same state as the tokenwise mixers used for decode and tails.
 // Missing compiled FFN entries use device projections from the shared weight bank.
 // FeedForward state commit replaces combined decode and block-final local copies;
 // it requires a batched FFN package. Graph storage outlives all consumers.

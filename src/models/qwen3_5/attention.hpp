@@ -17,6 +17,8 @@ class WeightBank;
 }
 
 namespace specferry::models::qwen3_5 {
+struct CompiledBlock;
+
 // Configured Qwen attention mixer, excluding the decoder residual. Input norm may
 // be fused into the projection graph; otherwise the caller supplies normalized input.
 // A single sequence owns one fixed-capacity KV allocation. Context outlives it.
@@ -40,6 +42,8 @@ public:
 
   void step(const std::vector<std::uint8_t> &hidden_fp16);
   void step();
+  void enable_block_prefill(Context &context, const CompiledBlock &artifact);
+  std::vector<std::uint8_t> prefill_block(const std::vector<std::uint8_t> &hidden_fp16);
   void reset();
   unsigned length() const;
   std::size_t kv_revalidations() const;

@@ -25,37 +25,68 @@ unsigned compiled_feed_forward_batch_tokens(const CompiledBlock &artifact) {
 }
 
 namespace {
+unsigned source_count(CompiledBlockKind kind, bool normalized) {
+  if (kind == CompiledBlockKind::FeedForward) {
+    return 4;
+  }
+  return (kind == CompiledBlockKind::Attention ? 6u : 9u) + normalized;
+}
+
+CompiledBlockKind prefill_kind(const Config &config, unsigned layer, unsigned rows) {
+  return rows == 16 && config.mixer(layer) == MixerKind::Attention ? CompiledBlockKind::Attention
+                                                                   : CompiledBlockKind::DeltaNet;
+}
+
+std::vector<TensorSpec> expected_ports(const CompiledBlock &artifact, const Config &config,
+                                       bool output) {
+  constexpr auto f16 = DataType::Float16;
+  const TensorSpec hidden{f16, {config.hidden, artifact.batch_tokens}};
+  if (artifact.kind == CompiledBlockKind::DeltaNet) {
+    return {hidden, config.delta.recurrent(), config.delta.convolution()};
+  }
+  if (artifact.kind == CompiledBlockKind::Attention) {
+    if (output) {
+      const TensorSpec fresh{f16, {256, 16, 2}};
+      return {fresh, fresh, hidden};
+    }
+    const TensorSpec rotation{f16, {64, 1, 16}};
+    const auto history = config.kv.tensor();
+    return {hidden, rotation, rotation, history, history, {DataType::Float32, {144, 16, 1}}};
+  }
+  return std::vector<TensorSpec>(
+      output ? 1 : 2, {f16, {config.hidden, compiled_feed_forward_batch_tokens(artifact)}});
+}
+
 void validate_block(const CompiledBlock &artifact, const WeightStore &weights, const Config &config,
                     unsigned layer, CompiledBlockKind kind, unsigned batch_tokens = 1) {
-  const bool mixer = kind == CompiledBlockKind::DeltaNet;
+  const bool mixer = kind != CompiledBlockKind::FeedForward;
+  const auto sources = source_count(kind, artifact.includes_input_norm);
   if (config.hidden != 1024 || config.epsilon != 1e-6f || layer >= config.layer_types.size() ||
       artifact.kind != kind || artifact.layer != layer ||
-      (mixer &&
-       (artifact.batch_tokens != batch_tokens || (batch_tokens != 1 && batch_tokens != 8) ||
-        (batch_tokens == 8 && !artifact.includes_input_norm))) ||
-      (artifact.includes_input_norm && !mixer) ||
-      artifact.weight_sha256.size() != (mixer ? 9u + artifact.includes_input_norm : 4u) ||
+      (mixer && (artifact.batch_tokens != batch_tokens ||
+                 (batch_tokens != 1 && batch_tokens != 8 && batch_tokens != 16) ||
+                 (batch_tokens > 1 && !artifact.includes_input_norm))) ||
+      (artifact.includes_input_norm && !mixer) || artifact.weight_sha256.size() != sources ||
       (artifact.graph.graph_version != std::array<unsigned, 3>{1, 1, 34} &&
        artifact.graph.graph_version != std::array<unsigned, 3>{1, 1, 35})) {
     throw std::invalid_argument("compiled Qwen block geometry/version/source count differs");
   }
-  if (mixer &&
+  if (kind == CompiledBlockKind::DeltaNet &&
       (config.delta.epsilon != 1e-6f || config.delta.heads != 16 || config.delta.key_dim != 128 ||
        config.delta.value_dim != 128 || config.delta.convolution_width != 4 ||
        config.mixer(layer) != MixerKind::DeltaNet)) {
     throw std::invalid_argument("compiled Qwen mixer geometry differs");
   }
+  if (kind == CompiledBlockKind::Attention &&
+      (batch_tokens != 16 || config.mixer(layer) != MixerKind::Attention ||
+       config.kv.capacity != 128 || config.kv.heads != 2 || config.kv.head_dim != 256 ||
+       config.query_heads != 8 || config.rotary_dim != 64 || config.rope_theta != 1e7f)) {
+    throw std::invalid_argument("compiled Qwen attention geometry differs");
+  }
   for (bool output : {false, true}) {
     const auto &ports = output ? artifact.graph.outputs : artifact.graph.inputs;
     const auto &order = output ? artifact.output_order : artifact.input_order;
-    const std::vector<TensorSpec> expected =
-        mixer
-            ? std::vector<TensorSpec>{{DataType::Float16, {config.hidden, batch_tokens}},
-                                      config.delta.recurrent(),
-                                      config.delta.convolution()}
-            : std::vector<TensorSpec>(
-                  output ? 1 : 2, {DataType::Float16,
-                                   {config.hidden, compiled_feed_forward_batch_tokens(artifact)}});
+    const auto expected = expected_ports(artifact, config, output);
     std::set<unsigned> permutation;
     for (unsigned index = 0; index < expected.size(); ++index) {
       permutation.insert(index);
@@ -72,11 +103,13 @@ void validate_block(const CompiledBlock &artifact, const WeightStore &weights, c
     }
   }
   const auto prefix = config.layer_prefix(layer);
+  const auto module =
+      prefix + (kind == CompiledBlockKind::Attention ? "self_attn." : "linear_attn.");
   std::size_t payload = 0, count = 0;
   for (const auto &record : weights.records()) {
     const bool selected =
         mixer
-            ? record.name.compare(0, prefix.size() + 12, prefix + "linear_attn.") == 0 ||
+            ? record.name.compare(0, module.size(), module) == 0 ||
                   (artifact.includes_input_norm && record.name == prefix + "input_layernorm.weight")
             : record.name == prefix + "post_attention_layernorm.weight" ||
                   record.name.compare(0, prefix.size() + 4, prefix + "mlp.") == 0;
@@ -89,8 +122,7 @@ void validate_block(const CompiledBlock &artifact, const WeightStore &weights, c
       ++count;
     }
   }
-  if (count != (mixer ? 9u + artifact.includes_input_norm : 4u) ||
-      artifact.graph.constant_bytes < payload ||
+  if (count != sources || artifact.graph.constant_bytes < payload ||
       artifact.graph.constant_bytes > segment_payload_limit) {
     throw std::invalid_argument("compiled Qwen block constant budget differs");
   }
@@ -112,16 +144,16 @@ std::map<unsigned, CompiledBlock> load_blocks(const std::filesystem::path &packa
   }
   verify_compiled_sdk(file, driver, count);
   file >> count;
-  if (!file || count == 0 || count > (mixer ? 18u : 24u)) {
+  if (!file || count == 0 || count > (mixer && batch_tokens != 16 ? 18u : 24u)) {
     throw std::invalid_argument("compiled Qwen block package count differs");
   }
   std::map<unsigned, CompiledBlock> result;
   std::size_t total = 0;
   for (unsigned entry = 0; entry < count; ++entry) {
     CompiledBlock artifact;
-    artifact.kind = kind;
     artifact.batch_tokens = batch_tokens;
     file >> artifact.layer >> std::quoted(name) >> digest >> artifact.graph.constant_bytes;
+    artifact.kind = mixer ? prefill_kind(config, artifact.layer, batch_tokens) : kind;
     for (auto &part : artifact.graph.graph_version) {
       file >> part;
     }
@@ -146,7 +178,9 @@ std::map<unsigned, CompiledBlock> load_blocks(const std::filesystem::path &packa
     for (bool output : {false, true}) {
       auto &order = output ? artifact.output_order : artifact.input_order;
       auto &ports = output ? artifact.graph.outputs : artifact.graph.inputs;
-      const auto port_count = mixer ? 3u : (output ? 1u : 2u);
+      const auto port_count =
+          mixer ? (!output && artifact.kind == CompiledBlockKind::Attention ? 6u : 3u)
+                : (output ? 1u : 2u);
       order.resize(port_count);
       for (auto &index : order) {
         file >> index;
@@ -168,13 +202,14 @@ std::map<unsigned, CompiledBlock> load_blocks(const std::filesystem::path &packa
         ports.push_back({type == "F16" ? DataType::Float16 : DataType::Float32, shape});
       }
     }
-    for (unsigned source = 0; source < (mixer ? 9u + artifact.includes_input_norm : 4u); ++source) {
+    for (unsigned source = 0; source < source_count(artifact.kind, artifact.includes_input_norm);
+         ++source) {
       file >> std::quoted(name) >> digest;
       if (!file || !artifact.weight_sha256.emplace(name, digest).second) {
         throw std::invalid_argument("compiled Qwen block source declarations differ");
       }
     }
-    validate_block(artifact, weights, config, artifact.layer, kind, batch_tokens);
+    validate_block(artifact, weights, config, artifact.layer, artifact.kind, batch_tokens);
     if (!result.emplace(artifact.layer, artifact).second) {
       throw std::invalid_argument("compiled Qwen block repeats a layer");
     }
@@ -193,13 +228,20 @@ void validate_compiled_mixer(const CompiledBlock &artifact, const WeightStore &w
 
 void validate_compiled_prefill(const CompiledBlock &artifact, const WeightStore &weights,
                                const Config &config, unsigned layer) {
-  validate_block(artifact, weights, config, layer, CompiledBlockKind::DeltaNet, 8);
+  if (artifact.batch_tokens != 8 && artifact.batch_tokens != 16) {
+    throw std::invalid_argument("invalid Qwen prefill width");
+  }
+  validate_block(artifact, weights, config, layer,
+                 prefill_kind(config, layer, artifact.batch_tokens), artifact.batch_tokens);
 }
 
 std::map<unsigned, CompiledBlock> load_compiled_prefill(const std::filesystem::path &package,
                                                         const WeightStore &weights,
-                                                        const Config &config) {
-  return load_blocks(package, weights, config, CompiledBlockKind::DeltaNet, 8);
+                                                        const Config &config, unsigned rows) {
+  if (rows != 8 && rows != 16) {
+    throw std::invalid_argument("invalid Qwen prefill package width");
+  }
+  return load_blocks(package, weights, config, CompiledBlockKind::DeltaNet, rows);
 }
 
 void validate_compiled_feed_forward(const CompiledBlock &artifact, const WeightStore &weights,

@@ -5,7 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from tools.deploy.execute.np101.soc.board_runner import bundle_file, read_json, save
+from tools.deploy.execute.np101.soc.board_runner import bundle_file, payload_limits, read_json, save
 from tools.deploy.export.checkpoint import sha256
 from tools.deploy.export.qwen3_5.components import Components
 from tools.deploy.export.qwen3_5.export import verify_export
@@ -28,17 +28,43 @@ COMPILED_GROUPS = (
 )
 
 
+def validate_mixer(graph, width, *, attention):
+    if graph.get("batch_tokens", 1) != width or graph.get("includes_input_norm") is not True:
+        raise ValueError("Qwen mixer width or input normalization differs")
+    hidden = ("F16", [1024, width])
+    if attention:
+        if width != 16:
+            raise ValueError("compiled Qwen attention requires M16")
+        rotation = ("F16", [64, 1, 16])
+        history = ("F16", [256, 128, 2])
+        current = ("F16", [256, 16, 2])
+        inputs = [hidden, rotation, rotation, history, history, ("F32", [144, 16, 1])]
+        outputs = [current, current, hidden]
+    else:
+        if graph.get("outer_product") != "multiply" or (
+            width > 1 and graph.get("joint_state_reads") is not True
+        ):
+            raise ValueError("Qwen DeltaNet state update differs")
+        inputs = outputs = [hidden, ("F32", [128, 128, 16]), ("F16", [4, 6144])]
+    for direction, expected in (("input", inputs), ("output", outputs)):
+        order, ports = graph[direction + "_order"], graph[direction + "s"]
+        if (
+            sorted(order) != list(range(len(expected)))
+            or len(ports) != len(expected)
+            or [(ports[i]["dtype"], ports[i]["shape"]) for i in order] != expected
+        ):
+            raise ValueError("Qwen mixer port precision/order differs")
+
+
 def validate_package(
-    package, deployment, *, ffn_batch_tokens=1, delta_batch_tokens=1, prefill_only=False
+    package, weights, deployment_digest, *, ffn_batch_tokens=1, delta_batch_tokens=1
 ):
-    """Verify the original EP package once while assembling a new deployment."""
-    verify_export(deployment)
-    weights = read_json(deployment / "deployment-manifest.json")
+    """Validate M1/FFN and optional prefill graphs against the same verified weights."""
     manifest = read_json(package / "manifest.json")
     if (
         manifest.get("schema_version") != 1
         or manifest.get("kind") != "qwen-delta"
-        or manifest.get("deployment_sha256") != sha256(deployment / "deployment-manifest.json")
+        or manifest.get("deployment_sha256") != deployment_digest
         or manifest["sdk"].get("module_srcversion") != DRIVER
         or set(manifest["sdk"]["sha256"]) != set(SDK_FILES)
     ):
@@ -50,63 +76,38 @@ def validate_package(
         if kind == "linear_attention"
     ]
     bound = 0
-    for mixer, key, native, digest_key in COMPILED_GROUPS[:1] if prefill_only else COMPILED_GROUPS:
+    groups = COMPILED_GROUPS[:1] if delta_batch_tokens > 1 else COMPILED_GROUPS
+    for mixer, key, native, digest_key in groups:
         graphs = manifest[key]
-        if [g["layer"] for g in graphs] != (delta_layers if mixer else list(range(24))):
-            raise ValueError("Qwen package requires all ordered DeltaNet/FFN layers")
+        expected = delta_layers if mixer and delta_batch_tokens != 16 else list(range(24))
+        if [g["layer"] for g in graphs] != expected:
+            raise ValueError("Qwen package requires all ordered mixer/FFN layers")
         for graph in graphs:
             layer = graph["layer"]
             prefix = f"model.layers.{layer}."
-            normalized = graph.get("includes_input_norm", False)
-            if type(normalized) is not bool or (normalized and not mixer):
-                raise ValueError("Qwen input normalization contract differs")
-            if mixer and (not normalized or graph.get("outer_product") != "multiply"):
-                raise ValueError("initial Qwen SoC requires the accepted normalized mixer package")
-            names = {
-                name
-                for name in records
-                if (
-                    name.startswith(prefix + "linear_attn.")
-                    or (normalized and name == prefix + "input_layernorm.weight")
-                    if mixer
-                    else name.startswith(prefix + "mlp.")
-                    or name == prefix + "post_attention_layernorm.weight"
-                )
-            }
+            if mixer:
+                attention = layer not in delta_layers
+                validate_mixer(graph, delta_batch_tokens, attention=attention)
+                module = "self_attn." if attention else "linear_attn."
+                norm, count = "input_layernorm.weight", 7 if attention else 10
+            else:
+                if graph.get("includes_input_norm", False) is not False:
+                    raise ValueError("Qwen FFN cannot include input normalization")
+                validate_feed_forward_ports(graph, batch_tokens=ffn_batch_tokens)
+                module, norm, count = "mlp.", "post_attention_layernorm.weight", 4
+            names = {n for n in records if n.startswith(prefix + module) or n == prefix + norm}
             binary = bundle_file(package, graph["path"])
             minimum = sum(records[name]["bytes"] for name in names)
             if (
                 binary.parent != package
                 or graph["weight_sha256"] != {name: records[name]["sha256"] for name in names}
-                or len(names) != (9 + normalized if mixer else 4)
+                or len(names) != count
                 or graph["graph_version"] not in ([1, 1, 34], [1, 1, 35])
                 or type(graph["constant_bytes"]) is not int
                 or not max(minimum, binary.stat().st_size) <= graph["constant_bytes"] <= 2**30
                 or sha256(binary) != graph["nbg_sha256"]
             ):
                 raise ValueError("Qwen NBG source/path/hash/constant contract differs")
-            if mixer and (
-                graph.get("batch_tokens", 1) != delta_batch_tokens
-                or delta_batch_tokens not in (1, 8)
-                or (delta_batch_tokens == 8 and graph.get("joint_state_reads") is not True)
-            ):
-                raise ValueError("Qwen DeltaNet batch metadata differs")
-            if not mixer:
-                validate_feed_forward_ports(graph, batch_tokens=ffn_batch_tokens)
-            else:
-                expected = [
-                    ("F16", [1024, delta_batch_tokens]),
-                    ("F32", [128, 128, 16]),
-                    ("F16", [4, 6144]),
-                ]
-                for direction in ("input", "output"):
-                    order, ports = graph[direction + "_order"], graph[direction + "s"]
-                    if (
-                        sorted(order) != [0, 1, 2]
-                        or len(ports) != 3
-                        or [(ports[i]["dtype"], ports[i]["shape"]) for i in order] != expected
-                    ):
-                        raise ValueError("Qwen DeltaNet port precision/order differs")
             bound += graph["constant_bytes"]
         if sha256(package / native) != manifest[digest_key] or (
             package / native
@@ -114,7 +115,7 @@ def validate_package(
             raise ValueError("Qwen native manifest disagrees with its source contract")
     if bound > 2**30:
         raise ValueError("Qwen embedded constants exceed the separate 1 GiB budget")
-    return manifest, weights
+    return manifest
 
 
 def validate_request(request, weights, deployment_digest):
@@ -310,25 +311,13 @@ def prepare_bundle(
         delta_batch_tokens=delta_batch_tokens,
     )
     execution_options.validate()
+    if (delta_batch_tokens > 1) != (prefill_package is not None):
+        raise ValueError("Qwen M8/M16 require a separate source-bound prefill package")
     hashes = sdk_identity(sdk)
-    manifest, weights = validate_package(package, deployment, ffn_batch_tokens=ffn_batch_tokens)
-    if (delta_batch_tokens == 8) != (prefill_package is not None):
-        raise ValueError("M8 DeltaNet requires a separate source-bound prefill package")
-    prefill_manifest = None
-    if prefill_package is not None:
-        prefill_package = Path(prefill_package).resolve()
-        prefill_manifest, _ = validate_package(
-            prefill_package, deployment, delta_batch_tokens=8, prefill_only=True
-        )
-        if prefill_manifest["sdk"] != manifest["sdk"]:
-            raise ValueError("Qwen M1/M8 source SDK identities differ")
-        constants = sum(
-            g["constant_bytes"]
-            for g in manifest["graphs"] + manifest["feed_forward"] + prefill_manifest["graphs"]
-        )
-        if constants > 1408 * 2**20:
-            raise ValueError("Qwen embedded constants exceed the M8 memory profile")
-    options = validate_request(request, weights, manifest["deployment_sha256"])
+    verify_export(deployment)
+    weights = read_json(deployment / "deployment-manifest.json")
+    digest = sha256(deployment / "deployment-manifest.json")
+    options = validate_request(request, weights, digest)
     if ffn_batch_tokens > 1 and options["capacity"] not in (128, 512):
         raise ValueError("batched Qwen FFN requires C128 or C512")
     options.update(
@@ -336,6 +325,19 @@ def prepare_bundle(
         **execution_options.as_mapping(),
         handwritten_ffn_layer=9 if ffn_batch_tokens == 1 else -1,
     )
+    limits = payload_limits({"model_family": "qwen3_5", "request_options": options})
+    manifest = validate_package(package, weights, digest, ffn_batch_tokens=ffn_batch_tokens)
+    prefill_manifest = None
+    if prefill_package is not None:
+        prefill_package = Path(prefill_package).resolve()
+        prefill_manifest = validate_package(
+            prefill_package, weights, digest, delta_batch_tokens=delta_batch_tokens
+        )
+        if prefill_manifest["sdk"] != manifest["sdk"]:
+            raise ValueError("Qwen M1 and block prefill source SDK identities differ")
+        resident = manifest["graphs"] + manifest["feed_forward"] + prefill_manifest["graphs"]
+        if sum(g["constant_bytes"] for g in resident) > limits["const"]:
+            raise ValueError("Qwen embedded constants exceed the selected memory profile")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".qwen-soc-bundle-", dir=output.parent) as temporary:
         root = Path(temporary)
@@ -388,13 +390,15 @@ def prepare_bundle(
             **execution_options.as_mapping(),
         )
         save(request_dir / "request.json", metadata)
+        # The opt-in M16 profile targets the board with 640 MiB assigned to Linux.
+        base = 0x68000000 if delta_batch_tokens == 16 else 0x70000000
         result = finish_bundle(
             root,
             hashes,
             options,
             model_family="qwen3_5",
             driver_parameters=dict(
-                contiguousBase=0x70000000, contiguousSize=0x80000000, stuckDump=1
+                contiguousBase=base, contiguousSize=0xF0000000 - base, stuckDump=1
             ),
             source_package_manifest_sha256=sha256(package / "manifest.json"),
             source_prefill_manifest_sha256=(

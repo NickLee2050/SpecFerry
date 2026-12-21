@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.deploy.execute.np101.soc import board_runner as board
 from tools.deploy.execute.np101.soc import remote
 from tools.deploy.export.qwen3_5.components import Components
-from tools.deploy.pack.np101.qwen import validate_request
+from tools.deploy.pack.np101.qwen import validate_mixer, validate_request
 from tools.validate.qwen3_5.generation import evaluate_generation
 
 
@@ -343,6 +343,40 @@ class QwenSocTests(unittest.TestCase):
                 board.payload_limits(manifest | {"request_options": options | changed})
         with self.assertRaises(ValueError):
             board.payload_limits(manifest | {"model_family": "opt"})
+        options["delta_batch_tokens"] = 16
+        with self.assertRaises(ValueError):
+            board.payload_limits(manifest)  # C512 is not supported by M16 attention.
+        options["capacity"] = 128
+        self.assertEqual(board.payload_limits(manifest), {"const": 1472 * 2**20, "nonconst": 2**30})
+        options["stream_attention"] = True
+        with self.assertRaises(ValueError):
+            board.payload_limits(manifest)
+
+    def test_m16_attention_rejects_short_history_or_narrow_mask(self):
+        def half(*shape):
+            return dict(dtype="F16", shape=list(shape))
+
+        graph = dict(
+            includes_input_norm=True,
+            batch_tokens=16,
+            inputs=[
+                half(1024, 16),
+                half(64, 1, 16),
+                half(64, 1, 16),
+                half(256, 128, 2),
+                half(256, 128, 2),
+                dict(dtype="F32", shape=[144, 16, 1]),
+            ],
+            outputs=[half(256, 16, 2), half(256, 16, 2), half(1024, 16)],
+            input_order=list(range(6)),
+            output_order=list(range(3)),
+        )
+        validate_mixer(graph, 16, attention=True)
+        for index, port in [(3, half(256, 64, 2)), (5, half(144, 16, 1))]:
+            inputs = graph["inputs"].copy()
+            inputs[index] = port
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                validate_mixer(graph | {"inputs": inputs}, 16, attention=True)
 
     def test_soc_acceptance_requires_soc_identity_and_selected_composition(self):
         device = self.prepare_device()

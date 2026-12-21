@@ -29,8 +29,9 @@ MemoryBudget MemoryBudget::for_capacity_probe(std::size_t limit) {
 }
 
 MemoryBudget MemoryBudget::with_extended_constants(std::size_t limit) {
-  if (limit < segment_payload_limit || limit > std::size_t{1408} * 1024 * 1024) {
-    throw std::invalid_argument("extended constant limit must be in 1024..1408 MiB");
+  const auto mib = std::size_t{1024} * 1024;
+  if (limit < segment_payload_limit || (limit > 1408 * mib && limit != 1472 * mib)) {
+    throw std::invalid_argument("unsupported constant memory profile");
   }
   MemoryBudget budget;
   budget.state_->limit[true] = limit;

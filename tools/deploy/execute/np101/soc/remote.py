@@ -16,6 +16,8 @@ from tools.deploy.execute.np101.device import RECOVERY_ROOT, device_lock, host_b
 from tools.deploy.execute.np101.recovery_controls import FAULT
 from tools.deploy.execute.np101.soc.board_runner import (
     inference_timeout_limit,
+    is_model_payload,
+    model_files,
     read_json,
     save,
     sha256,
@@ -81,20 +83,9 @@ def runtime_identity_check(bundle, destination):
     return "\n".join(lines) + "\n"
 
 
-def deploy(bundle, host, destination):
-    bundle = bundle.resolve()
-    destination = remote_path(destination)
-    manifest = verify_bundle(bundle, check_sdk=False)
-    # Reserve staging space before writing; never merge into an existing deployment.
-    code = (
-        "from pathlib import Path; import shutil; "
-        f"p=Path({destination!r}); p.parent.mkdir(parents=True, exist_ok=True); "
-        f"assert shutil.disk_usage(p.parent).free > {manifest['payload_bytes'] + 64 * 1024**2}; "
-        "p.mkdir()"
-    )
-    ssh(host, python_command(code))
+def _send_files(bundle, host, destination, names):
     with subprocess.Popen(
-        ["tar", "--mtime=@0", "-C", str(bundle), "-cf", "-", "."], stdout=subprocess.PIPE
+        ["tar", "--mtime=@0", "-C", str(bundle), "-cf", "-", "--", *names], stdout=subprocess.PIPE
     ) as archive:
         try:
             ssh(
@@ -107,6 +98,60 @@ def deploy(bundle, host, destination):
             archive.stdout.close()
         if archive.wait():
             raise RuntimeError("bundle archive failed; remote staging is incomplete")
+
+
+def _transfer_bundle(bundle, host, destination, manifest, sources):
+    # Reserve staging space before writing; never merge into an existing deployment.
+    payload_bytes = manifest["payload_bytes"]
+    code = (
+        "from pathlib import Path; import shutil; "
+        f"p=Path({destination!r}); p.parent.mkdir(parents=True, exist_ok=True); "
+        f"assert shutil.disk_usage(p.parent).free > {payload_bytes + 64 * 1024**2}; "
+        "p.mkdir()"
+    )
+    ssh(host, python_command(code))
+    if not sources:
+        _send_files(bundle, host, destination, ["."])
+        return payload_bytes
+
+    # Ship the new manifest and trusted verifier first. Never import a source deployment's code.
+    files = manifest["files"]
+    payloads = model_files(manifest).keys() | {name for name in files if is_model_payload(name)}
+    _send_files(bundle, host, destination, ["bundle.json", *sorted(files.keys() - payloads)])
+    code = runtime_identity_check(bundle, destination) + (
+        f"sys.path.insert(0, {destination!r})\n"
+        "import json, board_runner as b\n"
+        f"print(json.dumps(b.copy_verified_payloads(pathlib.Path({destination!r}), "
+        f"map(pathlib.Path, {sources!r}))))"
+    )
+    result = ssh(host, python_command(code), capture_output=True, text=True, timeout=300)
+    copied = set(json.loads(result.stdout))
+    if not copied <= payloads:
+        raise RuntimeError("reused paths differ from the selected deployment")
+    if missing := payloads - copied:
+        _send_files(bundle, host, destination, sorted(missing))
+    return payload_bytes - sum(files[name]["bytes"] for name in copied)
+
+
+def deploy(bundle, host, destination, *, verify_only=False, reuse_from=()):
+    """Verify identical on-board files in place or transfer to a fresh directory first."""
+    bundle = bundle.resolve()
+    destination = remote_path(destination)
+    sources = [remote_path(path) for path in reuse_from]
+    if verify_only and sources:
+        raise ValueError("in-place verification cannot stage files from another deployment")
+    manifest = verify_bundle(bundle, check_sdk=False)
+    payload_bytes = manifest["payload_bytes"]
+    transfer_seconds = 0.0
+    transferred = 0
+    if not verify_only:
+        start = time.monotonic()
+        transferred = _transfer_bundle(bundle, host, destination, manifest, sources)
+        transfer_seconds = time.monotonic() - start
+
+    # Always run the full deployment check, including the installed SDK. A prior
+    # receipt alone is insufficient after a storage fault or interrupted transfer.
+    start = time.monotonic()
     script = str(PurePosixPath(destination) / "board_runner.py")
     bootstrap = runtime_identity_check(bundle, destination) + (
         "import runpy,sys\n"
@@ -117,10 +162,23 @@ def deploy(bundle, host, destination):
     verified = json.loads(
         ssh(host, python_command(bootstrap), capture_output=True, text=True, timeout=300).stdout
     )
-    if verified.get("bundle_sha256") != sha256(bundle / "bundle.json"):
-        raise RuntimeError("remote manifest differs after transfer")
-    record = dict(verified, host=host, remote=destination, payload_bytes=manifest["payload_bytes"])
-    save(bundle.with_name(bundle.name + "-deployment.json"), record)
+    if (
+        verified.get("verified") is not True
+        or verified.get("bundle_sha256") != sha256(bundle / "bundle.json")
+        or verified.get("files") != len(manifest["files"])
+    ):
+        raise RuntimeError("remote deployment verification differs from the selected bundle")
+    record = dict(
+        verified,
+        host=host,
+        remote=destination,
+        payload_bytes=payload_bytes,
+        transferred_payload_bytes=transferred,
+        transfer_seconds=transfer_seconds,
+        verification_seconds=time.monotonic() - start,
+    )
+    if not verify_only:
+        save(bundle.with_name(bundle.name + "-deployment.json"), record)
     return record
 
 
@@ -212,9 +270,10 @@ def numerical_acceptance(bundle, board):
             )
         )
         width = options.get("delta_batch_tokens", 1)
-        result["checks"]["delta_prefill"] = initialized.get(
-            "delta_batch_tokens", 1
-        ) == width and initialized.get("compiled_prefill_mixers", 0) == (18 if width == 8 else 0)
+        result["checks"]["delta_prefill"] = (
+            initialized.get("delta_batch_tokens", 1) == width
+            and initialized.get("compiled_prefill_mixers", 0) == {1: 0, 8: 18, 16: 24}[width]
+        )
         if options.get("kv_write_mode") == "mapped":
             execution = read_json(board / "native/execution.json")
             count = execution.get("kv_revalidations")
