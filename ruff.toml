@@ -1,3 +1,4 @@
+cache-dir = ".cache/ruff"
 target-version = "py312"
 line-length = 100
 src = ["."]
