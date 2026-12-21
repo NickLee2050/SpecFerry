@@ -2,30 +2,37 @@
 """Assemble a four-card Qwen4 C128 general-graph package on the conversion host."""
 
 import argparse
-import hashlib
 import json
 import os
 import tempfile
 from pathlib import Path
 
-LAYERS = 40
-CHECKPOINT_REVISION = "bc7fad8d9ce46b2229d8031506c2d3c3950fb810"
+if __package__:
+    from .common.artifacts import digest, stage_graph
+    from .qwen4.layout import (
+        ATTENTION_LAYERS,
+        CHECKPOINT_REVISION,
+        DECODER_PRECISIONS,
+        DEFAULT_CAPACITY,
+        INPUT_ASSETS,
+        LAYERS,
+        ROTARY_WIDTH,
+        package_header,
+    )
+else:
+    from common.artifacts import digest, stage_graph
+    from qwen4.layout import (
+        ATTENTION_LAYERS,
+        CHECKPOINT_REVISION,
+        DECODER_PRECISIONS,
+        DEFAULT_CAPACITY,
+        INPUT_ASSETS,
+        LAYERS,
+        ROTARY_WIDTH,
+        package_header,
+    )
+
 DEVICES = ("0000:01:00.0", "0001:11:00.0", "0002:21:00.0", "0003:31:00.0")
-
-
-def digest(path: Path) -> str:
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
-
-
-def stage_graph(source: Path, target: Path) -> int:
-    target.mkdir(parents=True)
-    for name in ("model.rknn", "model.weight"):
-        os.link(source / name, target / name)
-    weight_bytes = (target / "model.weight").stat().st_size
-    if not 0 < weight_bytes <= 1 << 30:
-        raise ValueError(f"Graph payload outside the RK1828 runtime range in {source}")
-    return weight_bytes
 
 
 def stage_layers(
@@ -40,7 +47,7 @@ def stage_layers(
         name = f"layer-{layer:02d}"
         pre = f"{name}/pre"
         post = f"{name}/post"
-        if layer % 4 == 3:
+        if layer in ATTENTION_LAYERS:
             source = full_attention / name
             if (
                 not (source / "artifacts.json").is_file()
@@ -60,7 +67,8 @@ def stage_layers(
             host = f"{name}/host-delta.f32"
             card_sizes[placement] += stage_graph(source / precision / "pre", package / pre)
             card_sizes[placement] += stage_graph(source / precision / "post", package / post)
-            os.link(source / "host-delta.f32", package / host)
+            # A reused conversion may link back to a different host directory.
+            os.link((source / "host-delta.f32").resolve(strict=True), package / host)
             rows.append(["delta", devices[placement], pre, post, host])
     return rows, card_sizes
 
@@ -82,29 +90,26 @@ def stage_endpoints(converted: Path, package: Path) -> tuple[int, int]:
     return ple_bytes, output_bytes
 
 
-def stage_inputs(source: Path, target: Path) -> None:
+def stage_inputs(source: Path, target: Path, revision: str = CHECKPOINT_REVISION) -> None:
     target.mkdir()
     metadata = json.loads((source / "assets.json").read_text())
-    if metadata["checkpoint_revision"] != CHECKPOINT_REVISION:
+    if metadata["checkpoint_revision"] != revision:
         raise ValueError("Unexpected Qwen4 input asset checkpoint revision")
+    if metadata["capacity"] != DEFAULT_CAPACITY:
+        raise ValueError("C128 base package requires C128 rotary tables")
     os.link(source / "assets.json", target / "assets.json")
-    for name in (
-        "token-embedding.bf16",
-        "ngram-embedding.bf16",
-        "ngram-multipliers.txt",
-        "ngram-sizes.txt",
-        "ngram-offsets.txt",
-        "rotary-cos.f16",
-        "rotary-sin.f16",
-    ):
+    for name in INPUT_ASSETS:
         expected = metadata["assets"][name]
         path = source / name
+        if name.startswith("rotary-") and expected["bytes"] != DEFAULT_CAPACITY * ROTARY_WIDTH * 2:
+            raise ValueError(f"Invalid C128 rotary table length for {name}")
         if path.stat().st_size != expected["bytes"] or digest(path) != expected["sha256"]:
             raise ValueError(f"Input asset checksum mismatch for {name}")
         os.link(path, target / name)
 
 
 def assemble(converted: Path, output: Path, precision: str, devices: tuple[str, ...]) -> None:
+    header = package_header(precision, DEFAULT_CAPACITY)
     if len(devices) != 4 or len(set(devices)) != 4 or any(not device for device in devices):
         raise ValueError("Supply four distinct RK1828 device IDs")
     if output.exists():
@@ -119,7 +124,7 @@ def assemble(converted: Path, output: Path, precision: str, devices: tuple[str, 
         card_sizes[0] += ple_bytes
         card_sizes[-1] += output_bytes
         stage_inputs(converted / "input-assets", package / "input-assets")
-        rows.insert(0, ["specferry-qwen4-c128-v1", precision])
+        rows.insert(0, header)
         rows.extend(
             [
                 ["ple", "ple/projections", "ple/tail", "ple/scales.f32"],
@@ -133,7 +138,7 @@ def assemble(converted: Path, output: Path, precision: str, devices: tuple[str, 
             "rknn3_runtime_version_tested_in_controls": "1.2.0",
             "decoder_precision": precision,
             "head_precision": "W6A16",
-            "capacity": 128,
+            "capacity": DEFAULT_CAPACITY,
             "device_weight_bytes": dict(zip(devices, card_sizes, strict=True)),
         }
         (package / "package.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -149,7 +154,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("converted", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("precision", choices=("W8A16", "W4A16"))
+    parser.add_argument("precision", choices=DECODER_PRECISIONS)
     parser.add_argument("--devices", nargs=4, default=DEVICES)
     args = parser.parse_args()
     assemble(args.converted, args.output, args.precision, tuple(args.devices))

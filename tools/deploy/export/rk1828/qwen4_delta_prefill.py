@@ -1,26 +1,27 @@
 """Compile a W8A16 Qwen4 DeltaNet M8 projection and matching M1 injection gate."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
 import onnx
 from onnx import numpy_helper
 from onnx.utils import extract_model
-from rknn.api import RKNN
+
+if __package__:
+    from .common.artifacts import GRAPH_FILES, digest
+    from .common.compiler import compile_onnx, fp16_ports
+else:
+    from common.artifacts import GRAPH_FILES, digest
+    from common.compiler import compile_onnx, fp16_ports
 
 BLOCK_ROWS = 8
-
-
-def digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def export_block(
     source: Path, output: Path, widths: dict[str, int], reshapes: dict[str, list[int]]
 ) -> None:
+    reshapes = reshapes.copy()
     model = onnx.load(source)
     ports = {value.name: value for value in (*model.graph.input, *model.graph.output)}
     for name, width in widths.items():
@@ -45,30 +46,16 @@ def compile_graph(
     source: Path, directory: Path, inputs: tuple[str, ...], outputs: tuple[str, ...]
 ) -> None:
     directory.mkdir()
-    compiler = RKNN(verbose=True)
-    try:
-        if (
-            compiler.config(
-                target_platform="rk1828",
-                core_num=1,
-                enable_moe_tc=False,
-                quantized_dtype="w8a16",
-                quantized_method="group32",
-                quantized_algorithm="normal",
-                input_attrs={name: {"dtype": "float16"} for name in inputs},
-                output_attrs={name: {"dtype": "float16"} for name in outputs},
-            )
-            != 0
-        ):
-            raise RuntimeError("RKNN3 configuration failed")
-        if compiler.load_onnx(model=str(source.resolve())) != 0:
-            raise RuntimeError(f"RKNN3 failed to load {source}")
-        if compiler.build(do_quantization=True) != 0:
-            raise RuntimeError(f"RKNN3 failed to build {source}")
-        if compiler.export_rknn(str((directory / "model.rknn").resolve())) != 0:
-            raise RuntimeError(f"RKNN3 failed to export {source}")
-    finally:
-        compiler.release()
+    compile_onnx(
+        source,
+        directory,
+        inputs=fp16_ports(inputs),
+        outputs=fp16_ports(outputs),
+        cores=1,
+        precision="w8a16",
+        enable_moe_tc=False,
+        verbose=True,
+    )
 
 
 def main() -> None:
@@ -109,7 +96,7 @@ def main() -> None:
         stages = ("pre", "gate")
     artifacts = {}
     for stage in stages:
-        for name in ("model.rknn", "model.weight"):
+        for name in GRAPH_FILES:
             path = args.output / stage / name
             artifacts[str(path.relative_to(args.output))] = digest(path)
     (args.output / "provenance.json").write_text(
