@@ -1,6 +1,5 @@
 /demo
 /build
-/src/devices/rk1828/rust/target/
 /.cache
 __pycache__/
 *.py[cod]

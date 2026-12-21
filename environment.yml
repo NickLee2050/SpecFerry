@@ -12,3 +12,7 @@ dependencies:
       # Optional board compiler uses requirements-rk1828-converter.txt in a separate overlay.
       - -r requirements-reference.txt
       - -r requirements-download.txt
+
+variables:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTEST_ADDOPTS: "-p no:cacheprovider"
