@@ -298,6 +298,13 @@ name = "specferry-inference"
 version = "0.1.0"
 
 [[package]]
+name = "specferry-rk1828"
+version = "0.1.0"
+dependencies = [
+ "specferry-inference",
+]
+
+[[package]]
 name = "specferry-supervise"
 version = "0.1.0"
 dependencies = [

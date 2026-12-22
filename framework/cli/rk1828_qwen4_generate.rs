@@ -1,4 +1,4 @@
-#[path = "../models/qwen4/mod.rs"]
+#[path = "../models/qwen4/rk1828/mod.rs"]
 mod qwen4;
 
 fn main() -> std::process::ExitCode {

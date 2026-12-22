@@ -2,7 +2,7 @@
 name = "specferry-rk1828"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 publish = false
 default-run = "specferry_rk1828_qwen4_generate"
 
@@ -11,11 +11,11 @@ path = "lib.rs"
 
 [[bin]]
 name = "specferry_rk1828_qwen4_generate"
-path = "cli/qwen4_generate.rs"
+path = "../../cli/rk1828_qwen4_generate.rs"
 
 [[bin]]
 name = "specferry_rk1828_length_report"
-path = "cli/length_report.rs"
+path = "../../cli/rk1828_length_report.rs"
 
 [[bin]]
 name = "specferry_rk1828_projection"
@@ -39,12 +39,35 @@ path = "probes/output.rs"
 
 [[bin]]
 name = "specferry_rk1828_dense_generate"
-path = "cli/dense_generate.rs"
+path = "../../cli/rk1828_dense_generate.rs"
 
 [[bin]]
 name = "specferry_rk1828_gemma_generate"
-path = "cli/gemma_generate.rs"
+path = "../../cli/rk1828_gemma_generate.rs"
 
 [[bin]]
 name = "specferry_rk1828_row_probe"
 path = "probes/row_probe.rs"
+
+[dependencies]
+specferry-inference.workspace = true
+
+[features]
+native-sdk = []
+native-delta = []
+delta-reference-test = ["native-delta"]
+
+[[bin]]
+name = "specferry_rk1828_gemma_session"
+path = "../../cli/rk1828_gemma_session.rs"
+required-features = ["native-sdk"]
+
+[[bin]]
+name = "specferry_rk1828_qwen_session"
+path = "../../cli/rk1828_qwen_session.rs"
+required-features = ["native-sdk"]
+
+[[bin]]
+name = "specferry_rk1828_qwen_segmented_session"
+path = "../../cli/rk1828_qwen_segmented_session.rs"
+required-features = ["native-sdk"]

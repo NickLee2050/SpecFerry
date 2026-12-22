@@ -1,4 +1,4 @@
-#[path = "../models/text/runner.rs"]
+#[path = "../models/text/rk1828/runner.rs"]
 mod runner;
 
 fn main() -> std::process::ExitCode {

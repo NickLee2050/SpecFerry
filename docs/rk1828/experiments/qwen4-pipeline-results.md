@@ -280,9 +280,9 @@ up to one active group per worker plus one waiting at each internal hop. The ori
 serial runner additionally supplies an independent end-to-end baseline. The scheduling
 group size does not change graph shape, graph count or precision.
 
-The [generator](../../../framework/devices/rk1828/rust/models/qwen4/mod.rs) shares its
-[single-position execution](../../../framework/devices/rk1828/rust/models/qwen4/stage.rs)
-between serial and worker paths. The [scheduler](../../../framework/devices/rk1828/rust/models/qwen4/pipeline.rs)
+The [generator](../../../framework/models/qwen4/rk1828/mod.rs) shares its
+[single-position execution](../../../framework/models/qwen4/rk1828/stage.rs)
+between serial and worker paths. The [scheduler](../../../framework/models/qwen4/rk1828/pipeline.rs)
 uses a pool of `2 × stages − 1` messages, including one waiting slot per
 internal hop. Each stage verifies the expected next position. Errors stop the
 request, close the channels and join the workers. A fresh request resets all

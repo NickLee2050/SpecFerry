@@ -96,7 +96,7 @@ and residency. The two timings do not measure a speedup.
 
 The layer selects eight of 48 experts and also executes its shared expert.
 This diagnostic ends at the MLP output, before the residual merge. Use the
-[projection runner](../../../framework/devices/rk1828/rust/probes/projection.rs) with
+[projection runner](../../../framework/devices/rk1828/probes/projection.rs) with
 16 contiguous FP16 rows of 2,048 elements each and a new output file.
 
 ```bash

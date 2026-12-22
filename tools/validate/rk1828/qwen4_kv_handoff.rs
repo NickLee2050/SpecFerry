@@ -1,6 +1,6 @@
 //! Offline C512 check. Compare a four-row packed prefix with the actual M1 host cache.
 //! The next key/value pair is recorded, not computed. No RKNN3 device is opened.
-#[path = "../../../framework/devices/rk1828/rust/runtime/kv.rs"]
+#[path = "../../../framework/inference/kv.rs"]
 mod kv;
 
 use kv::AttentionCache;

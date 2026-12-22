@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["framework/devices/rk1828/rust"]
-members = ["cli", "framework/inference", "framework/supervision"]
+members = ["cli", "framework/inference", "framework/devices/rk1828", "framework/supervision"]
 default-members = ["cli", "framework/inference", "framework/supervision"]
 
 [workspace.dependencies]

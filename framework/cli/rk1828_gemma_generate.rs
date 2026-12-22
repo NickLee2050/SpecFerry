@@ -1,4 +1,4 @@
-#[path = "../models/gemma4/mod.rs"]
+#[path = "../models/gemma4/rk1828/mod.rs"]
 mod gemma4;
 
 fn main() -> std::process::ExitCode {

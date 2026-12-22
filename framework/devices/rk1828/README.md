@@ -2,11 +2,12 @@
 
 ## Reuse and model ownership
 
-The crate declares its library in `lib.rs` and its entry points in `cli/`.
+The crate declares its library in `lib.rs` and its entry points in `../../cli/`.
 The `text` module supports dense and expert decoders. The `dense` import and
 executable name remain available for existing callers.
 
-Use `runtime/` from board runners and offline probes. Keep checkpoint names,
+Use `runtime/` from board runners and offline probes. It re-exports the
+[shared inference crate](../../inference/lib.rs) and adds the RKNN3 package loader. Keep checkpoint names,
 dimensions, quantization and device placement in a model adapter.
 
 | Module | Contract |
@@ -24,7 +25,7 @@ It selects two inputs (bundle and history) and one joined output. Without
 the marker those models require six inputs and three outputs. Preserve the
 marker when staging a grouped deployment. Wide MoE graphs remain on hold.
 
-For another family, add a sibling of `models/qwen4/`. Follow the split
+For another family, add a sibling of `../../models/qwen4/rk1828/`. Follow the split
 between `package` (topology and policy), `assets` (tables), `layers` (graph
 binding), `requests` (generation modes), and `serial` or `pipeline` (execution).
 For a new precision or parameter count, first verify its ports, dimensions and
@@ -42,7 +43,7 @@ Append `--skip-duplicates` only for independent greedy screening. Identical
 IDs with different caps are distinct. The planner reports the original
 one-based request numbers in `skipped_request` and `duplicate_of`. Do not
 deduplicate timing repeats or reset checks. See the
-[benchmark policy](../../../../docs/rk1828/performance/benchmark-turnaround.md).
+[benchmark policy](../../../docs/rk1828/performance/benchmark-turnaround.md).
 
 ## Qwen4-9B-A3B inputs
 
@@ -52,7 +53,7 @@ Use literal tabs and keep the 40 layer records, per-layer embedding (PLE)
 record and output record. V1 fixes capacity at 128. V2 accepts 128, 512,
 1024 or 2048. All ten attention graphs and both rotary position embedding
 (RoPE) tables must match that capacity. Check the
-[qualified placements](../../../../docs/rk1828/models/whole-model-coverage.md#c512-to-c2048)
+[qualified placements](../../../docs/rk1828/models/whole-model-coverage.md#c512-to-c2048)
 separately from manifest support.
 
 For a repeated single prompt, `--trace-request 2 DIR` samples the middle
@@ -108,12 +109,12 @@ When pooling, use different request numbers for distinct prompts of equal length
 These numbers separate ID checks only. Timing statistics still pool samples
 of equal input length. For a per-request comparison, separate logs by prompt
 IDs, cap, capacity and execution policy before invoking the report. The
-[release ledger](../../../../docs/rk1828/performance/context-scaling.md#release-coverage)
+[release ledger](../../../docs/rk1828/performance/context-scaling.md#release-coverage)
 keeps those cases separate and uses medians of per-request rates.
 
 The report uses the standard library alone. On a host without the board SDK,
 build it directly from this directory with
-`rustc --edition 2021 cli/length_report.rs -o "$build/specferry_rk1828_length_report"`.
+`rustc --edition 2021 ../../cli/rk1828_length_report.rs -o "$build/specferry_rk1828_length_report"`.
 
 ## Attention checks and memory estimate
 
@@ -133,7 +134,7 @@ Inputs, outputs and mask together require `18464*C - 16384` bytes per layer.
 RoPE adds `256*C` bytes once. With 1259.5 MiB for embeddings and 63.75 MiB for
 DeltaNet state, these host buffers total 1345.66 MiB at C128 and 1413.38 MiB
 at C512. Applying the 67.71 MiB increase to the [historical one-worker-per-card
-M1 peak](../../../../docs/rk1828/experiments/qwen4-pipeline-results.md) of 1370.4 MiB gives
+M1 peak](../../../docs/rk1828/experiments/qwen4-pipeline-results.md) of 1370.4 MiB gives
 roughly 1438 MiB under that same schedule. Measure process peak RSS for the
 selected worker count. Port sizes alone cannot establish card DDR peak, SDK
 workspace or allocator requirements.

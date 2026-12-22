@@ -7,25 +7,38 @@ fn affected(change: &str, row: &Value) -> bool {
   let model = row["model"].as_str().unwrap_or_default();
   let session = row["backend"] == "Session";
   match change {
-    "framework/devices/rk1828/graph.cpp" | "framework/devices/rk1828/graph.hpp" => !session,
-    "framework/devices/rk1828/graph_c_api.cpp" | "framework/devices/rk1828/graph_c_api.h" => {
-      !session && model != "Qwen3.5-0.8B"
+    "framework/devices/rk1828/graph.cpp"
+    | "framework/devices/rk1828/graph.hpp"
+    | "framework/devices/rk1828/graph/graph.cpp"
+    | "framework/devices/rk1828/graph/graph.hpp" => !session,
+    p if p.starts_with("framework/devices/rk1828/session")
+      || p.starts_with("framework/devices/rk1828/rust/session/")
+      || p.ends_with("_session.rs")
+      || p.ends_with("/rk1828/session.rs") =>
+    {
+      session
     }
-    "framework/devices/rk1828/session.cpp" | "framework/devices/rk1828/session.hpp" => session,
     "framework/cli/rk1828_gemma_session.cpp" | "framework/models/gemma4/rk1828/session.cpp" => {
       session && model.starts_with("Gemma")
     }
-    "framework/devices/rk1828/rust/cli/qwen4_generate.rs" => {
-      !session && model.starts_with("Qwen4-")
-    }
-    // The native DeltaNet bridge has callers in more than one model family.
-    p if p.starts_with("framework/models/qwen4/rk1828/delta_m1") => {
+    // The DeltaNet implementation has callers in more than one model family.
+    p if p.starts_with("framework/models/qwen4/rk1828/delta_m1")
+      || p.starts_with("framework/models/qwen4/rk1828/ops/delta")
+      || p.starts_with("framework/devices/rk1828/rust/models/qwen4/ops/delta") =>
+    {
       !session && (model.starts_with("Qwen4-") || model == "Qwen3.5-9B")
     }
-    p if p.starts_with("framework/devices/rk1828/rust/models/qwen4/") => {
+    p if p.starts_with("framework/devices/rk1828/rust/models/qwen4/")
+      || p.starts_with("framework/models/qwen4/rk1828/")
+      || p == "framework/cli/rk1828_qwen4_generate.rs" =>
+    {
       !session && model.starts_with("Qwen4-")
     }
-    p if p.starts_with("framework/devices/rk1828/rust/") => !session && model != "Qwen3.5-0.8B",
+    p if p.starts_with("framework/devices/rk1828/graph")
+      || p.starts_with("framework/models/text/rk1828/") =>
+    {
+      !session && model != "Qwen3.5-0.8B"
+    }
     p if p.starts_with("deployment:") => {
       p == format!(
         "deployment:{model}:{}:{}",
@@ -40,7 +53,7 @@ fn affected(change: &str, row: &Value) -> bool {
 fn reporting(path: &str) -> bool {
   matches!(
     path,
-    "tools/benchmark/rk1828_coverage.py" | "docs/rk1828/performance/context-scaling.md"
+    "cli/bench/merge.rs" | "cli/bench/merge/cell.rs" | "docs/rk1828/performance/context-scaling.md"
   )
 }
 
@@ -101,6 +114,8 @@ mod tests {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     for (change, n) in [
       ("framework/devices/rk1828/graph.cpp", 122),
+      ("framework/devices/rk1828/graph/graph.cpp", 122),
+      ("framework/models/qwen4/rk1828/requests.rs", 21),
       ("framework/devices/rk1828/rust/models/qwen4/requests.rs", 21),
       ("deployment:Gemma4-E4B:SpecFerry:W8A16", 7),
       ("unknown", 150),

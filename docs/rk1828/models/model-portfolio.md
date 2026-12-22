@@ -366,7 +366,7 @@ The RK3588 reads embedding rows, updates FP32 recurrent states, packs KV
 and selects the highest score over the four vocabulary slices.
 
 Use `specferry_rk1828_dense_generate PACKAGE IDS 72 3 --greedy --compare-pipeline`
-for the invitation comparison. The [runner](../../../framework/devices/rk1828/rust/models/text/runner.rs)
+for the invitation comparison. The [runner](../../../framework/models/text/rk1828/runner.rs)
 uses the decoder and chat stop IDs 248044 and 248046. A single deployment
 keeps placement, graph widths and worker count constant. After a full-write
 warm-up, reverse the five schedules on the second of three passes. Each
@@ -377,7 +377,7 @@ host state and output IDs against the warm-up outside request timing.
   keeps this order and sends only one new KV stripe after initialization.
 - Threaded adds the existing four-thread DeltaNet routine to Ranged for
   both phases. The SiLU output gate stays specific to Qwen3.5.
-- The [pipeline](../../../framework/devices/rk1828/rust/models/text/model/pipeline.rs)
+- The [pipeline](../../../framework/models/text/rk1828/model/pipeline.rs)
   overlaps consecutive prompt rows across four ordered workers, one per
   card. Each owns its own graphs and history. PipelineDelta additionally
   shares one four-thread team during Decode. All schedules wait for the
@@ -430,7 +430,7 @@ checkpoint has 34 graphs and no per-layer embeddings. Both run sequentially
 across four cards. Embedding row reads, model execution, KV updates, host
 transfers and greedy selection are timed. The full embedding files stay on disk.
 
-The [runner](../../../framework/devices/rk1828/rust/models/text/runner.rs) accepts
+The [runner](../../../framework/models/text/rk1828/runner.rs) accepts
 `PACKAGE IDS 72 3 --greedy` for three independent invitations. Add
 `--ranged-kv` to initialize every graph's full history at position zero
 and update a single row thereafter. At position p, a producing layer needs
@@ -953,11 +953,11 @@ steady-state gap. Removing that one transition alone cannot close it.
 The fpga02 build at `~/models/SpecFerry/work/resident-1435/session`
 contains the isolated environment instructions and converter entry points
 in `README.md`. ONNX export took 1445.6 s, then the two parallel builds
-took 1485.8 and 1330.6 s. From `c1024-first`, stage with the repository
-on the Python path on the same filesystem:
+took 1485.8 and 1330.6 s. From `c1024-first`, stage with
+the SpecFerry CLI:
 
 ```sh
-python -m tools.deploy.pack.rk1828_gemma_session onnx/gemma-4-12b-it.embed.bin \
+specferry deploy gemma onnx/gemma-4-12b-it.embed.bin \
     stage0/gemma-4-12b-it_seg0.rknn stage1/gemma-4-12b-it_seg1.rknn NEW
 ```
 
@@ -1180,7 +1180,7 @@ Local evidence under `.cache/rk1828/portfolio-IXnbnS6P/`:
 The [layer exporter](../../../tools/deploy/export/rk1828/dense.py) and
 [input and output exporter](../../../tools/deploy/export/rk1828/dense_io.py)
 use static single-token graphs for both prompt and generation. The
-[Rust model](../../../framework/devices/rk1828/rust/models/text/model.rs) consumes
+[Rust model](../../../framework/models/text/rk1828/model.rs) consumes
 preplaced graphs and a caller-supplied greedy policy. It reads BF16 embedding
 rows on demand. Keep graph placement and device access under the board controller.
 
@@ -1224,9 +1224,9 @@ do not establish W4 output quality, complete generation or device timing.
 
 Keep one implementation of each mechanism where two adapters have the
 same contract. Avoid copying a runner when a new package changes only
-capacity, precision or placement. The [text profile](../../../framework/devices/rk1828/rust/models/text/profile.rs)
+capacity, precision or placement. The [text profile](../../../framework/models/text/rk1828/profile.rs)
 validates the model, capacity, precision and supported schedules for the
-Gemma and Qwen3.5-9B runners. The [prompt planner](../../../framework/devices/rk1828/rust/runtime/prefill.rs)
+Gemma and Qwen3.5-9B runners. The [prompt planner](../../../framework/inference/prefill.rs)
 tracks the first real M1 position so history is refreshed once even if
 the switch occurs before Decode. The [placement helpers](../../../tools/deploy/export/rk1828/common/placement.py)
 charge compiler-reported memory to the actual card and core.
@@ -1234,8 +1234,8 @@ charge compiler-reported memory to the actual card and core.
 | Shared mechanism | Adapter supplies | Regression check |
 | --- | --- | --- |
 | [Export helpers](../../../tools/deploy/export/rk1828/common) and graph budgeting | Decoder/head precision, quantization group, tensor shapes, valid widths and core constraints | Compare actual compiler plans and declared layouts before loading |
-| [Runtime](../../../framework/devices/rk1828/rust/runtime) and [graph bindings](../../../framework/devices/rk1828/rust/graph.rs) | Named ports, KV owner and reader map, position rules, recurrent state and gate | Initialize once per graph switch, update only valid positions, test reset |
-| [Row execution](../../../framework/devices/rk1828/rust/models/text/model/gemma.rs) and scheduling | Admissible row counts, causal mask, padding rules, stage dependencies | Compare padded and short tails, live state, first Decode and request wall time |
+| [Runtime](../../../framework/devices/rk1828/runtime) and [graph bindings](../../../framework/devices/rk1828/graph.rs) | Named ports, KV owner and reader map, position rules, recurrent state and gate | Initialize once per graph switch, update only valid positions, test reset |
+| [Row execution](../../../framework/models/text/rk1828/model/gemma.rs) and scheduling | Admissible row counts, causal mask, padding rules, stage dependencies | Compare padded and short tails, live state, first Decode and request wall time |
 | Generation, scoring and reporting | Embedding, PLE, routing, output transforms, native template and stop IDs | Greedy IDs on fixed history, free answers, EOS or cap, memory and both rates |
 
 For example, the runtime can track which graph has current history.

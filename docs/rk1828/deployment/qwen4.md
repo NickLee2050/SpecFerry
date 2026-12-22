@@ -20,19 +20,21 @@ and the [selective Prefill experiment](../experiments/qwen4-phase-handoff.md#liv
 Keep the [original pipeline](../experiments/qwen4-pipeline-results.md#reproduction) as a control.
 Check [device holds](inference-roadmap.md#before-any-future-board-work) before any run.
 For C512 packages, independent prompts, stopping and timing, use the
-[context study](../performance/context-scaling.md) and [runner contracts](../../../framework/devices/rk1828/rust/README.md).
+[context study](../performance/context-scaling.md) and [runner contracts](../../../framework/devices/rk1828/README.md).
 The [capacity estimates](../experiments/qwen4-capacity.md) cover other model sizes and precision choices.
 
 ## Board build
 
-Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.75 or later and the matching RKNN3
+Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.85 or later and the matching RKNN3
 runtime and headers. The board binary reads token IDs. Model conversion, tokenization
-and CPU reference generation happen separately. The Rust crate uses no external crates.
-The example assumes the locally archived RKNN3 1.2.0 headers and a system RKNN3 library.
+and CPU reference generation happen separately. Run `cargo fetch --locked` once before offline builds.
+For Qwen4 and Gemma Session comparisons, use [the CLI build](../../specferry.md#backend-parity-workflow)
+with `specferry build rk1828 --backend all`. The manual C++ bridge example below
+assumes the locally archived RKNN3 1.2.0 headers and a system RKNN3 library.
 If Cargo is outside `PATH`, add its toolchain directory first.
 
 ```bash
-build_dir="$PWD/build/rk1828-rust"
+build_dir="$PWD/build/checks/rk1828-bridge"
 cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSPECFERRY_TARGET=rk1828 -DSPECFERRY_BUILD_RK1828_RUST=ON \
   -DRKNN3_INCLUDE_DIR="$PWD/.cache/rk1828/sdk-1.2.0/include"
@@ -41,14 +43,40 @@ ctest --test-dir "$build_dir" --output-on-failure
 SPECFERRY_RK1828_BRIDGE_DIR="$build_dir/bin" \
   LD_LIBRARY_PATH="$build_dir/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   cargo test --offline --locked --lib --bin specferry_rk1828_qwen4_generate \
-  --manifest-path framework/devices/rk1828/rust/Cargo.toml --target-dir "$build_dir/cargo"
+  --manifest-path framework/devices/rk1828/Cargo.toml --target-dir "$build_dir/cargo"
 ```
 
-Keep `libspecferry_rk1828_bridge.so` next to each executable. The normal Rust
-build produces the generator. The [diagnostics](../../../framework/devices/rk1828/rust/probes)
+For the C++ backend keep `libspecferry_rk1828_bridge.so` next to each executable. The normal Rust
+build produces the generator. The [diagnostics](../../../framework/devices/rk1828/probes)
 have separate targets. Build one with `cmake --build "$build_dir" --target NAME`,
 or request `specferry_rk1828_rust` to build the generator, five probes and the offline length report.
 Each executable supports `--help` without opening a card.
+
+### Native Rust comparison
+
+Configure a separate build directory with `-DSPECFERRY_NATIVE_RKNN3=ON`.
+This enables Rust runners, direct RKNN3 graph and Session calls, and Rust
+DeltaNet. Install the bindgen CLI and libclang on the build host. Set
+`-DSPECFERRY_BINDGEN=/path/to/bindgen` and `LIBCLANG_PATH` if needed.
+Bindings are generated in Cargo's build directory from the selected headers.
+The generator and all three Session targets keep their executable names.
+The CLI defaults to Rust for the qualified Gemma4-12B W4 Session and Qwen4-9B-A3B
+W6 profiles. Keep explicit C++ controls for comparison. Raw CMake preserves
+its compatible defaults for other users.
+
+For an offline comparison, point `SPECFERRY_RK1828_BRIDGE_DIR` and
+`LD_LIBRARY_PATH` at the control build's library directory. Export
+`RKNN3_INCLUDE_DIR` and, if needed, `BINDGEN`. Run
+
+```sh
+cargo test --offline --locked --workspace --features native-sdk,delta-reference-test
+```
+
+The reference feature links the old bridge for a three-step comparison of
+DeltaNet outputs and recurrent state. Use `native-sdk,native-delta` instead
+to build without that bridge. Host tests do not validate on-device scheduling,
+callback ordering or throughput. Compare both builds with the same deployment,
+token IDs, precision and supervision before extending native defaults.
 
 | Target | Purpose |
 | --- | --- |
@@ -175,7 +203,7 @@ The canonical indices, checkpoint buffers and expected BF16 embedding vectors ar
 ## Runtime and package scope
 
 The Rust generator owns placement, request state, embedding lookup, n-gram history,
-sampling and handoffs. The [C++ bridge](../../../framework/devices/rk1828/graph_c_api.h) exposes
+sampling and handoffs. The [C++ bridge](../../../framework/devices/rk1828/graph/graph_c_api.h) exposes
 bound ports and synchronous graph operations. The host updates sensitive convolution
 and DeltaNet states in FP32. Python on the development host handles checkpoint
 export, the vendor compiler, package assembly and the independent CPU reference.
@@ -352,7 +380,7 @@ layer 9 stays on core 4. The output head runs after the last prompt row
 has reached the final worker. All three splits keep the same layer-to-card
 assignment, graph set and precision.
 
-The [placement module](../../../framework/devices/rk1828/rust/models/qwen4/placement.rs)
+The [placement module](../../../framework/models/qwen4/rk1828/placement.rs)
 maps each decoder layer to a core and splits the card's range into stages.
 The core grouping follows the worker count. For placement controls, use
 `--core-groups 2` with one worker, or `--core-groups 4` with two workers.
@@ -694,7 +722,7 @@ cmake --build build/rk1828-rust --target specferry_rk1828_projection
 build/rk1828-rust/bin/specferry_rk1828_projection DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin
 ```
 
-Keep `libspecferry_rk1828_bridge.so` beside the executable. `MODEL_DIR` contains the
+For the C++ backend keep `libspecferry_rk1828_bridge.so` beside the executable. `MODEL_DIR` contains the
 archived FP16 gate projection's `model.rknn` and `model.weight`. The input fixture contains
 16 packed FP16 rows of width 1024. The runner prebinds the `hidden` input and `gate` output,
 warms up while collecting all 16 output rows, and then reports eight timed collections.

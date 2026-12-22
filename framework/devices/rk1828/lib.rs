@@ -1,10 +1,15 @@
+#[cfg(any(
+  not(feature = "native-sdk"),
+  not(feature = "native-delta"),
+  all(test, feature = "delta-reference-test")
+))]
 mod bridge;
-mod fp16;
+use specferry_inference::fp16;
 pub mod graph;
-#[path = "models/qwen4/ops/mod.rs"]
+#[path = "../../models/qwen4/rk1828/ops/mod.rs"]
 pub mod qwen4_ops;
 pub mod runtime;
-#[path = "models/text/mod.rs"]
+#[path = "../../models/text/rk1828/mod.rs"]
 pub mod text;
 pub mod timing;
 
@@ -18,3 +23,17 @@ pub use qwen4_ops::{
 };
 pub use runtime::kv as qwen4_attention;
 pub use text as dense;
+
+#[cfg(feature = "native-sdk")]
+pub mod sdk {
+  #![allow(
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    dead_code
+  )]
+  include!(concat!(env!("OUT_DIR"), "/sdk.rs"));
+}
+
+#[cfg(feature = "native-sdk")]
+pub mod session;
