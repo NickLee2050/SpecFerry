@@ -9,12 +9,33 @@ marker or execute an archived script. Only an explicit schedule with a superviso
 
 ## Build and try
 
-From the repository root with Rust 1.85 or newer, run the following commands.
-The initial build needs registry access unless the locked dependencies are cached.
+From the repository root with Rust 1.85 or newer on PATH, build the CLI first.
+Only the initial build needs registry access if the locked dependencies are missing.
+Local settings, device SDKs and model files are optional for offline queries.
 
 ```sh
-cargo build --locked --manifest-path cli/Cargo.toml
-export PATH="$PWD/build/cargo/debug:$PATH"
+cargo build --locked -p specferry
+build/cargo/debug/specferry list --compact
+```
+
+### Shells, editors and Codex
+
+- **Bash or Zsh**. In a trusted checkout, load the host settings once per terminal
+  with `source <(build/cargo/debug/specferry env --shell)`. This puts the local
+  CLI and configured Rust tools on PATH. Repeat activation keeps one copy of each.
+  Use `exec` for target SDKs to keep their variables out of unrelated builds.
+- **VS Code on Linux**. Open the repository folder. New integrated terminals
+  include the debug CLI on PATH. Run **SpecFerry: bootstrap CLI** once with
+  system Cargo. **SpecFerry: build CLI** and **SpecFerry: test host** then use
+  the checkout's host settings. To use a custom Rust toolchain directly in the
+  terminal, load the shell settings above.
+- **Codex and other noninteractive shells**. Invoke the checkout binary directly
+  in each command, e.g. `build/cargo/debug/specferry exec host -- cargo --version`.
+  This works without a login profile. It affects only the launched process tree.
+
+After activation, try the following commands.
+
+```sh
 specferry --help
 specferry results --model Qwen3.5-0.8B --precision w6 --compact
 specferry compare --model Qwen3.5-0.8B --backend specferry,session --precision w6 --input 64
@@ -24,8 +45,77 @@ specferry results --platform np101 --location tests/fixtures/specferry/ep --json
 cargo test --locked --manifest-path cli/Cargo.toml
 ```
 
-The independent crate in [cli/](../cli/) builds a single executable. The existing
+The workspace member in [cli/](../cli/) builds a single executable. The existing
 [framework entry points](../framework/cli/) still run inference.
+
+Use `specferry doctor --layout` to inspect the [output directories](workspace.md)
+without SDK discovery or cleanup. Review the reported paths before moving files.
+
+## Discover commands
+
+Run `specferry` without arguments for a short offline guide, including outside a checkout.
+Browse `specferry list --compact` (all commands unless limited), drill down with
+`specferry list bench` and inspect options with `specferry bench schedule --help`.
+Use `list targets`, `list profiles --target rk1828` and `list experiments` for
+built-in choices. These lists describe supported interfaces. Use `doctor` to check
+local prerequisites. The separate `experiments` command reads historical evidence.
+Scripts can request `--json`.
+
+The [command reference](cli/reference.md) and Linux manual use the same command tree.
+After building the current CLI, update the reference and install the local manual with
+
+```sh
+specferry list --format markdown > docs/cli/reference.md
+mkdir -p build/man "$HOME/.local/share/man/man1"
+specferry list --format man > build/man/specferry.1
+install -m 644 build/man/specferry.1 "$HOME/.local/share/man/man1/"
+man specferry
+```
+
+## Offline workflow
+
+The root Cargo workspace shares one lockfile. `cargo test --locked` runs the CLI,
+shared inference and Linux process guard tests without a vendor SDK. See the
+[RKNN3 build](rk1828/deployment/qwen4.md#board-build) for the optional device crate.
+
+```sh
+specferry bench summarize --location measured.0.json --platform np101 --json
+specferry bench budget --location observations.json --deployment exact-key --cap 64
+specferry validate reference.f16 result.f16 --dtype f16 --elements 4096 --atol 0.001
+specferry deploy verify package
+specferry deploy stage package new-copy
+```
+
+- `summarize` accepts measured JSON or a directory of `measured.*.json` records.
+  Use `post_first_tokens_per_second` for Decode across requests. The legacy
+  interval rate excludes gaps between recorded steps.
+- `budget` takes an array of reviewed, untraced observations with `deployment`,
+  `source`, `generated`, `first_seconds` and `total_seconds`. It estimates
+  (cap − 1) / (1.25 × fastest shorter Decode rate) for the exact deployment.
+  The default 60 s screen cannot authorize a run. Use `bench merge` for
+  [released queues](rk1828/performance/context-scaling.md).
+- `validate` compares flat little-endian tensors in bounded blocks. Use
+  `--bitwise` for exact encodings or set tolerances relative to the first file.
+  Size errors, nonfinite values and tolerance violations fail the command.
+  The caller must supply the correct layout.
+- `deploy gemma EMBEDDING FRONT TAIL OUTPUT [--capacity 2048]` builds a local
+  Gemma4-12B package (default C1024). `stage` copies a complete directory to
+  a new location, verifies the copy and publishes it without replacement.
+  Both require free space for a full copy. Use a trusted, immutable source tree
+  and a private destination parent. `verify` checks file inventory and hashes
+  against SHA256SUMS or an NP101 SoC bundle.json using Linux sha256sum.
+  This checks package contents only. SDK identity, deployment records, executable
+  policy, memory admission and board recovery remain the platform adapter's job.
+  Run before adding deployment metadata. Explicit file operands use the working directory.
+
+## Linux process supervision
+
+Build with `-DSPECFERRY_RUST_SUPERVISOR=ON` to select the Rust process guard
+for a native host build. It retains the readiness pipe, independent deadlines,
+stop channel, process group cleanup and child evidence. The platform policy owner
+must supply those channels and check release. Keep the C++ guard for SoC bundles.
+The RK1828 `bench schedule --supervisor` argument still requires the complete
+board policy adapter. Never pass this lower-level process guard there.
 
 ## Locations and output
 
@@ -143,7 +233,7 @@ output quality or clears a recovery hold.
 ## Estimate benchmark work
 
 ```sh
-specferry bench impact --change framework/devices/rk1828/graph.cpp --compact
+specferry bench impact --change framework/devices/rk1828/graph/graph.cpp --compact
 specferry bench plan --location .cache/rk1828/grouped-recovery-1221 \
   --prefix sess-u4-expanded- --max-group 3 --budget 900 --compact
 ```
@@ -222,3 +312,113 @@ error, malformed generation, identity change or comparison mismatch stops
 the queue. Preserve partial logs. Only `accepted.json` paired with a final
 `done` event qualifies a group. See `evidence/summary.json` for supervisor
 wall times by arm and the independent/grouped ratio excluding seeds.
+
+## Build environments and offline tests
+
+Run `specferry doctor rk1828` to check local paths and architecture, then
+`specferry env rk1828` to see the child settings. Neither probes hardware.
+`specferry exec host -- cargo --version` runs a trusted local utility in the
+checkout with these settings. Device commands still require supervision.
+
+For nonstandard installations, copy the tracked
+[example](../.specferry/local.example.toml) once and uncomment the paths you need.
+Git ignores the private copy and all other files in that directory.
+
+```sh
+test -e .specferry/local.toml || cp .specferry/local.example.toml .specferry/local.toml
+```
+
+Relative paths resolve
+from the checkout. Only `cargo_home` and `rust_bin` inherit from host.
+An explicit `--set key=path` overrides the selected section. Omit optional paths
+to use tool discovery or system defaults. If you change Cargo's cache directory,
+run `build/cargo/debug/specferry exec host -- cargo fetch --locked` once before
+offline builds. Check each target separately with `specferry doctor TARGET`.
+
+`specferry build rk1828 --backend all` isolates the two validated Release targets
+in `build/rk1828/{cpp,rust}/release`. The default selects Rust. A C++ control
+keeps the Rust Qwen4 generator linked to the old bridge. Debug uses a distinct
+directory. CMake records toolchain details in CMakeCache.txt alongside build.json.
+Preview EP and SoC separately with `specferry build np101-ep --dry-run` and
+`specferry build np101-soc --dry-run`. Use `specferry test --offline` for host
+tests or add a target. SoC test execution is excluded on the cross-build host.
+
+## Remote model packages
+
+`specferry remote doctor` checks space and basic tools on fpga03. Preview any
+remote operation with `--dry-run`. No automatic failover occurs. Use a trusted
+Bash exporter that resolves its own compiler and verifies imports in the worker
+environment. It receives `SPECFERRY_MODELS` pointing to persistent sources and
+must produce `package/SHA256SUMS` plus exactly the listed regular files in a
+private scratch directory. Run the compiler in a sibling directory so that
+SDK reports and temporary files stay outside the package. Publication rejects
+unlisted files and links before the transfer begins.
+
+```sh
+specferry remote compile example export.sh --scratch-mib 2048 --package-mib 1024 --dry-run
+specferry remote fetch example /path/to/new-copy --dry-run
+```
+
+Supply actual peak budgets including extraction. Commands are synchronous. Use
+an independent supervised background job for long exports. Inspect logs under
+`~/models/SpecFerry/jobs` on failure. Completed packages are published under
+`~/models/SpecFerry/packages` after verification. Repeat fetch after interruption
+to reuse `.cache/transfers/<name>`. Reserve capacity for this cache and the
+verified final copy. Fetch does not authorize the package to run on a device.
+
+## Change a running queue
+
+Use the printed run directory and an exact job ID from `specferry status`.
+Only controllers started with support for queue edits accept these commands.
+
+```sh
+specferry status --location "$run"
+specferry bench reorder --location "$run" --next grouped-0004
+specferry bench trim --location "$parity_run" --after gemma-rk
+```
+
+`reorder` selects the next pending job. Later requests replace that choice
+until the controller takes the job. All other jobs keep their order. A
+scheduled group stays intact. Jobs cannot cross a seed or move between
+independent and grouped phases. For `rust-parity`, use the parent directory
+and profile job IDs such as `qwen-control`. Each C++ arm precedes its Rust arm.
+The supervisor still enforces the original budgets and release requirements.
+
+`trim` currently retains both Gemma arms and skips both Qwen arms. Both Qwen
+jobs must still be pending with no priority request for either. It leaves
+the original plan and all files intact. An accepted edit is a request.
+Check `status` for execution and `bench report` for results. A trimmed report
+compares only the retained pair. The original pause-based controller recorded
+an operator stop as a hold. Its raw reason remains visible in `original_stop`.
+
+## Backend parity workflow
+
+`specferry bench run rust-parity` previews four serial arms. Use `--dry-run` to
+make preview explicit. A blank missing column means local supervisor and input
+files exist. It cannot establish device health. Build the release pair first
+with `specferry build rk1828 --backend all`. The default RK build selects Rust
+for these entries. Gemma compares two Session adapters. Qwen compares the
+C++ bridge and Rust SDK calls in the same Rust generator.
+
+Configure the `[benchmark]` section from the [example](../.specferry/local.example.toml)
+in a trusted checkout's private `.specferry/local.toml`. Device supervisors and
+recovery policies are machine-specific and excluded from version control.
+
+Supply one 64-ID line per profile in `gemma12-w4.ids` and `qwen4-w6.ids`.
+Each adapter implements the [board supervisor interface](#board-supervisor-interface).
+The parent owns the board lock across all jobs. Adapters must honor that lock,
+verify the actual runner and deployment, enforce the job deadline, and retain
+the node check and measured release logs in `monitor/results/{nodes,measured}`
+under each job. See [release checks](../cli/platform/rk1828/release.rs).
+A missing record, a changed deployment within an arm or a mismatch stops the run.
+
+After admission, `specferry bench run rust-parity --background` submits an independent
+user systemd unit. New runs live under `.cache/rk1828/parity-<id>/`.
+Use the printed directory with `status`, `logs` and
+`bench report` via `--location`. The total reservation is a ceiling, not an ETA.
+Each arm measures a six-token seed in isolation before grouping two 16-token
+caps with a reset. Seed costs remain in the child queue evidence. The report
+covers only the repeated requests. It compares IDs and stop conditions and
+reports sampled host RSS separately from device release. A successful service
+launch or missing terminal event cannot certify completion. Preserve partial
+runs for investigation. Never restart a prior controller.

@@ -7,6 +7,18 @@ fn main() -> ExitCode {
     return specferry::discovery::print_page(specferry::discovery::homepage());
   }
   let mut cli = Cli::parse();
+  if let Command::Env(args) = &cli.command {
+    if args.shell {
+      let root = specferry::common::locate(cli.options.location.as_deref());
+      return match root.and_then(|root| args.exports(&root)) {
+        Ok(exports) => specferry::discovery::print_page(exports),
+        Err(e) => {
+          eprintln!("error: {e}");
+          ExitCode::FAILURE
+        }
+      };
+    }
+  }
   if let Command::List(args) = &cli.command {
     // Compact discovery must not hide commands beyond the default ten-row query limit.
     cli.options.limit.get_or_insert(std::num::NonZeroUsize::MAX);

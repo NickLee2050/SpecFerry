@@ -6,4 +6,5 @@ __pycache__/
 /.ruff_cache
 /.agents/
 /.codex/
-/.specferry/
+/.specferry/*
+!/.specferry/local.example.toml

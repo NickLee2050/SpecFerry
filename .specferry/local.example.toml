@@ -1,0 +1,29 @@
+# Optional. Copy to local.toml and uncomment only settings for this machine.
+# Relative paths start at the checkout root. The CLI works without this file.
+
+[host]
+# rust_bin = "/opt/rust/bin"
+# cargo_home = ".cache/specferry/cargo"
+
+[rk1828]
+# sdk_include = "/opt/rknn3/include"
+# sdk_lib = "/usr/lib/librknn3_api.so"
+# bindgen = "/usr/bin/bindgen"
+# libclang = "/opt/llvm/lib"
+
+[np101-ep]
+# sdk_include = "/usr/inc"
+# sdk_lib = "/usr/lib/ljmicro"
+
+[np101-soc]
+# toolchain = "/opt/riscv"
+# sdk_include = "/opt/snapshot/inc"
+# sdk_lib = "/opt/snapshot/lib"
+
+# Only configure trusted supervisors after reading docs/specferry.md.
+[benchmark]
+# fixtures = ".specferry/parity/fixtures"
+# gemma-control = ".specferry/parity/adapter-cpp"
+# gemma-rk = ".specferry/parity/adapter-rust"
+# qwen-control = ".specferry/parity/adapter-cpp"
+# qwen-rk = ".specferry/parity/adapter-rust"

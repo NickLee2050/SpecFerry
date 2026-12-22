@@ -49,6 +49,30 @@ pub struct TargetArgs {
 }
 
 #[derive(Args)]
+pub struct Env {
+  #[command(flatten)]
+  pub config: TargetArgs,
+  /// Print quoted Bash/Zsh exports for this shell only.
+  #[arg(long, conflicts_with_all = ["json", "compact", "verbose", "limit"])]
+  pub shell: bool,
+}
+
+impl Env {
+  pub fn exports(&self, root: &Path) -> Query<String> {
+    let mut output = String::new();
+    for (key, path) in self.config.resolve(root)?.vars {
+      let value = path.to_str().ok_or_else(|| format!("Non-UTF-8 {key}"))?;
+      if value.chars().any(char::is_control) {
+        return Err(format!("Control character in {key}"));
+      }
+      let quoted = shlex::try_quote(value).map_err(|e| e.to_string())?;
+      output.push_str(&format!("export {key}={quoted}\n"));
+    }
+    Ok(output)
+  }
+}
+
+#[derive(Args)]
 pub struct Doctor {
   #[command(flatten)]
   config: TargetArgs,

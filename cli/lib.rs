@@ -37,7 +37,7 @@ pub enum Command {
   /// Inspect the workspace layout or diagnose local toolchain and SDK configuration.
   Doctor(config::Doctor),
   /// Show resolved child environment settings.
-  Env(config::TargetArgs),
+  Env(config::Env),
   /// Run an explicit command with the selected environment.
   Exec(config::Exec),
   /// Build isolated target artifacts.
@@ -80,7 +80,7 @@ impl Cli {
         Ok(Report::new(&[]))
       }
       Command::Doctor(d) => d.doctor(&path()?),
-      Command::Env(d) => d.env(&path()?),
+      Command::Env(d) => d.config.env(&path()?),
       Command::Exec(d) => d.run(&path()?),
       Command::Build(d) => d.run(&path()?),
       Command::Test(d) => d.run(&path()?),

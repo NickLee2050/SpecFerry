@@ -71,6 +71,36 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn shell_settings_are_optional_and_quote_local_paths() {
+  let tree = Scratch::new("shell");
+  tree.write("CMakeLists.txt", "");
+  tree.write("tools/benchmark/fixture", "");
+  let defaults = query(&tree.0, &["env"], 0);
+  tree.write(
+    ".specferry/local.toml",
+    include_str!("../../../.specferry/local.example.toml"),
+  );
+  assert_eq!(defaults, query(&tree.0, &["env"], 0));
+  let value = "rust's $(exit 1) $HOME";
+  let exports = Command::new(env!("CARGO_BIN_EXE_specferry"))
+    .current_dir(&tree.0)
+    .args(["env", "--shell", "--set", &format!("cargo_home={value}")])
+    .output()
+    .unwrap();
+  assert!(exports.status.success());
+  let script = String::from_utf8(exports.stdout).unwrap();
+  let status = Command::new("sh")
+    .arg("-c")
+    .arg(format!("{script}test \"$CARGO_HOME\" = \"$1\""))
+    .arg("sh")
+    .arg(tree.0.join(value))
+    .status()
+    .unwrap();
+  assert!(status.success());
+  query(&tree.0, &["env", "--shell"], 2);
+}
+
+#[test]
 fn layout_reports_loose_files_without_scanning_evidence() {
   let tree = Scratch::new("layout");
   tree.write("CMakeLists.txt", "");

@@ -95,6 +95,9 @@ Options:
       --set <KEY=PATH>
           Override one local path, e.g. --set sdk_include=/opt/rknn/include
 
+      --shell
+          Print quoted Bash/Zsh exports for this shell only
+
   -h, --help
           Print help
 ```

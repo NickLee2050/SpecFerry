@@ -1,4 +1,9 @@
 {
+  "terminal.integrated.env.linux": {
+    "PATH": "${workspaceFolder}/build/cargo/debug:${env:PATH}",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTEST_ADDOPTS": "-p no:cacheprovider"
+  },
   "python.defaultInterpreterPath": "${env:HOME}/miniconda3/envs/SpecFerry/bin/python",
   "python.languageServer": "Pylance",
   "python.analysis.extraPaths": [

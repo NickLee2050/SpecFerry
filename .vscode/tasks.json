@@ -1,0 +1,32 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "SpecFerry: bootstrap CLI",
+      "type": "process",
+      "command": "cargo",
+      "args": ["build", "--locked", "-p", "specferry"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "SpecFerry: build CLI",
+      "type": "process",
+      "command": "${workspaceFolder}/build/cargo/debug/specferry",
+      "args": ["exec", "host", "--", "cargo", "build", "--locked", "--offline", "-p", "specferry"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "SpecFerry: test host",
+      "type": "process",
+      "command": "${workspaceFolder}/build/cargo/debug/specferry",
+      "args": ["test", "host", "--offline"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "test",
+      "problemMatcher": []
+    }
+  ]
+}
