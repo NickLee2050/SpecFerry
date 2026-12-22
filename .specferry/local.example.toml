@@ -2,6 +2,7 @@
 # Relative paths start at the checkout root. The CLI works without this file.
 
 [host]
+# Pin only when PATH and versioned system packages should be overridden.
 # rust_bin = "/opt/rust/bin"
 # cargo_home = ".cache/specferry/cargo"
 

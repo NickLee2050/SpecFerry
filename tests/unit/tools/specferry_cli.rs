@@ -91,9 +91,12 @@ fn shell_settings_are_optional_and_quote_local_paths() {
   let script = String::from_utf8(exports.stdout).unwrap();
   let status = Command::new("sh")
     .arg("-c")
-    .arg(format!("{script}test \"$CARGO_HOME\" = \"$1\""))
+    .arg(format!(
+      r#"{script}test "$CARGO_HOME" = "$1" && test "${{PATH%%:*}}" = "$2""#
+    ))
     .arg("sh")
     .arg(tree.0.join(value))
+    .arg(&tree.0)
     .status()
     .unwrap();
   assert!(status.success());

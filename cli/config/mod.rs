@@ -1,5 +1,6 @@
 //! Resolve checkout-local build settings without mutating the caller's environment.
 mod layout;
+mod rust_tools;
 
 use crate::common::{repository, Query, Report};
 use clap::{Args, ValueEnum};
@@ -158,21 +159,39 @@ impl TargetArgs {
     };
     let mut vars = BTreeMap::new();
     let mut missing = Vec::new();
-    // Keep nested invocations on this CLI even if another checkout is on PATH.
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    // Keep the compiled CLI ahead of any other checkout on PATH.
     let mut dirs = Vec::new();
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
     if let Some(dir) = exe
       .parent()
       .filter(|p| p.starts_with(root.join("build/cargo")))
     {
       dirs.push(dir.to_path_buf());
     }
-    if let Some(rust) = path("rust_bin")? {
-      if !dirs.contains(&rust) {
+    dirs.push(root.to_path_buf());
+    let old = env::var_os("PATH");
+    let inherited_path = Path::new(old.as_deref().unwrap_or_default());
+    let mut rust = path("rust_bin")?;
+    if rust.is_none() && matches!(self.target, Host | Rk1828) {
+      rust = rust_tools::discover(inherited_path, Path::new("/usr/lib"));
+      if rust.is_none() {
+        missing.push(format!("rustc and cargo >= {}", rust_tools::MINIMUM));
+      }
+    }
+    if let Some(rust) = rust {
+      for name in ["rustc", "cargo"] {
+        if !rust.join(name).is_file() {
+          return Err(format!("Missing {name} in rust_bin {}", rust.display()));
+        }
+      }
+      // Do not move a system directory ahead of unrelated tools on PATH.
+      let already_selected = ["rustc", "cargo"]
+        .iter()
+        .all(|name| binary(inherited_path, name) == Some(rust.join(name)));
+      if !already_selected && !dirs.contains(&rust) {
         dirs.push(rust);
       }
     }
-    let old = env::var_os("PATH");
     let inherited = old
       .iter()
       .flat_map(env::split_paths)
@@ -180,10 +199,7 @@ impl TargetArgs {
     let search =
       env::join_paths(dirs.iter().cloned().chain(inherited)).map_err(|e| e.to_string())?;
     let search = PathBuf::from(search);
-    for tool in ["cmake", "ninja", "cargo", "rustc"] {
-      if matches!(self.target, Np101Soc | Np101Ep) && matches!(tool, "cargo" | "rustc") {
-        continue;
-      }
+    for tool in ["cmake", "ninja"] {
       if binary(&search, tool).is_none() {
         missing.push(tool.to_owned());
       }
