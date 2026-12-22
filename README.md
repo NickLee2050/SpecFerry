@@ -15,7 +15,8 @@ SpecFerry研究资源受限设备上的大模型推理，为后续推测执行�
 ### 快速开始
 
 离线查询只需Rust 1.85或更新版本。首次执行`cargo build --locked -p specferry`，
-再用`build/cargo/debug/specferry list`查看命令。标准安装无需本机配置。
+也可使用VS Code的`SpecFerry: first build`任务。VS Code新终端自动加载项目PATH，
+Codex按需配置。用`specferry list`查看命令，用`specferry build --cli`重新编译。
 自定义工具链或SDK可复制[配置样例](.specferry/local.example.toml)到
 `.specferry/local.toml`，参见[终端、VS Code和Codex用法](docs/specferry.md#shells-editors-and-codex)。
 
@@ -54,7 +55,10 @@ natural stopping, matched inputs and the limits of the cross-model comparison.
 ## Repository layout
 
 Use the [experiment CLI](docs/specferry.md) to inspect local records on either platform.
-Build with `cargo build --locked -p specferry` and run `build/cargo/debug/specferry list`.
+Build once with `cargo build --locked -p specferry` or the **SpecFerry: first build**
+task in VS Code. New VS Code terminals inherit the project PATH. Codex configures
+it [on demand](docs/specferry.md#shells-editors-and-codex).
+Use `specferry list` and rebuild with `specferry build --cli`.
 Copy the [optional example](.specferry/local.example.toml) to `.specferry/local.toml`
 for nonstandard toolchains or SDK paths.
 

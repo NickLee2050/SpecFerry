@@ -9,40 +9,67 @@ marker or execute an archived script. Only an explicit schedule with a superviso
 
 ## Build and try
 
-From the repository root with Rust 1.85 or newer on PATH, build the CLI first.
+From the repository root, build the CLI first with Rust 1.85 or newer.
 Only the initial build needs registry access if the locked dependencies are missing.
 Local settings, device SDKs and model files are optional for offline queries.
 
 ```sh
 cargo build --locked -p specferry
-build/cargo/debug/specferry list --compact
 ```
+
+If your distribution provides a versioned Cargo command, use it for this first build.
+Cargo reads the target directory from `.cargo/config.toml`. If you override it, pass
+`--target-dir build/cargo` so the CLI lands in the directory on the project PATH.
+For an existing checkout with a custom `[host].cargo_home`, use that cache as
+`CARGO_HOME` for the first build too. Subsequent builds use the
+[project settings](#build-environments-and-offline-tests) offline.
 
 ### Shells, editors and Codex
 
-- **Bash or Zsh**. In a trusted checkout, load the host settings once per terminal
-  with `source <(build/cargo/debug/specferry env --shell)`. This puts the local
-  CLI and configured Rust tools on PATH. Repeat activation keeps one copy of each.
-  Use `exec` for target SDKs to keep their variables out of unrelated builds.
-- **VS Code on Linux**. Open the repository folder. New integrated terminals
-  include the debug CLI on PATH. Run **SpecFerry: bootstrap CLI** once with
-  system Cargo. **SpecFerry: build CLI** and **SpecFerry: test host** then use
-  the checkout's host settings. To use a custom Rust toolchain directly in the
-  terminal, load the shell settings above.
-- **Codex and other noninteractive shells**. Invoke the checkout binary directly
-  in each command, e.g. `build/cargo/debug/specferry exec host -- cargo --version`.
-  This works without a login profile. It affects only the launched process tree.
+Use these settings only in a trusted checkout. They put the debug binary directory
+and project root on PATH. No shell startup files or global configuration are needed.
+
+- **VS Code on Linux**. Open a new integrated terminal in the workspace.
+  The checked-in settings and tasks use the same PATH. The **first build** task
+  accepts a Cargo executable. Subsequent tasks invoke `specferry` by name.
+- **Bash or Zsh**. For an ordinary terminal outside VS Code, run
+  `source <(build/cargo/debug/specferry env --shell)` once per shell.
+- **Codex**. [AGENTS.md](../AGENTS.md) requests setup on demand. In a trusted
+  checkout, the first development task that needs a missing or misdirected CLI
+  can prepare the local PATH. No per-session check or marker file is needed.
+
+#### Codex setup on demand
+
+1. Work from the checkout root. If `build/cargo/debug/specferry` is missing, build it
+   as described above. If it already works, skip compilation.
+2. Inspect the checkout's ignored `.codex/config.toml`. If access is restricted,
+   do not assume the file is missing. Never follow a configuration link outside
+   the checkout or replace unrelated settings.
+3. Set only `PATH` under `[shell_environment_policy.set]` when missing or stale.
+   Use a TOML string with literal absolute paths, starting with this checkout's
+   `build/cargo/debug` and root. Preserve the remaining absolute directories in
+   order, dropping duplicates and temporary `codex-path` and `codex-arg0*` entries.
+   Codex does not expand `$PATH` or workspace variables here. Keep custom settings
+   intact if a safe merge is unclear.
+4. A running session may still have its old PATH. For that process only, use
+   `PATH="$PWD/build/cargo/debug:$PWD:$PATH"` from the root. Do not rewrite a valid
+   file. In a fresh session, `command -v specferry` should resolve to this checkout's
+   debug binary. After moving the checkout, refresh stale paths as needed.
+
+#### Try the CLI
 
 After activation, try the following commands.
 
 ```sh
+specferry doctor host --compact
+specferry build --cli
+specferry test
 specferry --help
 specferry results --model Qwen3.5-0.8B --precision w6 --compact
 specferry compare --model Qwen3.5-0.8B --backend specferry,session --precision w6 --input 64
 specferry compare --model Qwen3.5-9B --precision w4,w6 --compact
 specferry results --platform np101 --location tests/fixtures/specferry/soc --json
 specferry results --platform np101 --location tests/fixtures/specferry/ep --json
-cargo test --locked --manifest-path cli/Cargo.toml
 ```
 
 The workspace member in [cli/](../cli/) builds a single executable. The existing
@@ -328,17 +355,25 @@ Git ignores the private copy and all other files in that directory.
 test -e .specferry/local.toml || cp .specferry/local.example.toml .specferry/local.toml
 ```
 
-Relative paths resolve
-from the checkout. Only `cargo_home` and `rust_bin` inherit from host.
+Relative paths resolve from the checkout. Only `cargo_home` and `rust_bin` inherit from host.
 An explicit `--set key=path` overrides the selected section. Omit optional paths
 to use tool discovery or system defaults. If you change Cargo's cache directory,
-run `build/cargo/debug/specferry exec host -- cargo fetch --locked` once before
+run `specferry exec host -- cargo fetch --locked` once before
 offline builds. Check each target separately with `specferry doctor TARGET`.
+
+For host and RK1828 commands, an explicit `rust_bin` pins a directory containing
+both Cargo and rustc. Without a pin the CLI checks paired tools on PATH in order,
+then checks `/usr/lib/rust-*/bin` from the highest numeric version down. Both
+tools must report at least the CLI's minimum Rust version for automatic selection.
+To see which compiler a build will use, run `specferry exec host -- rustc --version`.
+The CLI refreshes cached CMake tool paths when configuring host and RK1828 builds.
 
 `specferry build rk1828 --backend all` isolates the two validated Release targets
 in `build/rk1828/{cpp,rust}/release`. The default selects Rust. A C++ control
 keeps the Rust Qwen4 generator linked to the old bridge. Debug uses a distinct
-directory. CMake records toolchain details in CMakeCache.txt alongside build.json.
+directory. Build records use checkout-relative paths. CMake reads the selected
+SDK paths from the child environment and stores resolved paths in its local cache.
+Use `--dry-run` to preview steps or `--verbose` to inspect commands after a build.
 Preview EP and SoC separately with `specferry build np101-ep --dry-run` and
 `specferry build np101-soc --dry-run`. Use `specferry test --offline` for host
 tests or add a target. SoC test execution is excluded on the cross-build host.

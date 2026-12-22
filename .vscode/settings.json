@@ -1,6 +1,6 @@
 {
   "terminal.integrated.env.linux": {
-    "PATH": "${workspaceFolder}/build/cargo/debug:${env:PATH}",
+    "PATH": "${workspaceFolder}/build/cargo/debug:${workspaceFolder}:${env:PATH}",
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTEST_ADDOPTS": "-p no:cacheprovider"
   },
