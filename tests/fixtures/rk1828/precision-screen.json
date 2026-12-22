@@ -1,0 +1,22 @@
+[
+  {"id":"fact-room","prompt":"The demo moved from B506 to A312. Reply only with the current room.","answer":"A312"},
+  {"id":"fact-unit","prompt":"At 09:00 the lab read 19 C, at noon 21 C, and at 17:00 it read 18 C. What was the noon temperature? Reply with the integer alone.","answer":"21"},
+  {"id":"fact-pair","prompt":"North locker: teal, South locker: gold, West locker: red. List the South and North colors in that order, lowercase, separated by a comma and no spaces.","answer":"gold,teal"},
+  {"id":"fact-final","held_out":true,"prompt":"Shift log. The first shift inspected the cooling loop and left the label at DRAFT. The afternoon shift replaced the fan and changed the label to READY. Later a loose cable was found. The technician put the unit on HOLD. A separate spare unit is READY. What is the latest label for the original unit? Return the uppercase label alone.","answer":"HOLD"},
+  {"id":"math-sum","prompt":"Calculate 29 + 46. Return digits only.","answer":"75"},
+  {"id":"math-change","prompt":"There were 44 tickets. The team closed 13 and received 6 new ones. How many remain open? Reply with the number only.","answer":"37"},
+  {"id":"math-time","prompt":"A test starts at 13:47 and runs for 28 minutes. Return just the end time in 24-hour HH:MM format.","answer":"14:15"},
+  {"id":"math-groups","held_out":true,"prompt":"A lab has 6 trays of 8 sensors each. Keep 3 sensors for calibration. Divide the rest equally among 5 teams. Reply with just the number each team receives.","answer":"9"},
+  {"id":"format-uppercase","prompt":"Convert the string lab-4b to uppercase. Output only the result.","answer":"LAB-4B"},
+  {"id":"format-sort","prompt":"Sort these numbers numerically in increasing order: 12, 3, 8. Return only the numbers with commas and no spaces.","answer":"3,8,12"},
+  {"id":"format-initials","prompt":"Output only the three uppercase initials of the phrase Central Processing Unit.","answer":"CPU"},
+  {"id":"format-date","held_out":true,"prompt":"Convert 7 March 2025 to YYYY-MM-DD. Output nothing else.","answer":"2025-03-07"},
+  {"id":"unknown-name","prompt":"The memo says only that a battery failed. Who wrote it? If the memo gives no author, return UNKNOWN. Return just the answer.","answer":"UNKNOWN"},
+  {"id":"unknown-rating","prompt":"Use only this record: device P17, voltage 12 V, rating not specified. What is the current rating in amperes? Give just the number, or NA if missing.","answer":"NA"},
+  {"id":"unknown-status","prompt":"The only message reads: the analyst plans to check the drive tomorrow. Does the message confirm that the drive passed? Reply only YES or NO.","answer":"NO"},
+  {"id":"unknown-owner","held_out":true,"prompt":"The team registry assigns scanner A to Alex and scanner C to Pat. Lab staff moved scanner B next to scanner C at noon. According to this registry, who owns scanner B? Output only the name or UNKNOWN when unspecified.","answer":"UNKNOWN"},
+  {"id":"logic-threshold","prompt":"An alarm sounds only above 40 degrees. It is exactly 40 degrees. Output ON if the alarm sounds and OFF otherwise. Output nothing else.","answer":"OFF"},
+  {"id":"logic-order","prompt":"Uma arrives before Lee. Lee arrives before Tao. Who arrives last? Give only the name.","answer":"Tao"},
+  {"id":"logic-lookup","prompt":"Use this mapping: red means wait and green means go. The signal changed from green to red. Return only the current action in lowercase.","answer":"wait"},
+  {"id":"logic-filter","held_out":true,"prompt":"Select only an item that is both charged and available. A is charged but reserved, B is empty and available, C is charged and available, D is reserved and empty. Output only its single letter.","answer":"C"}
+]

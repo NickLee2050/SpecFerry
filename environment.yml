@@ -9,5 +9,10 @@ dependencies:
       - --extra-index-url https://download.pytorch.org/whl/cpu
       - clang-format==18.1.8
       - ruff==0.16.6
+      # Optional board compiler uses requirements-rk1828-converter.txt in a separate overlay.
       - -r requirements-reference.txt
       - -r requirements-download.txt
+
+variables:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTEST_ADDOPTS: "-p no:cacheprovider"

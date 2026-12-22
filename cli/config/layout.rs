@@ -1,0 +1,68 @@
+//! Inspect output locations without walking build trees, model packages or device records.
+use crate::common::{repository, Query, Report};
+use serde_json::json;
+use std::{fs, io::ErrorKind, path::Path};
+
+fn recognized(parent: &str, name: &str, kind: fs::FileType) -> bool {
+  if name == "README.md" && kind.is_file() {
+    return true;
+  }
+  match parent {
+    "build" => {
+      kind.is_dir() || name == "compile_commands.json" && (kind.is_file() || kind.is_symlink())
+    }
+    ".cache/work" => kind.is_dir() && matches!(name, "plans" | "handoffs" | "archive"),
+    ".cache" => {
+      kind.is_dir()
+        && matches!(
+          name,
+          "work"
+            | "reports"
+            | "recovery"
+            | "rk1828"
+            | "runs"
+            | "np101"
+            | "models"
+            | "deploy"
+            | "requests"
+            | "transfers"
+            | "specferry"
+            | "ruff"
+        )
+    }
+    _ => false,
+  }
+}
+
+pub(super) fn inspect(root: &Path) -> Query<Report> {
+  if !repository(root) {
+    return Err("Select a SpecFerry checkout with --location".into());
+  }
+  let mut report = Report::new(&["path", "reason"]);
+  for parent in ["build", ".cache", ".cache/work"] {
+    let dir = root.join(parent);
+    match dir.symlink_metadata() {
+      Err(e) if e.kind() == ErrorKind::NotFound => continue,
+      Err(e) => return Err(format!("{parent}: {e}")),
+      Ok(meta) if !meta.is_dir() => return Err(format!("Expected a real directory: {parent}")),
+      _ => {}
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+      let entry = entry.map_err(|e| e.to_string())?;
+      let name = entry.file_name();
+      let name = name.to_string_lossy();
+      let kind = entry.file_type().map_err(|e| e.to_string())?;
+      if !recognized(parent, &name, kind) {
+        report.rows.push(json!({
+          "path":format!("{parent}/{name}"),
+          "reason":if kind.is_symlink() {"link not followed"} else {"unexpected entry"}
+        }));
+      }
+    }
+  }
+  report
+    .rows
+    .sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+  report.summary = json!({"review":report.rows.len(),"read_only":true});
+  Ok(report)
+}

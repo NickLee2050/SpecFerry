@@ -1,6 +1,6 @@
 # Remaining work
 
-Updated: 2026-12-21. Validated behavior and performance belong in
+NP101 plan updated 2026-12-21. RK1828 OPT archived 2026-12-07. Validated NP101 results belong in
 [status](docs/np101-status.md); execution rules belong in the
 [recovery guide](docs/np101-recovery.md). Per-run incidents remain in the local diagnostic archive.
 This file records deliverables, dependencies and acceptance boundaries. Task IDs are planning
@@ -8,13 +8,374 @@ references, not code or artifact names.
 
 ✅ Complete within stated scope · 🟡 Partial · 🔜 Ready · 🧩 Dependency · 🌐 External · ⏸ Deferred
 
+## fpga02 memory and NP101 EP follow-up
+
+- ✅ Normal fpga02 scheduling resumed on December 18 with operator approval.
+  The CPU2 restriction applied to the overnight job only. After restart
+  (boot `71b1bcbc`) all four EDAC controllers started at zero. Retain
+  the earlier CPU1 B1 evidence for comparison if corrected errors recur.
+  On 2026-12-17 the corrected read counter rose from 188982 to 189181
+  during a node-1-bound checkpoint copy, then to 189959 after the stop.
+  The uncorrected count stayed zero. Inspect P2-B1 separately because its
+  firmware capacity was unknown. Preserve the failed copy and logs under
+  `~/models/SpecFerry/work/overnight-2318/evidence` and its sibling `sources`.
+- The fpga02 journal from September 7 through December 17 showed one close
+  NP101 endpoint (EP) coincidence. On September 30 at 12:18:03 CST, boot
+  `126a6572`, P2-B1 reported 235 corrected reads at monotonic 85240.8427 s.
+  The kernel could not handle page `0x7f7f471` at 85240.8653 s. The first
+  nearby EDMA timeout logged at 85240.9955 s. The times are reports, not
+  operation start times. No matching DMA page was established. Only three
+  of 38 boots with accelerator-related error matches also had memory
+  matches. None of the 15 boots with Oops or page-fault signatures had
+  such matches. The current P1-B1 errors occurred without EP testing.
+  At inspection `af:00.0` had no bound driver or bus mastering and the
+  upstream slot reported no hot-plug support. Check both B1 paths during
+  powered-off maintenance. Keep EP closed and preserve the SoC marker.
+
+## Retired RK1828 models
+
+Keep the [OPT-350M measurements](docs/archive/rk1828-opt-comparison.md) and
+[retired portfolio evidence](docs/rk1828/models/model-portfolio.md#retired-models).
+Preserve all fault markers and the independent NP101 implementation.
+
+## RK1828 model comparison
+
+The [baseline release](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist)
+is merged. All in-scope requests have released records. Keep every hold and
+all prior evidence. No further coverage sweep is scheduled.
+
+1. **Review the CLI and native runners.** Preserve the [selected requests](docs/rk1828/performance/context-scaling.md#release-coverage),
+   [feature matrix](docs/rk1828/models/model-portfolio.md#feature-transfer-review),
+   [quality warnings](docs/rk1828/models/model-portfolio.md#decoder-quality-screen)
+   and [capacity exclusions](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist).
+   Keep the December 20 ACK holds, numeric diagnostics and incident records.
+   - [x] Build the RK1828 Release pair and check CLI output against retained measurements.
+   - [x] Compile a small projection on fpga03, verify the published package and
+     recover an interrupted transfer in an isolated checkout.
+   - [x] Verify the [supervised comparison](docs/specferry.md#backend-parity-workflow)
+     on Gemma4-12B hardware. Both adapters matched on repeated IDs and stop conditions
+     and passed delayed release. Reuse the earlier Qwen4 comparison. Queue reordering
+     and native skipping were tested with simulated supervisors.
+   - [x] Check the CLI with default settings and the tracked template. Keep private
+     paths and board supervisors out of the published changes.
+2. **Faster benchmark turnaround.** Follow the
+   [implementation and acceptance plan](docs/rk1828/performance/benchmark-turnaround.md#five-changes-after-push-1).
+   - [x] Compare [bounded groups](docs/rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication)
+     with standalone requests for 12B Session and Qwen4. Preserve standalone controls.
+   - Qualify grouped requests, per-request caps and exact duplicate screening
+     against standalone runs on each applicable adapter.
+   - Evaluate isolated single-card concurrency and Decode state restoration
+     after the serial controls pass. Keep formal generation exclusive.
+3. **After both milestones.** Start the [execution efficiency study](#rk1828-execution-efficiency)
+   after validating benchmark turnaround. Keep the
+   existing baseline runs and safety checks independent of this research.
+4. **Context reuse.** Follow the [context reuse sequence](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths).
+   For [Gemma4-12B capacity](docs/rk1828/models/whole-model-coverage.md#gemma4-12b-node-headroom),
+   retain W6 C2048 and W8 C1024 as controls. Revisit W8 C2048 only with a
+   solution to the [per-core and card limits](docs/rk1828/models/whole-model-coverage.md#gemma4-12b-w8-c2048-pilots).
+   - Bound local KV history by the sliding window plus the necessary chunk overlap.
+     Keep global attention at full capacity. Check positions, masks and state across rollover.
+   - Reuse non-overlapping IO buffers and workspace across sequential layers where the
+     SDK permits it. Count shared backing only after verification.
+   - Split attention and FFN placement if still necessary. Include handoff and synchronization.
+   - Consider dynamic layer loading only as a last resort. Include reloads in request timing.
+   Compare each candidate with the matching single-precision control before promotion.
+
+   Inspect native Session KV settings, explain the [E4B port inflation](docs/rk1828/performance/context-scaling.md#e4b-cache-and-graph-memory),
+   bound local history, test shared weights and then tile global KV.
+   For the [E4B reversal and first M1 step](docs/rk1828/performance/context-scaling.md#e4b-precision-reversal-and-first-m1-step),
+   compare matched W6/W8 layer graphs and test whether the first M1 call
+   can reuse valid KV rows. Include the refresh wherever it occurs.
+5. **Multiple widths later.** Keep the [two-width capacity work](docs/rk1828/models/whole-model-coverage.md#weight-sharing-and-common-subgraphs)
+   in the baseline series. The [caller-provided binding](docs/rk1828/models/model-portfolio.md#one-weight-allocation-for-two-widths)
+   is unsupported on this runtime. Test binary tails separately after both milestones.
+
+### Parallel Session investigation
+
+Record package availability, local conversion, memory admission, supervised
+load, complete generation and output quality separately. Keep native and
+matched comparisons distinct. Never substitute another model's ratio.
+
+- ✅ **12B.** [Local C1024 and C2048 Sessions](docs/rk1828/models/model-portfolio.md#gemma4-12b-local-session)
+  completed the two-card comparison. Keep the Firefly C40960 exclusion.
+  For matched tests control card count, KV precision and output head.
+- **Gemma4-14B-A4B.** The [converter check](docs/rk1828/models/whole-model-coverage.md#gemma4-14b-a4b-first-screen)
+  found an adapter mismatch. Require verified layer outputs and routing
+  on both attention types before a full conversion.
+- **Qwen4-9B-A3B.** The [archived shape comparison](docs/rk1828/models/whole-model-coverage.md#qwen4-9b-a3b-session)
+  is complete. Preserve the [two-layer device hold](docs/rk1828/experiments/qwen4-decode-investigation-results.md#official-llm-session).
+  No retry of that path.
+- **Other controls.** Reuse the 0.8B local conversions and working E4B and
+  Qwen3.5-9B vendor packages. Check local W6 conversion separately.
+
+### Gemma resident Prefill and short tails
+
+- **Baseline.** Keep the [measured tails](docs/rk1828/performance/context-scaling.md#resident-prefill-and-short-tails)
+  as controls. Measure TTFT and full request time separately. Recheck
+  affected rows and free generation after changing a handoff.
+- **Decode regression follow-up.** Separate the first history refresh from the steady cost of
+  co-resident M128 graphs and the change from four to eight head slices.
+  Compare M1-only placements with the same head layout first.
+- **Multiple graph widths.** Preserve the [binary tail experiment](docs/rk1828/models/whole-model-coverage.md#multiple-graph-widths-and-binary-tails)
+  even if weight sharing fails. Repeat M128, then use the set bits of the
+  remainder to select M64/M32/M16/M8/M4/M2/M1. Compare padding, short M1
+  tails, a smaller set of fixed widths and supported dynamic multiples of
+  a base chunk. Charge graph residency, state transfer and steady Decode.
+  Distinguish shared device weights from [chunk sharing](#llmnpu-methods-to-revisit)
+  and temporary storage reuse.
+
+## RK1828 shared runners and length regression
+
+Use the [C512 controls and build guide](docs/rk1828/performance/context-scaling.md)
+before changing a model adapter. Keep the original C128 snapshots, fixed
+request IDs, greedy termination and the input capacity visible in reports.
+Preserve historical queues and [workload-specific holds](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work).
+
+1. Check retained and replayed histories with partial blocks and nonzero KV
+   offsets at C512. Independent request resets alone do not cover that case.
+2. Retain the offline C1024 checks. Before compiling larger graphs, re-estimate
+   per-core workspace, update the binding limits and require a full-length
+   request with nontrivial continuation. A final position test covers only
+   one prediction.
+3. Before supporting another checkpoint, define its geometry, EOS policy,
+   state precision and layout in a model adapter. Qualify each precision and
+   placement independently. Reuse the registration, IO and reporting code.
+
+## RK1828 Qwen3.5-0.8B Decode gap
+
+Use the [inference roadmap](docs/rk1828/deployment/inference-roadmap.md) for controls and the
+[measurement record](docs/rk1828/performance/qwen35-performance.md) for baselines.
+
+1. With the [row swap evidence](docs/rk1828/performance/qwen35-performance.md#repeatability),
+   inspect the layer 21 front's compiled row partitions, padding and temporary
+   lifetimes offline. Keep the numerical hold and the original incident.
+   Require repeatable FP32 state, reset and first Decode before wider use.
+2. Revisit mixed-width Prefill only after that gate. Compare valid tokens
+   per chunk, triangular solve granularity and core placement independently
+   with the same C512 attention capacity and EOS policy.
+3. Separate recurrent state cost from dense projections on fixed histories.
+   Evaluate head placement with a full-layer consumer. Require an end-to-end
+   win on unseen prompts and retained histories.
+
+## RK1828 Qwen recurrent precision
+
+Establish a device implementation that retains FP32 DeltaNet state across both complete prefill
+blocks and the following single-token step. Recheck the archived two-block continuation and
+full C128 generation with the corrected path, then validate C512 generation and resets.
+Complete C128 M1 generation has diagnostic timings and matching greedy output on the
+matched dinner request, with recurrent and logit outliers retained in the
+[RK1828 Qwen comparison](docs/rk1828/performance/qwen.md).
+
+For calibrated W8A8, full-decoder adoption depends on recovering the held-out
+greedy outputs and reducing the measured early recurrent and hidden-state errors.
+The dedicated LLM route also requires a working calibration path in the converter.
+See the [fixed-input and generation comparisons](docs/rk1828/performance/qwen.md#where-static-w8a8-preserved-the-answer).
+
+## RK1828 Rust and C++ host comparison
+
+Extend the [completed projection comparison](docs/rk1828/deployment/qwen4.md#rust-projection-runner)
+to four-card scheduling. Match the request, SDK, placement, graph bindings, synchronization
+and release builds. Check output IDs, warmed call times, TTFT, output rate and post-first
+Decode. Separate shared C++ code, handwritten bindings and equivalent driver code in line counts.
+
+## RK1828 four-card Qwen4
+
+Use the [performance history](docs/rk1828/performance/qwen4-history.md) and the
+[board rules](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work).
+Keep the validated W8A16 path available. Treat W4A16 as a separate candidate
+with its own reference. The [archived dinner answers](docs/rk1828/experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
+show why matching a BF16 prefix is insufficient for judging quality.
+
+### Next runs
+
+Two questions share the same M1 runner. Does the optimized schedule benefit
+W4 as much as W8? Does reducing resident graph count speed up unchanged
+workers? Prepare W4 and the W8 L7 replay in parallel. One controller owns
+the board. Run measurements serially. Keep the W6A16 vocabulary head, FP32
+host recurrence, CPU affinity 4–7 and fixed prompt IDs. No automatic promotion.
+
+| Order | Work | Decision |
+| --- | --- | --- |
+| 1. W4 C128 | Reuse both 94-graph packages. Qualify the optimized M1 schedule at W4 before comparing it with W8. | Separate the precision effect from the schedule effect. No model compilation required for this comparison. |
+| 2. Fewer contexts | Start with the exact W8 L7 join at C512. Test the effect of adding one inactive context back. | Determine whether unchanged workers benefit. Advance a correct, promising join to generation. |
+| 3. W4 C512 | Qualify compact KV and DeltaNet joins separately. Repeat the L7 contrast at W4 once the corresponding artifacts work. | Compare the best validated deployment for each precision as well as matched configurations. |
+
+**1. Schedule and precision.** Keep the current W4 CLI guard for unqualified
+combinations. In an isolated runner, check the actual W4 core masks, binding
+sizes, strides, output reservations, per-core workspace and DDR before
+reusing a W8 layout. Respect the original layer 9 placement history.
+Do not infer four-card W4 clearance from a W8 release.
+
+- Start with the [qualified four-worker control](docs/rk1828/experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
+  at each precision. Test the [19-pair schedule](docs/rk1828/experiments/qwen4-decode-investigation-results.md#four-card-acceptance)
+  at both precisions. It includes five workers per card, ranged KV and
+  hidden writes, early position inputs, overlapped KV commits and per-layer
+  embedding, device history exchange and four CPU threads for Decode.
+  If the outcome changes by precision, isolate scheduling versus direct
+  row reuse with the intermediate five-worker path.
+- Compare baseline and optimized latency **within each precision**, then
+  compare the two speedups. Use the same 15 forced continuations to control
+  for different generated tokens. Report free 96/16 generation separately.
+  Check 107/16 and retained history before adoption. Follow the
+  [timing and promotion criteria](docs/rk1828/experiments/qwen4-decode-results.md#evidence-and-promotion).
+- If the speedups differ reproducibly, replay the same projection and
+  routed suffix inputs in W4/W6/W8 with matched core count, shapes, group
+  size and IO. Check emitted weight types, compiler logs, graph time,
+  complete time and output drift. W6 requires a local graph if supported.
+  Similar timings alone cannot identify a kernel. The [three-way Session
+  comparison](docs/rk1828/performance/qwen.md#fp16-decoder-and-vocabulary-controls)
+  was on Qwen3.5, not this Qwen4 model.
+
+**2. Remove one context.** Keep [joined M1 with compact KV](docs/rk1828/experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank),
+39 positions in flight and depth one. First verify the L7 replacement
+preserves compact KV, the L6 borrowed row and the W16 input mixer.
+The [L6–7 replay](docs/rk1828/experiments/qwen4-graph-design.md#consecutive-l6-and-l7-decode)
+only established equivalence for its own contract.
+
+- A uses the original L7. B replaces the attention core and suffix with
+  one graph. C runs B with one extra passive graph on the same card,
+  preferably the removed compact core if placement permits. No reset or
+  command may touch that extra graph. Budget every placement before use.
+- Compare B with A for net gain and B with C for the passive penalty.
+  Alternate B/C after loading the active set. Track L2–3 and other
+  unchanged workers, graph calls, reads, writes, first release, blocked
+  sends and drain. C versus A still changes binding sizes and code.
+  The [passive controls](docs/rk1828/experiments/qwen4-contention.md#passive-residency)
+  cannot predict a proportional saving when removing a graph.
+- Use 96/16 and 384/16. If one deletion is below noise, test a matched
+  small group only if the neighbor effect repeats. Require an end-to-end
+  improvement beyond variation including reset and amortized setup before
+  adopting a wider placement. Defer a ten-layer rollout.
+
+**3. Capacity and graph variants.** Reuse the verified W4 embeddings,
+layer graphs and W6 head. Stage the ten C512 attention cores with matching
+rotary tables using the precision-aware context exporter. Compare against
+the same-capacity unmodified W4 path. Pilot one compact attention graph
+and one joined DeltaNet pair before building all ten and nine. Generalize
+the W8-only pair compiler and validate override precision and provenance.
+Do not silently use W8 graphs for missing W4 layers. Reuse the existing
+[W8 ablations](docs/rk1828/experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank).
+
+### Correctness and answer quality
+
+- For unchanged arithmetic require bitwise agreement against **the same
+  precision** at 39/2 for hidden rows, logits, valid KV, masks, embedding
+  history, convolution and recurrent state. Check reset and continuation.
+  Identical generated IDs alone cannot qualify a changed schedule.
+- Across precisions retain the first differing ID, relative errors, original
+  answer text and any route evidence. Distinguish estimated expert sets
+  from observed IDs. Do not reject a paraphrase solely for diverging from
+  BF16. Compare complete independent greedy answers against the task and
+  reference, with the same template, stopping policy and output budget.
+- At C512 use the [nine fixed prompts](docs/rk1828/performance/context-scaling.md#workload)
+  at 64/192/384 inputs up to EOS or 128 predictions. Score meeting and
+  parcel facts, email requirements, contradictions, repetition, early
+  stops and truncation separately. Flag lost facts, changed numbers or
+  failed instructions for review before adoption. Report failures per
+  prompt. Keep these results separate from fixed-length speed tests.
+  A C128 dinner ending after 16 tokens is only a wording check.
+
+### Deferred work and reopening conditions
+
+| Open work | Resume when |
+| --- | --- |
+| Runtime and placement | If the passive penalty repeats, vary idle context count independently of bindings where supported. Mirror the target card and separate graph-only from port-only work with the [matched-load probes](docs/rk1828/experiments/qwen4-contention.md#follow-up-probes-pending). Check proxy and host cost before attributing a cause. |
+| Common critical stages | After each change re-rank L18–19, L38–39 and L10–11. Target 19 ms/row under load. Revisit the split front when exposed. Measure L39 packed outputs without losing the 38→39 device row. Recompute the [four-layer budget](docs/rk1828/experiments/qwen4-phase-results.md#four-card-decode-budget) with the current step and endpoint times. |
+| Wider Prefill and shared graphs | Reopen four M8 stages only if earlier release or lower contention covers the eight-row wait. Keep the [ten-stage screen](docs/rk1828/experiments/qwen4-phase-scaling.md#pipeline-screen) as a forecast. Retest window and depth separately on release changes. Respect [placement limits](docs/rk1828/experiments/qwen4-phase-handoff.md#selective-placement-estimate). |
+| Precision and routing | Preserve [W8 drift](docs/rk1828/experiments/qwen4-graph-design.md#w8-mixer-drift-across-l37) at rows 36 and 78, the L7 rank 8/9 margin and [position 108 tie](docs/rk1828/experiments/qwen4-decode-investigation-results.md#where-a-numerical-difference-became-a-routing-decision). Recheck held-out histories and actual IDs if exposed. Check the [L3 position 97 difference](docs/rk1828/experiments/qwen4-graph-design.md#shared-chunks-and-capacity-crossing) on another prompt before shortening history. |
+| Handoffs and recurrence | Compare borrowing with identical graphs and queues. M1 already borrows rows. The [M4 selectors](docs/rk1828/experiments/qwen4-graph-design.md#device-input-reuse-on-l47) are local only. Preserve M1 injection scales. Keep direct M8 gates, grouped gates and dynamic suffix unqualified. Retain the [CPU update](docs/rk1828/performance/context-scaling.md#projected-m8-deltanet) until a complete correct device path wins. |
+| Multicore and hybrid placement | Require cheaper handoff and matched accuracy against the borrowed row for two-core MoE. Keep L30–31 local. Reopen [hybrid placement](docs/rk1828/performance/qwen4-decode-gap.md#two-card-screen) only when redistribution pays for itself. Preserve accumulation order. |
+| Session and scheduling | Resolve single-row dispatch and streaming fragment accuracy before full Session conversion. Defer automatic scheduling, state-commit fusion and cross-platform grouping. |
+
+Keep the separate [shared length checks](#rk1828-shared-runners-and-length-regression),
+[Qwen3.5 work](#rk1828-qwen35-08b-decode-gap), [recurrent precision](#rk1828-qwen-recurrent-precision)
+and [Rust/C++ comparison](#rk1828-rust-and-c-host-comparison) on their own tracks.
+
+## RK1828 execution efficiency
+
+⏸ **Deferred until Push 1 is published and the [five turnaround changes](docs/rk1828/performance/benchmark-turnaround.md#five-changes-after-push-1)
+have been evaluated.** Record accepted improvements and evidence for rejected
+ones before starting. Use the published baseline and the fastest correct
+matched control. The goal is a 10× improvement in a measured phase. First
+check which work could plausibly halve that phase on the critical path.
+Measure Prefill and Decode separately. A Session gap motivates a hypothesis
+but does not identify a kernel or establish an attainable speedup.
+
+Use the [Gemma comparisons](docs/rk1828/performance/context-scaling.md#gemma-width-capacity-and-placement)
+to separate capacity, width and placement. Hold the M1 graph and head placement
+fixed while changing the resident bank. Compare the same input at short and
+long output caps, charging setup separately. For Prefill vary history reuse
+and [llm.npu shape selection](#llmnpu-methods-to-revisit) independently before
+combining them. For Decode prioritize graph calls and completion waits given
+the [observed phase limits](docs/rk1828/performance/context-scaling.md#e4b-phase-limits).
+
+### Four black-box experiments
+
+Start with a real projection and its consumer at M1 and one multi-row width.
+Reuse prior probes. Change one factor at a time before testing interactions.
+
+| Priority | Hypothesis | Matched comparison |
+|---|---|---|
+| 1. Operator mapping | Equivalent expressions select different compiler paths. | Compare supported linear, matrix multiplication and equivalent 1×1 formulations on RK1828. Fix weights, scales, layout, rows, cores and placement. Compare W4, W6 and W8 as separate experiments. |
+| 2. Shape sensitivity | Tile or alignment boundaries cause abrupt latency changes. | Test adjacent dimensions around a suspected boundary. Compare equivalent reshapes and padded layouts at fixed useful work. Charge conversion, padding and the consumer. Start with [llm.npu §4](#llmnpu-methods-to-revisit). |
+| 3. Fusion and device dataflow | Removing graph boundaries avoids materialization or synchronization. | Compare separate graphs, device-resident handoff and a joined graph with identical cores. Separate port grouping and compact KV outputs from graph joining. Check compiler reports before attributing gains to fusion. |
+| 4. Multicore scaling | Partitioning and synchronization hide useful compute. | Fix graph boundaries and compare native 1/2/4/8-core execution with explicit splits. Include dispatch, transfers, waits, imbalance and reduction. Cross the best placement with the fusion control. |
+
+Use [tiered checks](docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier).
+Check outputs, live state, layout and memory before promotion. Time graph
+execution and the complete producer-to-consumer path separately. Preserve
+all graph holds. Record negative results, break-even sizes and reopening
+conditions. Fit a small latency model from visible graph, shape, precision
+and placement features. Test its choices against measured alternatives on
+unseen shapes and a second model before automating selection.
+
+### Where to apply the results
+
+- **Useful compute.** Prioritize Qwen multi-row causal Prefill. Compare M64
+  and M128 across consecutive recurrent and attention layers. Isolate CPU
+  conversion and state updates, then compare chunkwise DeltaNet and device
+  recurrence against the [single-layer control](docs/rk1828/performance/context-scaling.md#qwen35-9b-first-recurrent-layer).
+  For Decode, separate the first M1 history refresh from steady M1 execution.
+- **Unused capacity.** Cross compiled capacity C, live history H and query
+  width M independently. Compare [matched attention controls](docs/rk1828/performance/context-scaling.md#attention-capacity-and-layout)
+  before tiling KV or changing the local window. Distinguish masked arithmetic
+  from graph-internal IO. Estimate whole-request savings before scaling up.
+- **History reuse and scheduling.** Vary retained history, new input and
+  output independently for chat, rewriting and document follow-ups. Compare
+  a fresh prefix with live KV and recurrent state. Price graph residency,
+  padding, width switches and state refresh once, wherever they occur.
+  Compare a single width, short M1 tails and a small set of widths including
+  powers of two against [chunk sharing](#llmnpu-methods-to-revisit).
+
+## llm.npu methods to revisit
+
+Apply the [engineering review rule](AGENTS.md#rk1828-engineering-and-research)
+after each series. Select one method from Xu et al., *Fast On-device LLM
+Inference with NPUs* (ASPLOS 2025) according to the observed limitation.
+Review these options at each milestone. Defer new experiments to the
+[execution efficiency study](#rk1828-execution-efficiency).
+
+| Observed limitation | First adaptation on RK1828 |
+| --- | --- |
+| E4B ports scale with capacity even for bounded windows | After the [port and window checks](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths), compare §3.2 query chunk sharing with independent KV tiling. Separate padding, live memory, reductions and per-block calls. |
+| Padding or duplicated weights across lengths | Chunk-sharing graphs (§3.2). Share fixed-width linear and normalization graphs across chunks. Specialize attention by history length. Charge padding, graph residency and state migration. |
+| Idle NPU time while ready work exists | Out-of-order scheduling (§3.4). Compare dependency-aware ready-subgraph selection with the same graphs in order. Preserve causal KV and DeltaNet recurrence. |
+| Slow linear kernels at a fixed arithmetic workload | Equivalent tensor shapes (§4). Check outputs and time the complete consumer path including any layout conversion. |
+| Accuracy limits a worthwhile W8A8 path | Shadow outlier execution (§3.3), deferred until quantization is in scope. |
+
+Use the strongest validated SpecFerry path at that time. Match model,
+precision, requests and placement except for the variable under test.
+Separate cold setup, TTFT, Decode, end-to-end latency, memory and quality.
+Label partial reproductions as adaptations. The paper used a Qualcomm NPU
+for Prefill and a CPU Decode backend in its main evaluation.
+
 ## Code organization
 
 The [runtime plan](docs/inference-runtime-plan.md) records the C++ configuration,
 loading, inference and supervision work. Directory migration and C++ loading/runtime extraction
 are accepted for the scoped SoC regressions. Native process supervision is accepted for the same requests; the Python
 adapter retains deployment and recovery policy. EP and SoC remain under
-`src/devices/np101/api/`; future vendor intermediate
+`framework/devices/np101/api/`; future vendor intermediate
 representation (IR) support starts independently, without a speculative common platform layer.
 
 | Order | Status | Deliverable and acceptance |
@@ -40,9 +401,10 @@ numerics, release and kernel checks. EP hardware revalidation remains deferred.
 
 ## Recommended execution order
 
-Prioritize [Qwen SoC performance and experiment turnaround](#qwen-soc-performance-plan).
-Keep target-model calls, RPC, tree candidates and wider contexts deferred. A supplied
-correction decision does not measure target-model acceptance.
+For RK1828, follow the [model comparison sequence](#rk1828-model-comparison).
+For NP101, prioritize [Qwen SoC performance and experiment turnaround](#qwen-soc-performance-plan).
+Keep target-model calls, RPC, collaborative inference, tree candidates and wider contexts
+deferred. A supplied correction decision does not measure target-model acceptance.
 
 | Order | Work | Acceptance and boundary |
 |---|---|---|

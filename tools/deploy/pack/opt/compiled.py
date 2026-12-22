@@ -134,8 +134,8 @@ def package_prefill_exports(artifacts, deployment, output, manifest):
         )
         layers.append(entry)
         lines.append(
-            f"{layer} {json.dumps(target.name)} {entry['nbg_sha256']} {entry['constant_bytes']} 1 1 34 "
-            + " ".join(identities.values())
+            f"{layer} {json.dumps(target.name)} {entry['nbg_sha256']} "
+            f"{entry['constant_bytes']} 1 1 34 " + " ".join(identities.values())
         )
     native = output / "compiled-prefill.txt"
     native.write_text("\n".join(lines) + "\n")

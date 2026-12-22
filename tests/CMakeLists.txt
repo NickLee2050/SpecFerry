@@ -20,7 +20,7 @@ function(specferry_cpu_test name source contract)
 endfunction()
 
 option(SPECFERRY_BUILD_DEVICE_TESTS "Build explicit NP101 device checks (never registered with CTest)" OFF)
-if(SPECFERRY_BUILD_DEVICE_TESTS AND SPECFERRY_TARGET STREQUAL "host")
+if(SPECFERRY_BUILD_DEVICE_TESTS AND NOT TARGET np101_context)
   message(FATAL_ERROR "Device checks require an EP or SoC build")
 endif()
 if(SPECFERRY_BUILD_DEVICE_TESTS)
@@ -43,7 +43,7 @@ if(SPECFERRY_BUILD_DEVICE_TESTS)
   specferry_test_executable(np101_memory_check device/np101/operators/memory_check.cpp np101_context)
 endif()
 
-if(NOT SPECFERRY_TARGET STREQUAL "host")
+if(TARGET np101_context)
   specferry_cpu_test(np101_data_test unit/devices/np101/data_test.cpp np101_data_contract np101_context opt_data qwen_data)
 endif()
 specferry_cpu_test(generation_test unit/inference/generation_test.cpp autoregressive_generation_contract specferry_generation)
@@ -53,6 +53,16 @@ specferry_cpu_test(correction_execution_test unit/inference/correction_execution
   endpoint_correction_execution_contract specferry_generation)
 specferry_cpu_test(diagnostics_test unit/devices/np101/diagnostics_test.cpp sdk_timing_contract specferry_generation)
 specferry_cpu_test(memory_budget_test unit/devices/np101/memory_budget_test.cpp segmented_memory_budget np101_data)
-if(NOT SPECFERRY_TARGET STREQUAL "host")
+if(TARGET np101_context)
   specferry_cpu_test(request_test unit/inference/request_test.cpp native_execution_request_contract np101_opt_decoder np101_decoder)
+endif()
+if(TARGET rk1828_qwen4_delta)
+  specferry_cpu_test(rk1828_host_test unit/devices/rk1828/host_test.cpp
+    rk1828_host_contract rk1828_graph specferry_generation)
+  specferry_cpu_test(rk1828_borrowed_input_test unit/devices/rk1828/borrowed_input_test.cpp
+    rk1828_borrowed_input_contract rk1828_graph)
+  specferry_cpu_test(rk1828_mixed_test unit/models/qwen3_5/rk1828/mixed_test.cpp
+    rk1828_mixed_prefill_contract rk1828_qwen_mixed)
+  specferry_cpu_test(qwen4_delta_m1_test unit/models/qwen4/rk1828/delta_m1_test.cpp
+    rk1828_qwen4_delta_m1_contract rk1828_qwen4_delta)
 endif()

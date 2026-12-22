@@ -70,7 +70,8 @@ def prepare_request(
         raise ValueError("Qwen entry does not return all internal activations or attention maps")
     if generation.eos_token_id is None or not isinstance(generation.eos_token_id, int):
         raise ValueError(
-            "Qwen entry requires resolved greedy, single-EOS defaults; unsupported policy is not substituted"
+            "Qwen entry requires resolved greedy, single-EOS defaults; "
+            "unsupported policy is not substituted"
         )
     components = Components.from_text_config(manifest["text_config"], capacity=capacity)
     tokenizer = load_tokenizer(checkpoint)
@@ -85,7 +86,8 @@ def prepare_request(
     (directory / "token-readback.txt").write_text(token_readback + "\n")
     (directory / "handwritten-ffn-layer.txt").write_text(str(handwritten_ffn_layer) + "\n")
     (directory / "policy.txt").write_text(
-        f"{config.vocab_size} {capacity} {generation.bos_token_id or 0} {generation.eos_token_id} {maximum} {repeats}\n"
+        f"{config.vocab_size} {capacity} {generation.bos_token_id or 0} "
+        f"{generation.eos_token_id} {maximum} {repeats}\n"
     )
     request = dict(
         prompt=prompt,
