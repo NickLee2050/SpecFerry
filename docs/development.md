@@ -6,14 +6,15 @@ source language. Keep status, plans and incident evidence separate rather than d
 
 ## RK1828 source and output layout
 
-Use [the Rust package](../framework/devices/rk1828/rust/README.md) for the graph
-bridge, shared request planning and text runners. C++ Session adapters live
+Use [the RK1828 package](../framework/devices/rk1828/README.md) for the graph
+and Session interfaces. Model adapters for both languages live
 in `framework/models/<family>/rk1828/`. A model owns its package schema and token
 policy. The runner owns argument parsing and reporting. Preserve the existing
 executable names when moving modules. Python exporters use family packages
 under `tools/deploy/export/rk1828/` and keep compatibility command modules.
 
-Configure with `-B build/<configuration>`. CMake places programs and the bridge
+Follow the [workspace layout](workspace.md). For manual checks use a fresh
+`-B build/checks/<purpose>-<id>`. CMake places programs and the bridge
 in its own `bin/` and passes a separate Cargo target directory. Direct Cargo
 invocations from this checkout default to `build/cargo`. Use a separate target
 directory when invoking Cargo from outside this tree. The environment file
