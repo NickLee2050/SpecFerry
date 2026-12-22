@@ -1,6 +1,6 @@
 #pragma once
 
-#include "devices/rk1828/graph.hpp"
+#include "devices/rk1828/graph/graph.hpp"
 #include "devices/rk1828/tensor_io.hpp"
 #include "rknn3_api.h"
 

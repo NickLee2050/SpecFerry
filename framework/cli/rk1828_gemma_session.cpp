@@ -1,6 +1,6 @@
 #include "cli/rk1828_arguments.hpp"
 #include "devices/rk1828/generation.hpp"
-#include "devices/rk1828/session.hpp"
+#include "devices/rk1828/session/session.hpp"
 #include "inference/request.hpp"
 #include "models/gemma4/rk1828/session.hpp"
 

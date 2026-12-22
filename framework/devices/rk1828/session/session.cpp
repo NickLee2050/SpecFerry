@@ -1,5 +1,5 @@
 #include "devices/rk1828/generation.hpp"
-#include "devices/rk1828/session.hpp"
+#include "devices/rk1828/session/session.hpp"
 
 #include <algorithm>
 #include <chrono>

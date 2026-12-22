@@ -1,4 +1,4 @@
-#include "devices/rk1828/graph.hpp"
+#include "devices/rk1828/graph/graph.hpp"
 
 #include <algorithm>
 #include <array>

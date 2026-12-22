@@ -1,6 +1,6 @@
 #include "devices/rk1828/bridge_error.hpp"
-#include "devices/rk1828/graph.hpp"
-#include "devices/rk1828/graph_c_api.h"
+#include "devices/rk1828/graph/graph.hpp"
+#include "devices/rk1828/graph/graph_c_api.h"
 #include "rknn3_api.h"
 
 #include <algorithm>

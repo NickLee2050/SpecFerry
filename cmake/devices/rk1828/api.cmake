@@ -1,6 +1,6 @@
 find_path(RKNN3_INCLUDE_DIR rknn3_api.h REQUIRED)
 find_library(RKNN3_LIBRARY rknn3_api REQUIRED)
-add_library(rk1828_graph framework/devices/rk1828/graph.cpp)
+add_library(rk1828_graph framework/devices/rk1828/graph/graph.cpp)
 target_compile_features(rk1828_graph PUBLIC cxx_std_17)
 target_include_directories(rk1828_graph PUBLIC framework)
 target_include_directories(rk1828_graph SYSTEM PUBLIC ${RKNN3_INCLUDE_DIR})
@@ -14,7 +14,7 @@ target_compile_options(specferry_rk1828_qwen_generate PRIVATE -Wall -Wextra -Wpe
 set_target_properties(specferry_rk1828_qwen_generate PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-add_library(rk1828_session framework/devices/rk1828/session.cpp)
+add_library(rk1828_session framework/devices/rk1828/session/session.cpp)
 target_link_libraries(rk1828_session PUBLIC rk1828_graph specferry_generation)
 target_compile_options(rk1828_session PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -59,7 +59,7 @@ if(SPECFERRY_BUILD_RK1828_RUST)
   find_program(SPECFERRY_CARGO cargo REQUIRED)
   find_program(SPECFERRY_RUSTC rustc REQUIRED)
   set_target_properties(rk1828_graph rk1828_qwen4_delta PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  add_library(specferry_rk1828_bridge SHARED framework/devices/rk1828/graph_c_api.cpp
+  add_library(specferry_rk1828_bridge SHARED framework/devices/rk1828/graph/graph_c_api.cpp
              framework/models/qwen4/rk1828/delta_m1_c_api.cpp)
   target_link_libraries(specferry_rk1828_bridge PRIVATE rk1828_graph rk1828_qwen4_delta)
   target_compile_options(specferry_rk1828_bridge PRIVATE -Wall -Wextra -Wpedantic)

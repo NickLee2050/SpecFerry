@@ -1,6 +1,6 @@
 #include "devices/rk1828/generation.hpp"
-#include "devices/rk1828/graph.hpp"
-#include "devices/rk1828/graph_tensor.hpp"
+#include "devices/rk1828/graph/graph.hpp"
+#include "devices/rk1828/graph/graph_tensor.hpp"
 #include "devices/rk1828/phase_timing.hpp"
 #include "devices/rk1828/tensor_io.hpp"
 #include "inference/generation.hpp"
