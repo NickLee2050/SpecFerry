@@ -15,5 +15,8 @@ i=0
 while read -r token; do
   i=$((i+1))
   if [ "$i" = 3 ] && [ -n "${CORRUPT:-}" ]; then token=0; fi
-  printf 'request=%s input_tokens=1\nrepeat=1 output_tokens=2 ttft_s=1 wall_s=1.1\nreset_s=0.1\nids %s 9\nstop_reason=eos\n' "$i" "$token" >> stdout.log
+  {
+    printf 'request=%s input_tokens=1\nrepeat=1 output_tokens=2 ttft_s=1 wall_s=1.1\n' "$i"
+    printf 'reset_s=0.1\nids %s 9\nstop_reason=eos\n' "$token"
+  } >> stdout.log
 done < "$4"

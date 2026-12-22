@@ -103,7 +103,8 @@ def main():
     reference = prepare_reference(args.checkpoint, request, fixture)
     if args.prepare_only:
         print(
-            f"Prepared {fixture}; CPU output: {tokenizer.decode(reference['tokens'], skip_special_tokens=True)!r}"
+            f"Prepared {fixture}; CPU output: "
+            f"{tokenizer.decode(reference['tokens'], skip_special_tokens=True)!r}"
         )
         return 0
 

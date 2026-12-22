@@ -211,7 +211,8 @@ def main():
             or args.sdk_summary
         ):
             parser.error(
-                "compiled model requires full C64/C128 M1 graph mode without another implementation override"
+                "compiled model requires full C64/C128 M1 graph mode without "
+                "another implementation override"
             )
         from tools.deploy.pack.opt.compiled_model import load_model_package
 
@@ -233,7 +234,8 @@ def main():
             or args.variant is not None
         ):
             parser.error(
-                "compiled FFN requires full OPT C64/C128 graph mode or C256 block16, without variant overrides"
+                "compiled FFN requires full OPT C64/C128 graph mode or C256 block16, "
+                "without variant overrides"
             )
         if args.sdk_timing or args.sdk_summary:
             parser.error("compiled candidate entry currently uses untraced acceptance")

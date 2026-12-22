@@ -136,7 +136,7 @@ class EpExecutionGateTests(unittest.TestCase):
                     if name == "healthy":
                         self.assertTrue((output / "completed-run-marker.json").is_file())
                     else:
-                        # Process success, including automatic driver recovery, never opens the gate.
+                        # Even automatic driver recovery cannot open the gate.
                         with self.assertRaises(RuntimeError):
                             with runner.device_lock(recovery):
                                 self.fail("faulted device admitted another run")

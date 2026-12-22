@@ -54,7 +54,7 @@ def paired_plan(narrow: Path, wide: Path, *, base=None, base_costs=None, readers
         costs[card][key] = size
         placements[key] = (card, core)
 
-    # Mirror the Rust Gemma4 layer_core rule. W8 M1 leaves too little room on core 0 for layers 21 and 32.
+    # Match Rust layer_core. W8 M1 leaves too little room on core 0 for layers 21 and 32.
     w8_c1024 = profile == "gemma4-e4b-c1024-w8a16-v1"
     overrides = {}
     if profile.startswith("gemma4-e4b-c1024-"):

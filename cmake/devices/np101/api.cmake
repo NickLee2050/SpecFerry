@@ -1,7 +1,8 @@
 # Both platforms use the same public SDK interface and required Linux definition.
 if(NOT EXISTS "${LJMICRO_SDK_INCLUDE_DIR}/acuity-ovxlib-dev/vsi_nn_pub.h" OR
    NOT IS_DIRECTORY "${LJMICRO_SDK_LIBRARY_DIR}")
-  message(FATAL_ERROR "Set LJMICRO_SDK_INCLUDE_DIR and LJMICRO_SDK_LIBRARY_DIR for ${SPECFERRY_TARGET}")
+  message(FATAL_ERROR
+    "Set LJMICRO_SDK_INCLUDE_DIR and LJMICRO_SDK_LIBRARY_DIR for ${SPECFERRY_TARGET}")
 endif()
 
 set(np101_sdk_includes
@@ -15,7 +16,8 @@ set(np101_sdk_libraries)
 foreach(name ovxlib OpenVX OpenVXU CLC VSC GAL ArchModelSw NNArchPerf)
   # Re-resolve after SDK path changes instead of retaining libraries from an old SDK.
   unset(SDK_${name} CACHE)
-  find_library(SDK_${name} NAMES ${name} PATHS "${LJMICRO_SDK_LIBRARY_DIR}" NO_DEFAULT_PATH REQUIRED)
+  find_library(SDK_${name} NAMES ${name} PATHS "${LJMICRO_SDK_LIBRARY_DIR}"
+    NO_DEFAULT_PATH REQUIRED)
   list(APPEND np101_sdk_libraries "${SDK_${name}}")
 endforeach()
 

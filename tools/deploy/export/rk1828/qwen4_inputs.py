@@ -139,7 +139,8 @@ def main() -> None:
     parser.add_argument(
         "--reuse-assets",
         type=Path,
-        help="Verified base assets.json. Emit only rotary files and updated metadata for qwen4.context",
+        help="Verified base assets.json. "
+        "Emit only rotary files and updated metadata for qwen4.context",
     )
     args = parser.parse_args()
     export_inputs(args.checkpoint, args.output, args.capacity, args.reuse_assets)

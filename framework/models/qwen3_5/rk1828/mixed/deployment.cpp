@@ -64,7 +64,7 @@ std::size_t verify_metadata(const Deployment &deployment, const std::string &rec
       throw std::invalid_argument("Unexpected or duplicate path in " + record);
     }
     const auto file = deployment.root / name;
-    struct stat info{};
+    struct stat info = {};
     std::tm local{};
     if (lstat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
         !localtime_r(&info.st_mtim.tv_sec, &local)) {

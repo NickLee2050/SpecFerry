@@ -270,7 +270,7 @@ int supervise(const ProcessOptions &options) {
   validate(options);
   interrupted = 0;
 
-  struct sigaction handler {};
+  struct sigaction handler = {};
 
   handler.sa_handler = on_signal;
   sigemptyset(&handler.sa_mask);

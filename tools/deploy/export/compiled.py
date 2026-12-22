@@ -168,7 +168,10 @@ def compiled_ports(directory, source, *, saved_public_graph=False):
     text = (directory / "export_model_nbg_unify/vnn_network.c").read_text()
     definitions = {}
     roles = list(source.graph.input) + list(source.graph.output)
-    pattern = r"/\*\s*@([^*]+):out0\s*\*/(.*?NEW_NORM_TENSOR\(norm_tensor\[(\d+)\], attr, VSI_NN_TYPE_(\w+)\))"
+    pattern = (
+        r"/\*\s*@([^*]+):out0\s*\*/(.*?"
+        r"NEW_NORM_TENSOR\(norm_tensor\[(\d+)\], attr, VSI_NN_TYPE_(\w+)\))"
+    )
     for name, body, tensor, dtype in re.findall(pattern, text, re.S):
         matches = [
             port
