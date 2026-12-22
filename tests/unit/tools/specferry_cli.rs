@@ -194,6 +194,29 @@ fn real_np101_timings() {
 }
 
 #[test]
+fn np101_reads_each_measured_repeat_before_the_summary() {
+  let run = Scratch::new("repeats");
+  run.write("result.json", "{}");
+  for name in ["measured.0", "measured.1.0", "measured.1.1"] {
+    run.write(
+      &format!("board/native/{name}.json"),
+      r#"{"tokens":[1],"total_seconds":1,"first_token_seconds":1}"#,
+    );
+  }
+  for name in [
+    "warmup.1.0",
+    "measured.1.",
+    "measured.1.x",
+    "measured.1.2.3",
+  ] {
+    run.write(&format!("board/native/{name}.json"), "{}");
+  }
+  let report = query(&run.0, &["results", "--platform", "np101"], 0);
+  assert_eq!(report["total"], 3);
+  assert_eq!(report["incomplete"], false);
+}
+
+#[test]
 fn preserves_valid_rows_after_failure() {
   let d = Scratch::new("timing");
   d.write(

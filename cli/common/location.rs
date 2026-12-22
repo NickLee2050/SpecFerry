@@ -4,6 +4,21 @@ use std::path::{Path, PathBuf};
 pub const RK_RUNS: &str = ".cache/rk1828";
 pub const NP_RUNS: &str = ".cache/runs";
 
+/// Generation uses a request index. Resident benchmarks append a repeat index.
+pub(crate) fn is_measurement_file(name: &str) -> bool {
+  let Some(indices) = name
+    .strip_prefix("measured.")
+    .and_then(|s| s.strip_suffix(".json"))
+  else {
+    return false;
+  };
+  let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+  match indices.split_once('.') {
+    Some((request, repeat)) => valid(request) && valid(repeat),
+    None => valid(indices),
+  }
+}
+
 /// Create a project-owned path one directory at a time, refusing symbolic links.
 pub(crate) fn output_dir(root: &Path, relative: &Path) -> std::io::Result<()> {
   let mut path = root.to_owned();

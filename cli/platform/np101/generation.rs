@@ -1,5 +1,5 @@
 use super::read;
-use crate::common::{child, Query, Report};
+use crate::common::{child, is_measurement_file, Query, Report};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -88,11 +88,7 @@ fn files(base: &Path) -> Query<Vec<PathBuf>> {
   for entry in base.read_dir().map_err(|e| e.to_string())? {
     let name = entry.map_err(|e| e.to_string())?.file_name();
     let name = name.to_string_lossy();
-    if name
-      .strip_prefix("measured.")
-      .and_then(|s| s.strip_suffix(".json"))
-      .is_some_and(|n| n.parse::<u32>().is_ok())
-    {
+    if is_measurement_file(&name) {
       paths.push(child(base, &name)?);
     }
   }

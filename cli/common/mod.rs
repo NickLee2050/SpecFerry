@@ -1,8 +1,8 @@
 mod location;
 mod output;
 
-pub(crate) use location::output_dir;
 pub use location::{child, locate, repository, NP_RUNS, RK_RUNS};
+pub(crate) use location::{is_measurement_file, output_dir};
 pub use output::Report;
 
 use clap::{Args, ValueEnum};

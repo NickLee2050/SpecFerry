@@ -1,20 +1,10 @@
 //! Offline measurements use the same records as the NP101 validators. Input observations
 //! for planning must already have passed deployment, correctness and tracing checks.
-use crate::common::{child, Platform, Query, Report};
+use crate::common::{child, is_measurement_file, Platform, Query, Report};
 use clap::Args;
 use serde_json::{json, Value};
 use specferry_inference::metrics::{decode_rate, forecast};
 use std::path::Path;
-
-fn measured(name: &str) -> bool {
-  let Some(indices) = name
-    .strip_prefix("measured.")
-    .and_then(|s| s.strip_suffix(".json"))
-  else {
-    return false;
-  };
-  indices.split('.').all(|part| part.parse::<usize>().is_ok())
-}
 
 pub(super) fn records(location: &Path, platform: Option<Platform>) -> Query<Vec<Value>> {
   let tag = platform.map(|p| match p {
@@ -26,7 +16,7 @@ pub(super) fn records(location: &Path, platform: Option<Platform>) -> Query<Vec<
     for entry in location.read_dir().map_err(|e| e.to_string())? {
       let name = entry.map_err(|e| e.to_string())?.file_name();
       let name = name.to_string_lossy();
-      if measured(&name) {
+      if is_measurement_file(&name) {
         paths.push(child(location, &name)?);
       }
     }
