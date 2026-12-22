@@ -161,6 +161,9 @@ pub fn logs(location: &Path, opts: &Options, args: &Logs) -> Query<Report> {
             format!("results/{key}/supervisor.log"),
             format!("results/{key}/stdout.log"),
             format!("results/{key}/deferred"),
+            format!("results/{key}/results/seed-0001/supervisor.log"),
+            format!("results/{key}/results/grouped-0002/supervisor.log"),
+            format!("results/{key}/results/grouped-0002/stdout.log"),
           ] {
             if root
               .join(&name)

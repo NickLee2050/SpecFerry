@@ -164,7 +164,16 @@ pub fn status(root: &Path, report: &mut Report) -> Query<()> {
     }
     last_time = Some(*when);
   }
-  if root.join("control/halt").exists() {
+  let legacy_pause = crate::bench::legacy_trim(root);
+  if legacy_pause {
+    controller = "stopped";
+    for key in ["qwen-control", "qwen-rk"] {
+      if let Some(job) = jobs.get_mut(key) {
+        job.state = "skipped".to_owned();
+        job.exit = None;
+      }
+    }
+  } else if root.join("control/halt").exists() {
     controller = "held";
   } else if root.join("control/pause").exists() {
     controller = "pause requested";
@@ -200,5 +209,14 @@ pub fn status(root: &Path, report: &mut Report) -> Query<()> {
     "live": false,
     "eta": estimate
   });
+  if legacy_pause {
+    report.summary["original_stop"] = json!("held: qwen-control: control/pause");
+  } else if controller == "started" {
+    if root.join("control/trim").exists() {
+      report.summary["trim_requested"] = json!(true);
+    } else if let Some(next) = crate::bench::next_job(root).map_err(|e| e.to_string())? {
+      report.summary["next"] = json!(next);
+    }
+  }
   Ok(())
 }

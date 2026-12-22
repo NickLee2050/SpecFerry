@@ -28,6 +28,11 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+  #[command(name = "__parity-worker", hide = true)]
+  ParityWorker {
+    #[arg(num_args = 5)]
+    paths: Vec<std::path::PathBuf>,
+  },
   /// Inspect the workspace layout or diagnose local toolchain and SDK configuration.
   Doctor(config::Doctor),
   /// Show resolved child environment settings.
@@ -67,6 +72,10 @@ impl Cli {
     let opts = &self.options;
     let path = || locate(opts.location.as_deref());
     match &self.command {
+      Command::ParityWorker { paths } => {
+        bench::work(paths.clone()).map_err(|e| e.to_string())?;
+        Ok(Report::new(&[]))
+      }
       Command::Doctor(d) => d.doctor(&path()?),
       Command::Env(d) => d.env(&path()?),
       Command::Exec(d) => d.run(&path()?),

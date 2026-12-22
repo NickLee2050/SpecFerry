@@ -4,6 +4,9 @@ mod merge;
 mod metrics;
 mod plan;
 mod schedule;
+pub(crate) use schedule::experiment::legacy_trim;
+pub use schedule::experiment::work;
+pub(crate) use schedule::order::next_job;
 
 use crate::common::{Options, Platform, Query, Report};
 use clap::{Args, Subcommand};
@@ -18,6 +21,22 @@ pub struct Bench {
 
 #[derive(Subcommand)]
 enum Action {
+  /// Preview or submit an isolated backend comparison.
+  Run(schedule::experiment::Run),
+  /// Keep the Gemma pair and cancel the pending Qwen pair in a rust-parity run.
+  Trim {
+    /// Last retained job. Only complete backend pairs can be kept.
+    #[arg(long, value_parser = ["gemma-rk"])]
+    after: String,
+  },
+  /// Promote one eligible pending job to run next, keeping other jobs in order.
+  Reorder {
+    /// Exact pending job name from status.
+    #[arg(long)]
+    next: String,
+  },
+  /// Recompute parity and timing from released jobs at --location.
+  Report,
   /// Refresh a candidate ledger from released RK1828 runs and verified fixtures.
   Merge(merge::Merge),
   /// Summarize measured generation JSON, an array or a directory of measured.*.json.
@@ -53,6 +72,19 @@ pub fn bench(location: &Path, opts: &Options, args: &Bench) -> Query<Report> {
     _ if opts.platform == Some(Platform::Np101) => {
       Err("Only RK1828 benchmarking is supported".into())
     }
+    Action::Run(run) => run.start(location).map_err(|e| e.to_string()),
+    Action::Trim { .. } | Action::Reorder { .. } => {
+      opts
+        .location
+        .as_ref()
+        .ok_or("Select the run with --location")?;
+      let next = match &args.action {
+        Action::Reorder { next } => Some(next.as_str()),
+        _ => None,
+      };
+      schedule::order::edit(location, next).map_err(|e| e.to_string())
+    }
+    Action::Report => schedule::experiment::report(location).map_err(|e| e.to_string()),
     Action::Merge(args) => args.run(location).map_err(|e| e.to_string()),
     Action::Schedule(schedule) => schedule.run(location),
     Action::Plan {

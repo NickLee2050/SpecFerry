@@ -9,6 +9,15 @@ use std::process::Command;
 use std::time::Instant;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+// A concurrent operator stop must keep its original reason.
+pub(super) fn record_halt(root: &Path, reason: &str) -> Result<()> {
+  match File::create_new(root.join("control/halt")) {
+    Ok(mut marker) => writeln!(marker, "{reason}"),
+    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+    Err(err) => Err(err),
+  }
+}
+
 pub(super) struct Queue<'a> {
   config: &'a Schedule,
   supervisor: PathBuf,
@@ -94,6 +103,18 @@ impl<'a> Queue<'a> {
   // enforce the process deadline and attest delayed resource release.
   fn launch(&mut self, job: &Launch, dir: &Path) -> Result<()> {
     self.check_holds(dir)?;
+    if self.config.parity {
+      let parent = self
+        .root
+        .ancestors()
+        .nth(2)
+        .ok_or(Error::other("Missing experiment"))?;
+      for flag in ["control/halt", "control/pause"] {
+        if parent.join(flag).try_exists()? {
+          return Err(Error::other(flag));
+        }
+      }
+    }
     let mut command = Command::new(&self.supervisor);
     let cap = job.rows.iter().map(|r| r.cap).max().unwrap().to_string();
     let input = dir.join("prompts.ids");
@@ -137,6 +158,9 @@ impl<'a> Queue<'a> {
       return Err(Error::other(
         "Supervisor failed, exceeded budget or did not release",
       ));
+    }
+    if self.config.parity {
+      crate::platform::rk1828::release::monitor(dir)?;
     }
     let identity = fs::read_to_string(dir.join("deployment"))?;
     if identity.trim().is_empty() || self.deployment.as_ref().is_some_and(|old| old != &identity) {
@@ -192,7 +216,8 @@ impl<'a> Queue<'a> {
         .map(|(_, v)| *v)
         .fold(0., f64::max);
       if missing_control
-        || (r.cap > 8 && (rate == 0. || f64::from(r.cap - 1) / (1.25 * rate) > 60.))
+        || (r.cap > 8
+          && (rate == 0. || specferry_inference::metrics::forecast(r.cap as usize, rate) > 60.))
       {
         fs::write(
           dir.join("deferred"),
@@ -206,11 +231,7 @@ impl<'a> Queue<'a> {
     self.event(&job.name, "running", job.seconds)?;
     if let Err(e) = self.launch(job, &dir) {
       fs::write(dir.join("failure.txt"), e.to_string())?;
-      match File::create_new(self.root.join("control/halt")) {
-        Ok(mut marker) => writeln!(marker, "{}: {e}", job.name)?,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(err) => return Err(err),
-      }
+      record_halt(&self.root, &format!("{}: {e}", job.name))?;
       self.event(&job.name, "failed", 1)?;
       self.event("queue", "held", 1)?;
       return Err(e);

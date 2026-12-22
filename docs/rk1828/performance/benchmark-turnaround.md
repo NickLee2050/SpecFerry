@@ -1,6 +1,6 @@
 # RK1828 benchmark turnaround
 
-> **摘要**　Gemma4-12B的11次Session请求中，初始化耗时约474s，占总用时的61%。离线估算将加载合并到5次可把781s缩至522s。实际节省多少还取决于重置与释放开销。
+> **摘要**　Gemma4-12B的11次Session请求中，初始化耗时约474s，占总用时的61%。另一次三请求实测中，复用加载后Gemma4-12B总用时从202.81s降至65.91s，Qwen4从529.42s降至196.08s。两组结果都包含加载与释放时间。
 
 The goal is to decide quickly whether a change is worth pursuing while keeping
 the [whole-model acceptance matrix](../models/whole-model-coverage.md#workload-matrix)
@@ -93,9 +93,9 @@ and M1 graphs inside one deployment is a separate optimization.
 
 | Adapter | Existing entry point | First experiment |
 |---|---|---|
-| Gemma4-12B W4 Session | [Gemma CLI](../../../framework/cli/rk1828_gemma_session.cpp) accepts one prompt per line with a common cap. [Two-stage execution](../../../framework/devices/rk1828/session.cpp) initializes both stages once and clears both KV caches before each subsequent request. | Compare fresh and grouped 64/16, 513/16, 64/16 at C2048. Confirm callback counters, prompt lengths, suppression policy and both resets. |
-| Qwen4 Rust | [Independent prompts](../../../framework/devices/rk1828/rust/models/qwen4/requests.rs) and per-request caps. | Keep the C512 combined placement fixed. Run 64/16, 384/6, 64/16. Verify EOS, cap termination and the final EOS. Check the short answer against a fresh run with the same cap. |
-| Dense Rust | `--requests` and [shared planner](../../../framework/devices/rk1828/rust/runtime/requests.rs). The two families tested in G use this same adapter. | Keep the grouped C512 layout. Retain G as a cap-selection screen. Its final 64/6 prefix cannot replace a second 64/16 isolation check. |
+| Gemma4-12B W4 Session | [Gemma CLI](../../../framework/cli/rk1828_gemma_session.cpp) accepts one prompt per line with a common cap. [Two-stage execution](../../../framework/devices/rk1828/session/session.cpp) initializes both stages once and clears both KV caches before each subsequent request. | Compare fresh and grouped 64/16, 513/16, 64/16 at C2048. Confirm callback counters, prompt lengths, suppression policy and both resets. |
+| Qwen4 Rust | [Independent prompts](../../../framework/models/qwen4/rk1828/requests.rs) and per-request caps. | Keep the C512 combined placement fixed. Run 64/16, 384/6, 64/16. Verify EOS, cap termination and the final EOS. Check the short answer against a fresh run with the same cap. |
+| Dense Rust | `--requests` and [shared planner](../../../framework/inference/requests.rs). The two families tested in G use this same adapter. | Keep the grouped C512 layout. Retain G as a cap-selection screen. Its final 64/6 prefix cannot replace a second 64/16 isolation check. |
 | Qwen3.5-0.8B Session | [Single-line selection](../../../framework/cli/rk1828_qwen_session.cpp) even with an input file containing many prompts. | Add an explicit independent mode only after the first Session control passes. Keep legacy line selection intact and measure setup separately. |
 
 Group on the verified package, runner and libraries, card/core map, capacity,
@@ -174,7 +174,7 @@ key. Every affected case must be selected, including indirect shared callers.
 
 ### 3. Group compatible requests and remove exact duplicates
 
-The Rust [request planner](../../../framework/devices/rk1828/rust/runtime/requests.rs)
+The Rust [request planner](../../../framework/inference/requests.rs)
 already supports per-request limits and opt-in duplicate screening. Qualify
 each adapter against separate processes before expanding use. Group only
 independent requests with the same deployment, execution mode and policy.
@@ -203,7 +203,7 @@ transfers and competing host work outside timed runs.
 
 ### 5. Restore state for Decode diagnostics
 
-Start with the [existing Qwen4 replay](../../../framework/devices/rk1828/rust/models/qwen4/mod.rs).
+Start with the [existing Qwen4 replay](../../../framework/models/qwen4/rk1828/mod.rs).
 Capture a single verified Prefill boundary, including positions, valid KV,
 recurrent and convolution state and the first prediction. Record layout,
 precision, placement, prompt IDs and which token is consumed next. Reject

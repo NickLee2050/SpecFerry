@@ -1,5 +1,7 @@
 //! One immutable deployment per invocation. Only the supervisor owns devices.
 mod execution;
+pub(crate) mod experiment;
+pub(super) mod order;
 mod results;
 
 use crate::common::{Query, Report};
@@ -24,6 +26,8 @@ enum Mode {
 
 #[derive(Args)]
 pub(super) struct Schedule {
+  #[arg(skip)]
+  parity: bool,
   #[arg(long, value_enum)]
   profile: Profile,
   #[arg(long, value_enum, default_value = "grouped")]
@@ -153,7 +157,19 @@ impl Schedule {
     let jobs = self.launches(&rows);
     let mut report = Report::new(&["job", "tags", "caps", "reserved_s", "state"]);
     let mut queue = execution::Queue::open(self, &jobs).map_err(|e| e.to_string())?;
-    for job in &jobs {
+    let mut dispatch = match (&queue, &self.output) {
+      (Some(_), Some(root)) if !self.parity => {
+        let items = jobs.iter().map(|j| (j.name.as_str(), j.arm));
+        Some(order::Dispatch::open(root, items).map_err(|e| e.to_string())?)
+      }
+      _ => None,
+    };
+    for index in 0..jobs.len() {
+      let index = match &mut dispatch {
+        Some(d) => d.claim().map_err(|e| e.to_string())?,
+        None => index,
+      };
+      let job = &jobs[index];
       let state = match &mut queue {
         None => "conditional",
         Some(q) => q.execute(job).map_err(|e| format!("{}: {e}", job.name))?,
