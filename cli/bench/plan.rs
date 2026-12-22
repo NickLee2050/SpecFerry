@@ -201,10 +201,10 @@ fn estimate(jobs: &[Sample], max_group: usize, ceiling: u64) -> Report {
     } else {
       eligible.len()
     })
-    .filter(|a| (j.cap - 1) as f64 / (1.25 * a.rate) <= 60.);
+    .filter(|a| specferry_inference::metrics::forecast(j.cap as usize, a.rate) <= 60.);
     let best = fastest(eligible.len());
     let depends = if seed { None } else { available.or(best) };
-    let forecast = depends.map(|p| (j.cap - 1) as f64 / (1.25 * p.rate));
+    let forecast = depends.map(|p| specferry_inference::metrics::forecast(j.cap as usize, p.rate));
     let reason = if j.budget > ceiling {
       "over-budget"
     } else if !seed && depends.is_none() {

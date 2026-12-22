@@ -1,6 +1,6 @@
 //! Read-only archive discovery. Directory names identify sources, never measurements.
-mod records;
-use crate::common::{child, repository, Options, Platform, Query, Report};
+pub(crate) mod records;
+use crate::common::{child, repository, Options, Platform, Query, Report, NP_RUNS, RK_RUNS};
 use crate::platform::{np101, rk1828, LEDGER};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -73,7 +73,7 @@ fn scan(root: &Path, opts: &Options) -> Query<Vec<Entry>> {
   let checkout = repository(root);
   let mut bases = vec![];
   if checkout {
-    for relative in [".cache/rk1828", ".cache/runs"] {
+    for relative in [RK_RUNS, NP_RUNS] {
       let path = root.join(relative);
       if path.is_dir() && path.canonicalize().ok().as_ref() == Some(&path) {
         bases.push(path);
@@ -138,7 +138,7 @@ fn scan(root: &Path, opts: &Options) -> Query<Vec<Entry>> {
 
 fn recovery(root: &Path) -> &'static str {
   let base = if repository(root) {
-    root.join(".cache/runs")
+    root.join(NP_RUNS)
   } else {
     root.to_owned()
   };

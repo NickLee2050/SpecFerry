@@ -80,9 +80,25 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
     .ancestors()
     .nth(4)
     .is_some_and(|root| crate::common::repository(root) && root.join(LEDGER) == path);
+  let (mut reader, headers) = open(&path)?;
+  for (i, record) in reader.records().enumerate() {
+    match record
+      .map_err(|e| e.to_string())
+      .and_then(|r| parse(&headers, &r, reviewed))
+    {
+      Ok(row) => report.rows.push(row),
+      Err(e) => report
+        .errors
+        .push(format!("{} row {}: {e}", path.display(), i + 2)),
+    }
+  }
+  Ok(())
+}
+
+pub(crate) fn open(path: &Path) -> Query<(csv::Reader<std::fs::File>, csv::StringRecord)> {
   let mut reader = csv::ReaderBuilder::new()
     .delimiter(b'\t')
-    .from_path(&path)
+    .from_path(path)
     .map_err(|e| e.to_string())?;
   let headers = reader.headers().map_err(|e| e.to_string())?.clone();
   if headers
@@ -114,16 +130,5 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
       return Err(format!("Missing TSV column {key}"));
     }
   }
-  for (i, record) in reader.records().enumerate() {
-    match record
-      .map_err(|e| e.to_string())
-      .and_then(|r| parse(&headers, &r, reviewed))
-    {
-      Ok(row) => report.rows.push(row),
-      Err(e) => report
-        .errors
-        .push(format!("{} row {}: {e}", path.display(), i + 2)),
-    }
-  }
-  Ok(())
+  Ok((reader, headers))
 }

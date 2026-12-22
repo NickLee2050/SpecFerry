@@ -1,5 +1,7 @@
 //! Offline analysis and bounded scheduling through an explicit board supervisor.
 mod impact;
+mod merge;
+mod metrics;
 mod plan;
 mod schedule;
 
@@ -16,6 +18,12 @@ pub struct Bench {
 
 #[derive(Subcommand)]
 enum Action {
+  /// Refresh a candidate ledger from released RK1828 runs and verified fixtures.
+  Merge(merge::Merge),
+  /// Summarize measured generation JSON, an array or a directory of measured.*.json.
+  Summarize,
+  /// Forecast natural Decode from complete, untraced observations. Does not launch requests.
+  Budget(metrics::Budget),
   /// Group fresh requests or run independent regression controls under supervision.
   Schedule(schedule::Schedule),
   /// Replay independent local Gemma Session launches from a released queue.
@@ -39,10 +47,13 @@ enum Action {
 }
 
 pub fn bench(location: &Path, opts: &Options, args: &Bench) -> Query<Report> {
-  if opts.platform == Some(Platform::Np101) {
-    return Err("Only RK1828 benchmarking is supported".into());
-  }
   match &args.action {
+    Action::Summarize => metrics::summarize(&metrics::records(location, opts.platform)?),
+    Action::Budget(budget) => budget.estimate(&metrics::records(location, opts.platform)?),
+    _ if opts.platform == Some(Platform::Np101) => {
+      Err("Only RK1828 benchmarking is supported".into())
+    }
+    Action::Merge(args) => args.run(location).map_err(|e| e.to_string()),
     Action::Schedule(schedule) => schedule.run(location),
     Action::Plan {
       prefix,

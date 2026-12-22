@@ -102,11 +102,7 @@ pub(super) fn validate(profile: Profile, job: &Launch, text: &str) -> Result<Vec
       signature["callbacks"] = json!(callbacks);
       signature["terminal_id_hidden"] = json!(hidden);
     }
-    let rate = if count > 1 {
-      (count - 1) as f64 / (wall - first)
-    } else {
-      0.
-    };
+    let rate = specferry_inference::metrics::decode_rate(count as usize, first, wall).unwrap_or(0.);
     let record = json!({
       "tag": r.tag,
       "index": index + 1,

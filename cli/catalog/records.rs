@@ -11,7 +11,7 @@ pub(super) struct Event {
   attempt: usize,
 }
 
-fn lines(file: &Path, report: &mut Report) -> Query<String> {
+pub(crate) fn lines(file: &Path, report: &mut Report) -> Query<String> {
   let mut bytes = fs::read(file).map_err(|e| e.to_string())?;
   if !bytes.is_empty() && !bytes.ends_with(b"\n") {
     report
@@ -47,7 +47,7 @@ pub(super) fn events(dir: &Path, report: &mut Report) -> Query<BTreeMap<String, 
   Ok(latest)
 }
 
-fn samples(dir: &Path, kind: &str, report: &mut Report) -> Query<Vec<Value>> {
+pub(crate) fn samples(dir: &Path, kind: &str, report: &mut Report) -> Query<Vec<Value>> {
   let mut rows = vec![];
   if kind == "samples" {
     let path = child(dir, "evidence/samples.jsonl")?;
@@ -85,7 +85,7 @@ fn samples(dir: &Path, kind: &str, report: &mut Report) -> Query<Vec<Value>> {
   Ok(rows)
 }
 
-fn released(path: &Path) -> bool {
+pub(crate) fn released(path: &Path) -> bool {
   !present(path, "halt")
     && ["pass", "released"].iter().all(|f| child(path, f).is_ok())
     && child(path, "status")
