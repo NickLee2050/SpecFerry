@@ -141,6 +141,9 @@ Options:
       --set <KEY=PATH>
           Override one local path, e.g. --set sdk_include=/opt/rknn/include
 
+      --cli
+          Rebuild only the checkout CLI in the debug profile
+
       --backend <BACKEND>
           RK1828 builds only. The validated pair defaults to native Rust
 

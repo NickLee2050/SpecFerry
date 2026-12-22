@@ -46,6 +46,22 @@ fn main() -> ExitCode {
   for msg in &report.errors {
     eprintln!("error: {msg}");
   }
+  let opts = &cli.options;
+  let brief = !opts.json && !opts.verbose && !opts.compact && opts.limit.is_none();
+  if brief && report.errors.is_empty() {
+    let target = report.summary["target"].as_str().unwrap_or_default();
+    let completed = report.summary["preview"] == false;
+    match &cli.command {
+      Command::Exec(_) => return ExitCode::SUCCESS,
+      Command::Build(_) if completed => {
+        return specferry::discovery::print_page(format!("Built {target}.\n"));
+      }
+      Command::Test(_) if completed => {
+        return specferry::discovery::print_page(format!("Tests passed for {target}.\n"));
+      }
+      _ => {}
+    }
+  }
   if let Err(e) = report.write(&cli.options, std::io::stdout().lock()) {
     if e.kind() != std::io::ErrorKind::BrokenPipe {
       eprintln!("error: {e}");

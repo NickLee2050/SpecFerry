@@ -17,6 +17,9 @@ enum Backend {
 pub struct Build {
   #[command(flatten)]
   config: TargetArgs,
+  /// Rebuild only the checkout CLI in the debug profile.
+  #[arg(long, conflicts_with_all = ["backend", "debug", "target"])]
+  cli: bool,
   /// RK1828 builds only. The validated pair defaults to native Rust.
   #[arg(long)]
   backend: Option<Backend>,
@@ -43,8 +46,13 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-  fn new(config: &TargetArgs, root: &'a Path, preview: bool) -> Query<Self> {
-    let env = config.resolve(root)?;
+  fn new(config: &TargetArgs, root: &'a Path, preview: bool, native: bool) -> Query<Self> {
+    let mut env = config.resolve(root)?;
+    if !native {
+      env
+        .missing
+        .retain(|tool| !matches!(tool.as_str(), "cmake" | "ninja"));
+    }
     let mut report = Report::new(&["command"]);
     report.summary = json!({"target":config.target.to_string(),"preview":preview});
     if !preview && !env.missing.is_empty() {
@@ -60,7 +68,10 @@ impl<'a> Plan<'a> {
   }
 
   fn step(&mut self, job: &mut Command) -> Query<()> {
-    let command = format!("{job:?}");
+    let args = std::iter::once(job.get_program()).chain(job.get_args());
+    let args = args.map(|arg| arg.to_str().ok_or("Non-UTF-8 build argument"));
+    let command =
+      shlex::try_join(args.collect::<Result<Vec<_>, _>>()?).map_err(|e| e.to_string())?;
     self.report.rows.push(json!({"command":command}));
     if !self.preview {
       self.env.configure(job);
@@ -85,9 +96,7 @@ impl<'a> Plan<'a> {
       (Rk1828, _) => "cpp",
       _ => "default",
     };
-    let dir = self
-      .root
-      .join("build")
+    let dir = Path::new("build")
       .join(target.to_string())
       .join(variant)
       .join(mode.to_ascii_lowercase());
@@ -107,18 +116,6 @@ impl<'a> Plan<'a> {
     if target == Np101Soc {
       configure.arg("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/np101-riscv64.cmake");
     }
-    for (name, value) in &self.env.vars {
-      let key = match *name {
-        "RKNN3_INCLUDE_DIR"
-        | "RKNN3_LIBRARY"
-        | "NP101_TOOLCHAIN_ROOT"
-        | "LJMICRO_SDK_INCLUDE_DIR"
-        | "LJMICRO_SDK_LIBRARY_DIR" => *name,
-        "BINDGEN" if variant == "rust" => "SPECFERRY_BINDGEN",
-        _ => continue,
-      };
-      configure.arg(format!("-D{key}={}", value.display()));
-    }
     let mut build = Command::new("cmake");
     build.arg("--build").arg(&dir);
     if target == Rk1828 {
@@ -134,6 +131,8 @@ impl<'a> Plan<'a> {
         ]);
       }
     }
+    // Load paths from the resolved child environment after selecting the target.
+    configure.args(["-C", "cmake/cli.cmake"]);
     let first_command = self.report.rows.len();
     self.step(&mut configure)?;
     self.step(&mut build)?;
@@ -144,7 +143,7 @@ impl<'a> Plan<'a> {
         "artifacts":dir.join("bin")
       }))
       .map_err(|e| e.to_string())?;
-      fs::write(dir.join("build.json"), record).map_err(|e| e.to_string())?;
+      fs::write(self.root.join(&dir).join("build.json"), record).map_err(|e| e.to_string())?;
     }
     if test {
       self.step(
@@ -164,10 +163,16 @@ impl Build {
     if self.backend.is_some() && target != Target::Rk1828 {
       return Err("Only rk1828 supports --backend".into());
     }
-    let mut plan = Plan::new(&self.config, root, self.dry_run)?;
+    let mut plan = Plan::new(&self.config, root, self.dry_run, !self.cli)?;
     if target == Target::Host {
       let mut cargo = Command::new("cargo");
       cargo.args(["build", "--offline", "--locked"]);
+      if self.cli {
+        plan.report.summary["target"] = json!("cli");
+        cargo.args(["-p", env!("CARGO_PKG_NAME"), "--target-dir", "build/cargo"]);
+        plan.step(&mut cargo)?;
+        return Ok(plan.report);
+      }
       if !self.debug {
         cargo.arg("--release");
       }
@@ -193,7 +198,7 @@ impl Test {
         "Cross-built tests require supervised execution. Use --dry-run to inspect.".into(),
       );
     }
-    let mut plan = Plan::new(&self.config, root, self.dry_run)?;
+    let mut plan = Plan::new(&self.config, root, self.dry_run, target != Target::Host)?;
     if matches!(target, Target::Host | Target::Rk1828) {
       let mut cargo = Command::new("cargo");
       cargo.args(["test", "--locked", "--offline"]);
