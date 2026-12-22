@@ -1,18 +1,22 @@
 cmake_minimum_required(VERSION 3.18)
 
 file(RELATIVE_PATH build_location "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR OR build_location MATCHES "^(src|tools|tests|cmake)(/|$)")
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR OR
+   build_location MATCHES "^(framework|cli|tools|tests|cmake)(/|$)")
   message(FATAL_ERROR "Configure outside source directories, for example with -B build/host")
 endif()
 
 set(SPECFERRY_TARGET "" CACHE STRING "Execution platform: host, ep, soc or rk1828")
 set_property(CACHE SPECFERRY_TARGET PROPERTY STRINGS host ep soc rk1828)
 if(NOT SPECFERRY_TARGET MATCHES "^(host|ep|soc|rk1828)$")
-  message(FATAL_ERROR "Select -DSPECFERRY_TARGET=host, ep, soc or rk1828 and a separate build directory")
+  message(FATAL_ERROR
+    "Select -DSPECFERRY_TARGET=host, ep, soc or rk1828 and a separate build directory")
 endif()
 if(DEFINED SPECFERRY_CONFIGURED_TARGET AND
    NOT SPECFERRY_CONFIGURED_TARGET STREQUAL SPECFERRY_TARGET)
-  message(FATAL_ERROR "Do not change platforms in an existing build directory; use a separate platform build directory")
+  message(FATAL_ERROR
+    "Do not change platforms in an existing build directory; "
+    "use a separate platform build directory")
 endif()
 set(SPECFERRY_CONFIGURED_TARGET "${SPECFERRY_TARGET}" CACHE INTERNAL "Platform bound to this build")
 

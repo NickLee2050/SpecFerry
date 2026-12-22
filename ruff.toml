@@ -6,7 +6,7 @@ extend-exclude = ["demo", "build", ".cache"]
 force-exclude = true
 
 [lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = ["E4", "E501", "E7", "E9", "F", "I"]
 
 [format]
 quote-style = "double"

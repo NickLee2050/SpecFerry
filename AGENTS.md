@@ -2,16 +2,35 @@
 
 Read `.agents/AGENTS.local.md` when present for local machine selection and operator permissions. Without local instructions assume no standing privilege grant.
 
+## CLI-first workflow
+
+### During development
+
+- Use the repository’s `specferry` CLI first for supported work. When unsure, consult `specferry list --compact` or the relevant subcommand’s `--help`. See [workflows](docs/specferry.md) and the [command reference](docs/cli/reference.md).
+- Run `specferry` by name. Skip startup checks. If the CLI is missing or resolves to another checkout during authorized development, follow the [environment guide](docs/specferry.md#shells-editors-and-codex). Build with Cargo only if needed. In Codex, configure PATH on demand in this checkout's ignored `.codex/config.toml`. Preserve existing settings and use a process-local PATH if the session has not reloaded them. Never change user or system settings or initialize files for read-only work.
+- When a task needs a missing SpecFerry operation and code changes are in scope, implement the smallest usable version in the CLI first, even on first use. Prefer extending an existing command. Check the affected path and immediately use the updated binary for the task. Limit features, never error handling, correctness, permissions, device admission, supervision or recovery checks.
+- Use ordinary tools directly for basic shell operations, one-off inspection, CLI bootstrap or repair, and urgent recovery. If a safe implementation would materially delay or expand the task, use a safe fallback and briefly explain the gap. Respect read-only and analysis-only requests.
+- At task completion, report each CLI addition, an example invocation, what actually ran and known limits. Record these and any cleanup needed in `.cache/work/handoffs/cli-additions.md`. On reuse, update the entry briefly. Count retries and repeated queries within one task once.
+- After changing the command tree, regenerate the reference with `specferry list --format markdown > docs/cli/reference.md` using the updated binary.
+
+### Before opening a PR
+
+- Review each pending addition and decide whether to keep, refine, merge or remove it. Use the handoff and current context only. Do not collect telemetry or scan chat history.
+- Apply these criteria only when preparing the PR. Favor retention if three independent tasks use the feature, two platforms or modules share complex logic, the same mistake has caused rework twice, or the feature avoids substantial recurring cost or safety or correctness risk. These are guidelines. Low use alone does not justify removal.
+- Record the decision and reason in the handoff. Document retained commands in the public guide and keep the generated reference current.
+
 ## Implementation
 
-- Keep one source root. Never put a bin directory or generated outputs under source, test or tool directories. Use out-of-tree builds and direct caches outside code.
-- Keep local plans, handoffs and superseded instructions in `.cache/work/{plans,handoffs,archive}/`. Preserve protected evidence separately.
-
+- Keep inference code under `framework/` and reserve top-level `cli/` for the unified `specferry` command. Never put a bin directory or generated outputs under source, test or tool directories. Use out-of-tree builds and direct caches outside code.
+- Follow the [workspace layout](docs/workspace.md) for every new output. Keep builds under `build/`, offline logs under `.cache/reports/<purpose>-<id>/`, RK1828 runs under `.cache/rk1828/` and NP101 runs under `.cache/runs/`. Keep local plans, handoffs and superseded instructions in `.cache/work/{plans,handoffs,archive}/`.
+- After changing output paths or organizing local files, and before a PR, run `specferry doctor --layout`. Investigate reported entries without deleting them automatically. Preserve active paths, CMake trees, recovery markers and existing evidence. Update the layout guide and checker together when changing conventions.
 - Check new or renamed modules and import-path changes for name collisions with the standard library, dependencies and vendor SDKs. Include temporary helpers, remote build scripts and child processes. Keep helper directories off inherited search paths. Before a batch run, use the worker's actual interpreter, working directory and environment to verify that affected imports resolve to their intended locations.
 - Use Ninja's default build parallelism. Do not pass `--parallel`/`-j` or set a parallelism override by default; apply an explicit limit only for a concrete resource constraint.
 - Use descriptive names, focused functions, explicit ownership/errors and comments for non-obvious decisions. Separate logical blocks; never trade readability for fewer lines.
 - Use the minimum verification needed for the decision. Reuse validated code, deployment records and existing evidence. Avoid repeated hashing, recursive file inventories, duplicate comparisons and broad test matrices. Prefer a targeted check of the changed inputs or outputs. Expand checks only for a concrete discrepancy, material uncertainty or explicit acceptance requirement. Preserve mandatory deployment integrity, correctness, device safety and recovery checks.
-- C++: repository LLVM clang-format, 100 columns, braces on all control statements. Python: Conda `SpecFerry` (3.12), Ruff at 100 columns; run `tools/format/python.py` for safe fixes/imports and `--check` before delivery. Declare dependencies in `environment.yml` and requirements files; no venvs.
+- Limit source lines to 100 characters. Use the repository formatters first. Check remaining long lines with `bash tools/format/check-width.sh`, including strings, macros and build scripts.
+- C++ uses the repository LLVM clang-format style with two spaces and braces on all control statements. Rust uses the root `rustfmt.toml` with two spaces. Run `cargo fmt --all` at the workspace root and `rustfmt --edition 2021` for standalone Rust tools.
+- Python uses Conda `SpecFerry` (3.12) and Ruff with four-space indentation. Run `tools/format/python.py` for safe fixes/imports and `--check` before delivery. Declare dependencies in `environment.yml` and requirements files. Do not use venvs.
 - Headers own declaration/definition dependencies. `.cpp` includes its matching header and implementation dependencies, without repeating that header's direct includes. SDK callers include SDK headers unless their matching header does. Remove unused includes; sort quoted project/SDK/third-party/platform headers case-sensitively before a separate standard-header group, without prioritizing the matching header.
 
 ## RK3588 disk space
@@ -83,6 +102,7 @@ Read `.agents/AGENTS.local.md` when present for local machine selection and oper
 
 ## Records and commits
 
+- Use plain, specific language in replies, plans and reports. Say what changed, what was checked, what happened and what remains uncertain. Avoid workplace jargon and vague shorthand such as “回归” or “归因”. Name the behavior retested or the evidence for a cause. Keep precise technical terms when they convey necessary meaning.
 - Keep technical documentation, code comments, CLI help and errors in English. Provide Chinese research summaries, a bilingual README and Chinese local handoffs. Explain unfamiliar terms at first use or link to a glossary. Preserve vendor originals and immutable historical evidence in their original language; provide an English summary/index instead of editing evidence. Do not maintain duplicate full-language editions without an explicit need.
 - Use functional names in code, fixtures, outputs and published documents. Avoid conversational task codes. Update imports, tests and docs together when renaming.
 - Keep reusable findings in [NP101 status](docs/np101-status.md) or the relevant [RK1828 study](docs/rk1828/deployment/inference-roadmap.md). Keep open work, dependencies and acceptance in [TODO](TODO.md). Link to results instead of copying tables or run diaries. Keep model selection in conversation and describe expected and actual behavior neutrally.

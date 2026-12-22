@@ -1,0 +1,41 @@
+{
+  "version": "2.0.0",
+  "options": {
+    "cwd": "${workspaceFolder}",
+    "env": { "PATH": "${workspaceFolder}/build/cargo/debug:${workspaceFolder}:${env:PATH}" }
+  },
+  "tasks": [
+    {
+      "label": "SpecFerry: first build",
+      "type": "process",
+      "command": "${input:bootstrapCargo}",
+      "args": ["build", "--locked", "-p", "specferry", "--target-dir", "build/cargo"],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "SpecFerry: build CLI",
+      "type": "process",
+      "command": "specferry",
+      "args": ["build", "--cli"],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "SpecFerry: test host",
+      "type": "process",
+      "command": "specferry",
+      "args": ["test"],
+      "group": "test",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "bootstrapCargo",
+      "type": "promptString",
+      "description": "Cargo executable for the first build (cargo or a versioned command)",
+      "default": "cargo"
+    }
+  ]
+}

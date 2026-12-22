@@ -192,7 +192,8 @@ class DeviceRecoveryTests(unittest.TestCase):
 
     def test_timeout_requires_recovery_even_if_signal_handler_exits_successfully(self):
         result, marker = self.run_fixture(
-            "import signal,time,sys; signal.signal(signal.SIGTERM, lambda *args: sys.exit(0)); time.sleep(60)",
+            "import signal,time,sys; "
+            "signal.signal(signal.SIGTERM, lambda *args: sys.exit(0)); time.sleep(60)",
             timeout=0.3,
         )
         self.assertEqual(result["returncode"], 0)

@@ -40,33 +40,34 @@ Preserve all fault markers and the independent NP101 implementation.
 
 ## RK1828 model comparison
 
-**Push 1 · final integration review next.** All in-scope requests have
-released records. No further coverage sweep is scheduled.
-Use the [release checklist](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist)
-for the remaining checks. Keep every hold and all prior evidence.
+The [baseline release](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist)
+is merged. All in-scope requests have released records. Keep every hold and
+all prior evidence. No further coverage sweep is scheduled.
 
-1. **Finish the integration review.** Preserve the [selected requests](docs/rk1828/performance/context-scaling.md#release-coverage),
+1. **Review the CLI and native runners.** Preserve the [selected requests](docs/rk1828/performance/context-scaling.md#release-coverage),
    [feature matrix](docs/rk1828/models/model-portfolio.md#feature-transfer-review),
    [quality warnings](docs/rk1828/models/model-portfolio.md#decoder-quality-screen)
    and [capacity exclusions](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist).
    Keep the December 20 ACK holds, numeric diagnostics and incident records.
-   - [x] Link the native entry points and all Rust dev targets. Check host
-     contracts, KV replay, package imports and explicit pooling. Device
-     equivalence and release binaries remain outside this offline review.
-   - [x] Reproduce the retained ledger and refresh the file map after the moves.
-   - [ ] Review the staged series and
-     upstream diff before publishing with approval. Exclude unqualified drafts.
-2. **First after Push 1 — faster benchmark turnaround.** Follow the
+   - [x] Build the RK1828 Release pair and check CLI output against retained measurements.
+   - [x] Compile a small projection on fpga03, verify the published package and
+     recover an interrupted transfer in an isolated checkout.
+   - [x] Verify the [supervised comparison](docs/specferry.md#backend-parity-workflow)
+     on Gemma4-12B hardware. Both adapters matched on repeated IDs and stop conditions
+     and passed delayed release. Reuse the earlier Qwen4 comparison. Queue reordering
+     and native skipping were tested with simulated supervisors.
+   - [x] Check the CLI with default settings and the tracked template. Keep private
+     paths and board supervisors out of the published changes.
+2. **Faster benchmark turnaround.** Follow the
    [implementation and acceptance plan](docs/rk1828/performance/benchmark-turnaround.md#five-changes-after-push-1).
-   - Start the [bounded runner](docs/rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication)
-     with same-cap 12B Session groups and Qwen4 mixed-cap isolation. Develop
-     incremental selection independently. Measure setup and execution separately.
+   - [x] Compare [bounded groups](docs/rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication)
+     with standalone requests for 12B Session and Qwen4. Preserve standalone controls.
    - Qualify grouped requests, per-request caps and exact duplicate screening
      against standalone runs on each applicable adapter.
    - Evaluate isolated single-card concurrency and Decode state restoration
      after the serial controls pass. Keep formal generation exclusive.
 3. **After both milestones.** Start the [execution efficiency study](#rk1828-execution-efficiency)
-   only after publishing Push 1 and validating benchmark turnaround. Keep the
+   after validating benchmark turnaround. Keep the
    existing baseline runs and safety checks independent of this research.
 4. **Context reuse.** Follow the [context reuse sequence](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths).
    For [Gemma4-12B capacity](docs/rk1828/models/whole-model-coverage.md#gemma4-12b-node-headroom),
@@ -374,7 +375,7 @@ The [runtime plan](docs/inference-runtime-plan.md) records the C++ configuration
 loading, inference and supervision work. Directory migration and C++ loading/runtime extraction
 are accepted for the scoped SoC regressions. Native process supervision is accepted for the same requests; the Python
 adapter retains deployment and recovery policy. EP and SoC remain under
-`src/devices/np101/api/`; future vendor intermediate
+`framework/devices/np101/api/`; future vendor intermediate
 representation (IR) support starts independently, without a speculative common platform layer.
 
 | Order | Status | Deliverable and acceptance |

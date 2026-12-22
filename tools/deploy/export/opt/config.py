@@ -59,7 +59,8 @@ class Components:
     def write(self, path):
         path.write_text(
             "specferry-opt-components 1\n"
-            f"{self.hidden} {self.intermediate} {self.heads} {self.layers} {self.capacity} {self.epsilon}\n"
+            f"{self.hidden} {self.intermediate} {self.heads} {self.layers} "
+            f"{self.capacity} {self.epsilon}\n"
         )
 
 

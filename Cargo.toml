@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["cli", "framework/inference", "framework/devices/rk1828", "framework/supervision"]
+default-members = ["cli", "framework/inference", "framework/supervision"]
+
+[workspace.dependencies]
+specferry-inference = { path = "framework/inference" }
+serde_json = "1"
+libc = "0.2"

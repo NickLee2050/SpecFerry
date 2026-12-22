@@ -73,7 +73,8 @@ def runtime_identity_check(bundle, destination):
         path = str(PurePosixPath(destination) / name)
         lines.extend(
             [
-                f"if hashlib.sha256(pathlib.Path({path!r}).read_bytes()).hexdigest() != {sha256(bundle / name)!r}:",
+                f"if hashlib.sha256(pathlib.Path({path!r}).read_bytes()).hexdigest() "
+                f"!= {sha256(bundle / name)!r}:",
                 f"    print('remote identity differs: {name}', file=sys.stderr)",
                 "    raise SystemExit(78)",
             ]
@@ -308,7 +309,8 @@ def collect(bundle, output):
             "numerical": numerical,
             "host_boot_id": host_boot_id(),
             "scope": (
-                f"{qwen_scope} hybrid, FFN batch {ffn_batch}, shared vocabulary and FP32 recurrent state"
+                f"{qwen_scope} hybrid, FFN batch {ffn_batch}, "
+                "shared vocabulary and FP32 recurrent state"
                 if manifest.get("model_family", "opt") == "qwen3_5"
                 else "formal OPT fullgraph mapped-slot with explicit prefill policy"
             ),
@@ -356,7 +358,9 @@ def collect(bundle, output):
                 {
                     "observed": record,
                     "established_cause": None,
-                    "next_action": "Stop board work and review SDK/kernel evidence; follow recovery ledger",
+                    "next_action": (
+                        "Stop board work and review SDK/kernel evidence; follow recovery ledger"
+                    ),
                 },
             )
         return summary
@@ -420,7 +424,8 @@ def run(bundle, host, destination, output, timeout, diagnostic=None, *, preparat
             "import subprocess,pathlib; "
             f"p=pathlib.Path({remote_output!r}); p.parent.mkdir(parents=True,exist_ok=True); "
             "log=open(str(p)+'.supervisor.log','w'); "
-            f"c=subprocess.Popen({command!r},stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True); print(c.pid)"
+            f"c=subprocess.Popen({command!r},stdin=subprocess.DEVNULL,"
+            "stdout=log,stderr=log,start_new_session=True); print(c.pid)"
         )
         try:
             try:

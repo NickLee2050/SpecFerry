@@ -229,7 +229,8 @@ def package_block_prefill(source, output, model, deployment):
             raise ValueError("compiled prefill NBG identity/ports/weights differ")
         shutil.copyfile(path, output / item["path"])
         lines.append(
-            f"{item['layer']} {int(full)} {json.dumps(item['path'])} {item['nbg_sha256']} {item['constant_bytes']} 1 1 35 {len(names)}"
+            f"{item['layer']} {int(full)} {json.dumps(item['path'])} "
+            f"{item['nbg_sha256']} {item['constant_bytes']} 1 1 35 {len(names)}"
         )
         lines.extend(f"{name} {digest}" for name, digest in sorted(expected.items()))
     native = output / "compiled-block-prefill.txt"

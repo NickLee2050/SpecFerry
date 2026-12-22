@@ -172,7 +172,7 @@ Build the `specferry_rk1828_gemma_generate` CMake target. Follow the
 [board safeguards](../deployment/inference-roadmap.md#before-any-future-board-work)
 before running any command that opens a graph.
 
-The [runner](../../../src/devices/rk1828/rust/models/gemma4/mod.rs) takes
+The [runner](../../../framework/models/gemma4/rk1828/mod.rs) takes
 `BASE PACKED_M1_OR_DASH WIDE_OR_DASH PROMPT_IDS CHECK_IDS FORCED_ID LIMIT REPEATS OUTPUT --greedy`.
 Use a new output directory, token limit 72 and three repeats. A dash for
 the M1 argument selects the original ungrouped deployment. Use matching

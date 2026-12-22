@@ -39,9 +39,9 @@ namespaces and the vendor compiler rootfs. It does not expose the board device t
 ## Build
 
 Use Ninja and select one target per build directory. EP and SoC share model/operator code and link
-different platform implementations; no platform-selection macros are needed. When migrating an
-existing Make build, remove its build directory before configuring Ninja. Generated build files
-are disposable; model packages and accepted evidence belong under `.cache/`.
+different platform implementations. Configure Ninja in a fresh directory when switching from Make.
+Keep previous builds in place while they are in use. See the [workspace layout](workspace.md)
+for build files, model packages and experiment records.
 
 For C++ completion in VS Code, install the recommended **clangd** extension and open the
 repository root. Configuring `build/host`, `build/ep` or `build/soc` generates a compilation

@@ -1,0 +1,17 @@
+[package]
+name = "specferry-supervise"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "specferry_supervise"
+path = "supervise.rs"
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "process_guard"
+path = "../../tests/unit/tools/process_guard.rs"

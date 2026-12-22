@@ -53,7 +53,8 @@ def audit_mixer(directory):
     tensors = {
         name: dtype
         for name, dtype in re.findall(
-            r"/\*\s*@([^*]+):(?:out0|data)\s*\*/.*?NEW_(?:VIRTUAL|NORM|CONST)_TENSOR\([^;]*VSI_NN_TYPE_(\w+)",
+            r"/\*\s*@([^*]+):(?:out0|data)\s*\*/.*?"
+            r"NEW_(?:VIRTUAL|NORM|CONST)_TENSOR\([^;]*VSI_NN_TYPE_(\w+)",
             text,
             re.S,
         )

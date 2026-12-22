@@ -1,0 +1,181 @@
+//! Stage local Gemma4-12B Session segments. Preserve native blocked rotary order
+//! and split each weight stream at the exact boundaries used by the board loader.
+use serde_json::{json, Value};
+use specferry_inference::Result;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+fn copy_range(file: &mut File, bytes: u64, dest: &Path) -> Result<()> {
+  let mut output = File::create_new(dest)?;
+  if io::copy(&mut file.take(bytes), &mut output)? != bytes {
+    return Err(format!("Truncated data for {}", dest.display()).into());
+  }
+  Ok(())
+}
+
+fn rotary(source: &Path, dest: &Path, capacity: u64) -> Result<()> {
+  let mut file = File::open(source)?;
+  let mut length = [0; 8];
+  file.read_exact(&mut length)?;
+  let header = u64::from_le_bytes(length);
+  let size = file.metadata()?.len();
+  if header > 100_000_000 || header > size.saturating_sub(8) {
+    return Err("Invalid safetensors header length".into());
+  }
+  let mut bytes = vec![0; header as usize];
+  file.read_exact(&mut bytes)?;
+  let entries: Value = serde_json::from_slice(&bytes)?;
+  let mut ranges = Vec::new();
+  for (name, entry) in entries.as_object().ok_or("Invalid safetensors header")? {
+    if name == "__metadata__" {
+      continue;
+    }
+    let offsets = entry["data_offsets"]
+      .as_array()
+      .ok_or("Missing tensor offsets")?;
+    let [start, end] = offsets.as_slice() else {
+      return Err("Invalid tensor offsets".into());
+    };
+    let start = start.as_u64().ok_or("Invalid tensor offset")?;
+    let end = end.as_u64().ok_or("Invalid tensor offset")?;
+    if start > end || end > size - header - 8 {
+      return Err("Invalid tensor range".into());
+    }
+    ranges.push((start, end));
+  }
+  ranges.sort_unstable();
+  let mut cursor = 0;
+  for (start, end) in ranges {
+    if start != cursor {
+      return Err("Overlapping or non-contiguous tensor data".into());
+    }
+    cursor = end;
+  }
+  if cursor != size - header - 8 {
+    return Err("Unaccounted tensor data".into());
+  }
+  for kind in ["cos", "sin"] {
+    for (index, width) in [256u64, 512].into_iter().enumerate() {
+      let name = format!("rope_{kind}_cache_{index}");
+      let entry = &entries[&name];
+      let offsets = &entry["data_offsets"];
+      let len = capacity * width * 2;
+      let offset = offsets[0]
+        .as_u64()
+        .ok_or_else(|| format!("Missing rotary input {name}"))?;
+      if entry["dtype"] != "F16"
+        || entry["shape"] != json!([1, width / 16, 1, capacity, 16])
+        || offsets[1].as_u64() != offset.checked_add(len)
+      {
+        return Err(format!("Incompatible rotary input {name}").into());
+      }
+      file.seek(SeekFrom::Start(8 + header + offset))?;
+      copy_range(&mut file, len, &dest.join(format!("{name}.f16")))?;
+    }
+  }
+  Ok(())
+}
+
+fn segment(model: &Path, dest: &Path, capacity: u64, part_size: u64) -> Result<(u64, u64)> {
+  let mut input = File::open(model)?;
+  let mut magic = [0; 4];
+  input.read_exact(&mut magic)?;
+  let model_size = input.metadata()?.len();
+  let mut weights = File::open(model.with_extension("weight"))?;
+  let total = weights.metadata()?.len();
+  if &magic != b"RKNX" || model_size >= 1 << 30 || !(1..5 << 30).contains(&total) {
+    return Err(format!("Invalid Session segment {}", model.display()).into());
+  }
+  fs::create_dir(dest)?;
+  if fs::copy(model, dest.join("model.rknn"))? != model_size {
+    return Err("Model size changed".into());
+  }
+  rotary(&model.with_extension("safetensors"), dest, capacity)?;
+  for n in 0..total.div_ceil(part_size) {
+    let bytes = (total - n * part_size).min(part_size);
+    copy_range(&mut weights, bytes, &dest.join(format!("weights-{n}")))?;
+  }
+  Ok((model_size, total))
+}
+
+pub(super) fn pack(
+  embedding: &Path,
+  segments: &[PathBuf],
+  capacity: u64,
+  dest: &Path,
+) -> Result<()> {
+  const EMBEDDING_BYTES: u64 = 262144 * 3840 * 2;
+  if !matches!(capacity, 1024 | 2048) || segments.len() != 2 {
+    return Err("Expected two C1024 or C2048 segments".into());
+  }
+  if embedding.metadata()?.len() != EMBEDDING_BYTES {
+    return Err("Invalid embedding table size".into());
+  }
+  let mut lines = format!("specferry-gemma4-12b-c{capacity}-w4a16-m128-session-v1\n");
+  for (i, model) in segments.iter().enumerate() {
+    if !model
+      .as_os_str()
+      .as_encoded_bytes()
+      .ends_with(format!("_seg{i}.rknn").as_bytes())
+    {
+      return Err(format!("Expected stage {i} model, got {}", model.display()).into());
+    }
+    let (len, total) = segment(model, &dest.join(format!("seg{i}")), capacity, 512 << 20)?;
+    lines.push_str(&format!("seg{i}\t{len}\t{total}\n"));
+  }
+  if fs::copy(embedding, dest.join("gemma-4-12b-it.embed.bin"))? != EMBEDDING_BYTES {
+    return Err("Embedding size changed".into());
+  }
+  fs::write(dest.join("session.tsv"), lines)?;
+  Ok(())
+}
+
+#[test]
+fn segment_preserves_block_order_and_rejects_reinterpreted_shapes() -> Result<()> {
+  let root = std::env::temp_dir().join(format!("gemma-stage-{}", std::process::id()));
+  fs::create_dir(&root)?;
+  let model = root.join("text_seg0.rknn");
+  fs::write(&model, b"RKNXtest")?;
+  fs::write(model.with_extension("weight"), b"123456789")?;
+  let mut header = json!({"__metadata__":{"stage":"0"}});
+  let mut data = Vec::new();
+  let mut tables = Vec::new();
+  for (index, width) in [256, 512].into_iter().enumerate() {
+    for kind in ["sin", "cos"] {
+      let name = format!("rope_{kind}_cache_{index}");
+      let start = data.len();
+      let table: Vec<_> = (0..6 * width)
+        .map(|n| ((n + tables.len()) % 251) as u8)
+        .collect();
+      data.extend_from_slice(&table);
+      header[&name] =
+        json!({"dtype":"F16","shape":[1,width/16,1,3,16],"data_offsets":[start,data.len()]});
+      tables.push((name, table));
+    }
+  }
+  let source = model.with_extension("safetensors");
+  let save = |header: &Value| {
+    let bytes = header.to_string().into_bytes();
+    fs::write(
+      &source,
+      [(bytes.len() as u64).to_le_bytes().as_slice(), &bytes, &data].concat(),
+    )
+  };
+  save(&header)?;
+  let dest = root.join("seg0");
+  assert_eq!(segment(&model, &dest, 3, 7)?, (8, 9));
+  assert_eq!(fs::read(dest.join("weights-0"))?, b"1234567");
+  assert_eq!(fs::read(dest.join("weights-1"))?, b"89");
+  for (name, table) in tables {
+    assert_eq!(fs::read(dest.join(format!("{name}.f16")))?, table);
+  }
+  header["rope_cos_cache_0"]["shape"] = json!([1, 3, 256]);
+  save(&header)?;
+  assert!(rotary(&source, &dest, 3)
+    .unwrap_err()
+    .to_string()
+    .contains("rope_cos_cache_0"));
+  fs::remove_dir_all(root)?;
+  Ok(())
+}

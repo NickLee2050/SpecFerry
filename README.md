@@ -14,10 +14,17 @@ SpecFerry研究资源受限设备上的大模型推理，为后续推测执行�
 
 ### 快速开始
 
+离线查询只需Rust 1.85或更新版本。首次执行`cargo build --locked -p specferry`，
+也可使用VS Code的`SpecFerry: first build`任务。VS Code新终端自动加载项目PATH，
+Codex按需配置。用`specferry list`查看命令，用`specferry build --cli`重新编译。
+自定义工具链或SDK可复制[配置样例](.specferry/local.example.toml)到
+`.specferry/local.toml`，参见[终端、VS Code和Codex用法](docs/specferry.md#shells-editors-and-codex)。
+
 1. 先按平台确认SDK、模型包和设备状态。仓库不包含厂商SDK和模型权重。
 2. Python工具使用下方[环境命令](#np101)。RK1828板端运行器可独立执行，按[板端构建说明](docs/rk1828/deployment/qwen4.md#board-build)准备。
-3. 源码位于`src/`，导出、验证和计时工具位于`tools/`。构建产物放在`build/`。实验原始数据和本地工作记录分开保存在`.cache/`下。
+3. 源码位于`framework/`，导出、验证和计时工具位于`tools/`。构建产物放在`build/`。实验原始数据和本地工作记录分开保存在`.cache/`下。
 4. 从[性能对照](docs/rk1828/performance/context-scaling.md)查看各输入长度的首词延迟和解码速度。按相同输入、实际输出和采样策略比较。
+5. 使用[specferry命令行工具](docs/specferry.md)离线汇总性能、规划输出预算、打包模型和比较张量。上述操作无需接入设备。
 
 ## Overview
 
@@ -47,9 +54,18 @@ natural stopping, matched inputs and the limits of the cross-model comparison.
 
 ## Repository layout
 
+Use the [experiment CLI](docs/specferry.md) to inspect local records on either platform.
+Build once with `cargo build --locked -p specferry` or the **SpecFerry: first build**
+task in VS Code. New VS Code terminals inherit the project PATH. Codex configures
+it [on demand](docs/specferry.md#shells-editors-and-codex).
+Use `specferry list` and rebuild with `specferry build --cli`.
+Copy the [optional example](.specferry/local.example.toml) to `.specferry/local.toml`
+for nonstandard toolchains or SDK paths.
+
 ```text
-src/
-  cli/                 C++ command-line entry points
+cli/                   Experiment queries, scheduling, deployment and tensor validation
+framework/
+  cli/                 Runner entry points and length reports
   inference/           Shared requests, generation loop and reports
   supervision/         Independent process deadlines and termination
   io/                  Binary file output
@@ -57,12 +73,11 @@ src/
   devices/np101/api/   NP101 graphs, tensors and SDK integration
     ep/                Host execution policy
     soc/               Board execution policy
-  devices/rk1828/      RKNN3 graph execution and C++ bridge
-    rust/              Rust crate with explicit Cargo paths
-      cli/             Runner entry points and length reports
-      models/          Text, Gemma4 and Qwen4 adapters
-      runtime/         Requests, generation, state and scheduling
-      probes/          Optional graph and layer diagnostics
+  devices/rk1828/      RKNN3 graph execution and legacy C++ bridge
+    runtime/           RKNN3 packages and shared inference exports
+    graph/             Direct SDK and bridge implementations
+    session/           Session lifecycle and callbacks
+    probes/            Optional graph and layer diagnostics
 tools/
   deploy/              Export → package → execute
   reference/           Independent CPU model implementations
@@ -77,7 +92,7 @@ docs/                  Usage, design and validation records
 ```
 
 EP and SoC share model and operator code; the build selects their execution-specific code.
-Generated builds go in `build/`, and local model packages and measurements go in ignored `.cache/`.
+See [workspace layout](docs/workspace.md) for build outputs, model packages and experiment records.
 
 ## Getting started
 
