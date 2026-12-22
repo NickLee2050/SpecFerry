@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+exclude = ["framework/devices/rk1828/rust"]
+members = ["cli", "framework/inference", "framework/supervision"]
+default-members = ["cli", "framework/inference", "framework/supervision"]
+
+[workspace.dependencies]
+specferry-inference = { path = "framework/inference" }
+serde_json = "1"
+libc = "0.2"
