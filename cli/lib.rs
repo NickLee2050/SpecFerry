@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod common;
 pub mod config;
 mod deploy;
+pub mod discovery;
 pub mod experiments;
 pub mod logs;
 pub mod platform;
@@ -45,6 +46,8 @@ pub enum Command {
   Test(build::Test),
   /// Inspect remote hosts and transfer artifacts.
   Remote(remote::Remote),
+  /// Browse commands, targets, profiles and experiment templates offline.
+  List(discovery::List),
   /// Stage or verify a local deployment without opening any device.
   Deploy(deploy::Deploy),
   /// Compare little-endian reference and candidate tensors.
@@ -82,6 +85,7 @@ impl Cli {
       Command::Build(d) => d.run(&path()?),
       Command::Test(d) => d.run(&path()?),
       Command::Remote(d) => d.run(&path()?),
+      Command::List(a) => a.report(),
       Command::Deploy(d) => d.run().map_err(|e| e.to_string()),
       Command::Validate(v) => v.run().map_err(|e| e.to_string()),
       Command::Experiments(a) => catalog::experiments(&path()?, opts, a),

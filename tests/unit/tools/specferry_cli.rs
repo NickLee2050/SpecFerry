@@ -559,3 +559,29 @@ fn tensor_acceptance_handles_block_boundary_and_signed_zero() {
   fs::write(&actual, [0]).unwrap();
   run(&[], 1);
 }
+
+#[test]
+fn discover_offline_without_checkout() {
+  let invoke = |args: &[&str]| {
+    let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
+      .current_dir(std::env::temp_dir())
+      .args(args)
+      .output()
+      .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+  };
+  let page = invoke(&[]);
+  assert!(page.contains("np101-ep") && page.contains("np101-soc"));
+  assert!(page.contains("rust-parity --dry-run") && page.contains("Run on hardware"));
+  assert!(!page.contains('\x1b'));
+  assert!(invoke(&["list", "--compact"]).contains("omitted=0 "));
+  assert!(invoke(&["list", "--format", "man"]).contains(".SH \"specferry bench run\""));
+  let profiles = invoke(&["list", "profiles", "--target", "rk1828", "--json"]);
+  let report: Value = serde_json::from_str(&profiles).unwrap();
+  assert!(report["rows"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|r| r["name"] == "gemma12-w4"));
+}

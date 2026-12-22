@@ -3,7 +3,17 @@ use specferry::{Cli, Command};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-  let cli = Cli::parse();
+  if std::env::args_os().len() == 1 {
+    return specferry::discovery::print_page(specferry::discovery::homepage());
+  }
+  let mut cli = Cli::parse();
+  if let Command::List(args) = &cli.command {
+    // Compact discovery must not hide commands beyond the default ten-row query limit.
+    cli.options.limit.get_or_insert(std::num::NonZeroUsize::MAX);
+    if let Some(text) = args.manual() {
+      return specferry::discovery::print_page(text);
+    }
+  }
   if let Command::Compare(args) = &cli.command {
     if let Err(msg) = args.axis() {
       Cli::command()
