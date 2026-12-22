@@ -1,7 +1,7 @@
 pub mod np101;
 pub mod rk1828;
 
-use crate::common::{child, repository, Options, Platform, Query};
+use crate::common::{child, repository, Options, Platform, Query, NP_RUNS, RK_RUNS};
 use std::path::{Path, PathBuf};
 
 pub const LEDGER: &str = "docs/rk1828/performance/generation-coverage.tsv";
@@ -42,7 +42,7 @@ pub fn source(location: &Path, opts: &Options, metrics: bool) -> Query<(Platform
   // Only inspect immediate children with a known queue signature.
   let mut candidates = vec![];
   if opts.platform != Some(Platform::Np101) {
-    let root = location.join(".cache/rk1828");
+    let root = location.join(RK_RUNS);
     if root.exists() {
       let root = root.canonicalize().map_err(|e| e.to_string())?;
       if !root.starts_with(location) {
@@ -62,9 +62,9 @@ pub fn source(location: &Path, opts: &Options, metrics: bool) -> Query<(Platform
       }
     }
   }
-  let runs = location.join(".cache/runs");
+  let runs = location.join(NP_RUNS);
   if opts.platform != Some(Platform::Rk1828) && runs.join(np101::MARKER).is_file() {
-    child(location, ".cache/runs/np101-recovery-required.json")?;
+    child(location, &format!("{NP_RUNS}/{}", np101::MARKER))?;
     candidates.push((Platform::Np101, runs));
   }
   match candidates.len() {

@@ -1,10 +1,15 @@
 pub mod bench;
+pub mod build;
 pub mod catalog;
 pub mod common;
+pub mod config;
+mod deploy;
 pub mod experiments;
 pub mod logs;
 pub mod platform;
+pub mod remote;
 pub mod status;
+mod validate;
 
 use clap::{Parser, Subcommand};
 use common::{locate, Options, Query, Report};
@@ -12,7 +17,7 @@ use common::{locate, Options, Query, Report};
 #[derive(Parser)]
 #[command(
   version,
-  about = "Inspect experiment records and schedule supervised benchmarks"
+  about = "Manage deployments, validate tensors and run supervised experiments"
 )]
 pub struct Cli {
   #[command(flatten)]
@@ -23,6 +28,22 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+  /// Inspect the workspace layout or diagnose local toolchain and SDK configuration.
+  Doctor(config::Doctor),
+  /// Show resolved child environment settings.
+  Env(config::TargetArgs),
+  /// Run an explicit command with the selected environment.
+  Exec(config::Exec),
+  /// Build isolated target artifacts.
+  Build(build::Build),
+  /// Run offline checks.
+  Test(build::Test),
+  /// Inspect remote hosts and transfer artifacts.
+  Remote(remote::Remote),
+  /// Stage or verify a local deployment without opening any device.
+  Deploy(deploy::Deploy),
+  /// Compare little-endian reference and candidate tensors.
+  Validate(validate::Validate),
   /// Discover archived runs and inspect their evidence.
   Experiments(catalog::Experiments),
   /// Summarize recorded coverage and recovery constraints.
@@ -44,16 +65,24 @@ pub enum Command {
 impl Cli {
   pub fn query(&self) -> Query<Report> {
     let opts = &self.options;
-    let path = locate(opts.location.as_deref())?;
+    let path = || locate(opts.location.as_deref());
     match &self.command {
-      Command::Experiments(a) => catalog::experiments(&path, opts, a),
-      Command::Context(a) => catalog::context(&path, opts, a),
-      Command::Coverage(a) => experiments::coverage(&path, opts, a),
-      Command::Bench(a) => bench::bench(&path, opts, a),
-      Command::Results(f) => experiments::results(&path, opts, f),
-      Command::Compare(c) => experiments::compare(&path, opts, c),
-      Command::Status => status::status(&path, opts),
-      Command::Logs(l) => logs::logs(&path, opts, l),
+      Command::Doctor(d) => d.doctor(&path()?),
+      Command::Env(d) => d.env(&path()?),
+      Command::Exec(d) => d.run(&path()?),
+      Command::Build(d) => d.run(&path()?),
+      Command::Test(d) => d.run(&path()?),
+      Command::Remote(d) => d.run(&path()?),
+      Command::Deploy(d) => d.run().map_err(|e| e.to_string()),
+      Command::Validate(v) => v.run().map_err(|e| e.to_string()),
+      Command::Experiments(a) => catalog::experiments(&path()?, opts, a),
+      Command::Context(a) => catalog::context(&path()?, opts, a),
+      Command::Coverage(a) => experiments::coverage(&path()?, opts, a),
+      Command::Bench(a) => bench::bench(&path()?, opts, a),
+      Command::Results(f) => experiments::results(&path()?, opts, f),
+      Command::Compare(c) => experiments::compare(&path()?, opts, c),
+      Command::Status => status::status(&path()?, opts),
+      Command::Logs(l) => logs::logs(&path()?, opts, l),
     }
   }
 }

@@ -71,6 +71,25 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn layout_reports_loose_files_without_scanning_evidence() {
+  let tree = Scratch::new("layout");
+  tree.write("CMakeLists.txt", "");
+  tree.write("tools/benchmark/fixture", "");
+  tree.write(".cache/rk1828/check/halt", "keep");
+  tree.write(".cache/work/loose.md", "");
+  tree.write("build/host/bin/test", "");
+  tree.write("build/tmp.log", "");
+  let result = query(&tree.0, &["doctor", "--layout"], 0);
+  assert_eq!(result["summary"]["review"], 2);
+  assert_eq!(result["rows"][0]["path"], ".cache/work/loose.md");
+  assert_eq!(result["rows"][1]["path"], "build/tmp.log");
+  assert!(tree.0.join("build/tmp.log").exists());
+  std::os::unix::fs::symlink("rk1828", tree.0.join(".cache/reports")).unwrap();
+  let linked = query(&tree.0, &["doctor", "--layout"], 0);
+  assert_eq!(linked["rows"][0]["reason"], "link not followed");
+}
+
+#[test]
 fn cli_usage_and_discovery() {
   for args in [
     vec!["results", "--limit", "0"],
@@ -475,4 +494,68 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
     .unwrap()
     .iter()
     .any(|row| row["file"] == "stdout.log"));
+}
+
+#[test]
+fn deployment_is_complete_and_never_overwrites() {
+  let dir = Scratch::new("deployment");
+  let src = dir.0.join("source");
+  let dst = dir.0.join("copy");
+  let (from, to) = (src.to_str().unwrap(), dst.to_str().unwrap());
+  let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  dir.write("source/model/data", "abc");
+  dir.write("source/SHA256SUMS", &format!("{sha}  model/data\n"));
+  let stage = ["deploy", "stage", from, to];
+  assert_eq!(query(&dir.0, &stage, 0)["summary"]["payload_files"], 1);
+  query(&dir.0, &stage, 1);
+  dir.write("copy/model/data", "bad");
+  query(&dir.0, &["deploy", "verify", to], 1);
+  dir.write("source/SHA256SUMS", &format!("{sha}  ../copy/model/data\n"));
+  let bad = dir.0.join("bad");
+  query(&dir.0, &["deploy", "stage", from, bad.to_str().unwrap()], 1);
+  assert!(!bad.exists());
+  dir.write("soc/model/data", "abc");
+  dir.write(
+    "soc/bundle.json",
+    &json!({"schema_version":1,"target":"np101-soc-riscv64",
+    "payload_bytes":3,"files":{"model/data":{"bytes":3,"sha256":sha,"executable":false}}})
+    .to_string(),
+  );
+  let soc = dir.0.join("soc");
+  let verify = ["deploy", "verify", soc.to_str().unwrap()];
+  query(&dir.0, &verify, 0);
+  std::os::unix::fs::symlink(&src, soc.join("alias")).unwrap();
+  query(&dir.0, &verify, 1);
+}
+
+#[test]
+fn tensor_acceptance_handles_block_boundary_and_signed_zero() {
+  let dir = Scratch::new("validation");
+  let reference = dir.0.join("reference");
+  let actual = dir.0.join("actual");
+  let run = |args: &[&str], exit| {
+    let mut cmd = vec![
+      "validate",
+      reference.to_str().unwrap(),
+      actual.to_str().unwrap(),
+      "--dtype",
+      "f16",
+    ];
+    cmd.extend_from_slice(args);
+    query(&dir.0, &cmd, exit)["summary"].clone()
+  };
+  let mut data = vec![0u8; 65538];
+  fs::write(&reference, &data).unwrap();
+  data[65537] = 0x80;
+  fs::write(&actual, &data).unwrap();
+  assert_eq!(run(&[], 0)["passed"], true);
+  assert_eq!(run(&["--bitwise"], 1)["first_failed_index"], 32768);
+  data[65537] = 0x3c;
+  fs::write(&actual, &data).unwrap();
+  assert_eq!(run(&["--atol", "1"], 0)["max_abs_error"], 1.);
+  data[65537] = 0x7e;
+  fs::write(&actual, &data).unwrap();
+  run(&[], 1);
+  fs::write(&actual, [0]).unwrap();
+  run(&[], 1);
 }
