@@ -144,7 +144,7 @@ pub fn logs(location: &Path, opts: &Options, args: &Logs) -> Query<Report> {
         if args.job.is_none() && root.join("evidence/queue.log").exists() {
           paths.push(child(&root, "evidence/queue.log")?);
         }
-        for row in queue.rows {
+        'jobs: for row in queue.rows {
           let key = row["record"].as_str().unwrap();
           if args
             .job
@@ -153,15 +153,36 @@ pub fn logs(location: &Path, opts: &Options, args: &Logs) -> Query<Report> {
           {
             continue;
           }
-          match child(&root, &format!("evidence/{key}.log")) {
-            Ok(file) => paths.push(file),
-            Err(e) => report.errors.push(e),
+          // A supervisor can fail before the runner creates stdout.log.
+          let mut found = false;
+          for name in [
+            format!("evidence/{key}.log"),
+            format!("results/{key}/failure.txt"),
+            format!("results/{key}/supervisor.log"),
+            format!("results/{key}/stdout.log"),
+            format!("results/{key}/deferred"),
+          ] {
+            if root
+              .join(&name)
+              .symlink_metadata()
+              .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+              continue;
+            }
+            found = true;
+            if paths.len() == MAX_FILES {
+              report
+                .warnings
+                .push("Reached log file limit. Use --job to narrow the selection.".into());
+              break 'jobs;
+            }
+            match child(&root, &name) {
+              Ok(file) => paths.push(file),
+              Err(e) => report.errors.push(e),
+            }
           }
-          if paths.len() == MAX_FILES {
-            report
-              .warnings
-              .push("Reached log file limit. Use --job to narrow the selection.".into());
-            break;
+          if !found {
+            report.errors.push(format!("No logs found for job {key}"));
           }
         }
       }

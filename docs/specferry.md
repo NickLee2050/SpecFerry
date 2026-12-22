@@ -111,7 +111,9 @@ directory containing the marker to inspect it. A positive run cannot clear it. M
 markers leave recovery unknown. The CLI cannot authorize a device run.
 
 Logs accept a .log file, RK1828 queue, or NP101 run with native, supervisor, monitor,
-postflight or kernel stream logs. Queue queries include the controller log when present
+postflight or kernel stream logs. Queue queries read archived `evidence/<job>.log` files
+and scheduler logs under `results/<job>/`, including failure and deferral diagnostics.
+They include the controller log when present
 and up to 64 files in total. Use --job to narrow the search. Each file contributes at
 most 64 KiB of complete-line starts and 100 trailing lines by default. JSON ranges give
 byte offsets. --errors uses keyword matching after tail selection, groups identical

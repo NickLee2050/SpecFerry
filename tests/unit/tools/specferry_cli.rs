@@ -459,4 +459,20 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
     .is_file());
   assert!(dir.join("bad/control/halt").is_file());
   assert!(!dir.join("bad/results/grouped-0005/accepted.json").exists());
+  let logs = query(&dir.join("bad"), &["logs", "--job", "grouped-0005"], 0);
+  assert_eq!(logs["summary"]["files"], 3);
+  assert!(logs["rows"].as_array().unwrap().iter().any(|row| {
+    row["file"] == "failure.txt"
+      && row["message"]
+        .as_str()
+        .unwrap()
+        .contains("Isolation mismatch")
+  }));
+  let logs = query(&dir.join("good"), &["logs"], 0);
+  assert_eq!(logs["summary"]["files"], 10);
+  assert!(logs["rows"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|row| row["file"] == "stdout.log"));
 }
