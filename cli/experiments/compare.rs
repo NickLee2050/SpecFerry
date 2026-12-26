@@ -1,5 +1,5 @@
 use super::{accept, load, Comparison};
-use crate::common::{locate, Options, Query, Report};
+use crate::common::{locate, Query, Report};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -101,15 +101,15 @@ fn pair(a: &Value, b: &Value, issue: Option<String>) -> Value {
   row
 }
 
-pub fn compare(location: &Path, opts: &Options, args: &Comparison) -> Query<Report> {
+pub fn compare(location: &Path, args: &Comparison) -> Query<Report> {
   let (axis, base, candidate) = args.axis()?;
-  let mut data = load(location, opts, &args.filters)?;
+  let mut data = load(location, &args.filters)?;
   let (left, right): (Vec<_>, Vec<_>) = if let Some(path) = &args.candidate {
     let other = locate(Some(path))?;
     if !location.is_file() || !other.is_file() || location == other {
       return Err("Choose two distinct files".into());
     }
-    let other = load(&other, opts, &args.filters)?;
+    let other = load(&other, &args.filters)?;
     data.errors.extend(other.errors);
     (data.rows, other.rows)
   } else {

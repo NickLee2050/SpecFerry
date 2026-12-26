@@ -54,7 +54,7 @@ fn query(path: &Path, args: &[&str], exit: i32) -> Value {
 struct Scratch(PathBuf);
 impl Scratch {
   fn new(name: &str) -> Self {
-    let path = std::env::temp_dir().join(format!("specferry test {name} {}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("sf fixture {name} {}", std::process::id()));
     fs::create_dir(&path).unwrap();
     Self(path)
   }
@@ -75,16 +75,22 @@ fn shell_settings_are_optional_and_quote_local_paths() {
   let tree = Scratch::new("shell");
   tree.write("CMakeLists.txt", "");
   tree.write("tools/benchmark/fixture", "");
-  let defaults = query(&tree.0, &["env"], 0);
+  let defaults = query(&tree.0, &["manage", "env", "--paths"], 0);
   tree.write(
     ".specferry/local.toml",
     include_str!("../../../.specferry/local.example.toml"),
   );
-  assert_eq!(defaults, query(&tree.0, &["env"], 0));
+  assert_eq!(defaults, query(&tree.0, &["manage", "env", "--paths"], 0));
   let value = "rust's $(exit 1) $HOME";
   let exports = Command::new(env!("CARGO_BIN_EXE_specferry"))
     .current_dir(&tree.0)
-    .args(["env", "--shell", "--set", &format!("cargo_home={value}")])
+    .args([
+      "manage",
+      "env",
+      "--shell",
+      "--set",
+      &format!("cargo_home={value}"),
+    ])
     .output()
     .unwrap();
   assert!(exports.status.success());
@@ -100,7 +106,7 @@ fn shell_settings_are_optional_and_quote_local_paths() {
     .status()
     .unwrap();
   assert!(status.success());
-  query(&tree.0, &["env", "--shell"], 2);
+  query(&tree.0, &["manage", "env", "--shell"], 2);
 }
 
 #[test]
@@ -112,23 +118,37 @@ fn layout_reports_loose_files_without_scanning_evidence() {
   tree.write(".cache/work/loose.md", "");
   tree.write("build/host/bin/test", "");
   tree.write("build/tmp.log", "");
-  let result = query(&tree.0, &["doctor", "--layout"], 0);
+  let result = query(&tree.0, &["manage", "workspace"], 0);
   assert_eq!(result["summary"]["review"], 2);
   assert_eq!(result["rows"][0]["path"], ".cache/work/loose.md");
   assert_eq!(result["rows"][1]["path"], "build/tmp.log");
   assert!(tree.0.join("build/tmp.log").exists());
   std::os::unix::fs::symlink("rk1828", tree.0.join(".cache/reports")).unwrap();
-  let linked = query(&tree.0, &["doctor", "--layout"], 0);
+  let linked = query(&tree.0, &["manage", "workspace"], 0);
   assert_eq!(linked["rows"][0]["reason"], "link not followed");
 }
 
 #[test]
 fn cli_usage_and_discovery() {
   for args in [
-    vec!["results", "--limit", "0"],
-    vec!["status", "--json", "--verbose"],
-    vec!["compare", "--backend", "session"],
-    vec!["compare", "--precision", "w6,W6A16"],
+    vec!["analyze", "performance", "--limit", "0"],
+    vec!["manage", "jobs", "--json", "--verbose"],
+    vec![
+      "analyze",
+      "performance",
+      "--view",
+      "compare",
+      "--backend",
+      "session",
+    ],
+    vec![
+      "analyze",
+      "performance",
+      "--view",
+      "compare",
+      "--precision",
+      "w6,W6A16",
+    ],
   ] {
     let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
       .args(args)
@@ -138,18 +158,32 @@ fn cli_usage_and_discovery() {
   }
   let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
     .current_dir(root().join("docs"))
-    .args(["results", "--model", "missing", "--json"])
+    .args([
+      "analyze",
+      "performance",
+      "--model",
+      "qwen4-9b-a3b",
+      "--input",
+      "99999",
+      "--json",
+    ])
     .output()
     .unwrap();
   assert!(output.status.success());
   let value: Value = serde_json::from_slice(&output.stdout).unwrap();
   assert_eq!(value["total"], 0);
-  assert!(query(&root().join("unknown"), &["results"], 1).is_null());
+  assert!(query(
+    &root(),
+    &["analyze", "performance", "--model", "missing"],
+    1
+  )
+  .is_null());
+  assert!(query(&root().join("unknown"), &["analyze", "performance"], 1).is_null());
 }
 
 #[test]
 fn published_ledger() {
-  let report = query(&root(), &["results", "--limit", "1"], 0);
+  let report = query(&root(), &["analyze", "performance", "--limit", "1"], 0);
   assert_eq!(report["total"], 154);
   assert_eq!(
     report["summary"]["scopes"],
@@ -158,6 +192,9 @@ fn published_ledger() {
   let report = query(
     &root(),
     &[
+      "analyze",
+      "performance",
+      "--view",
       "compare",
       "--model",
       "qwen3.5-0.8b",
@@ -184,7 +221,15 @@ fn real_np101_timings() {
     ("ep", 16, 6.971383371, 2.2719253749796136),
   ] {
     let path = root().join("tests/fixtures/specferry").join(mode);
-    let report = query(&path, &["results", "--platform", "np101"], 0);
+    let report = query(&path, &["analyze", "performance"], 0);
+    let target = format!("np101-{mode}");
+    let measured = query(&path, &["analyze", "performance", "--target", &target], 0);
+    assert_eq!(measured["rows"][0]["target"], target);
+    assert_eq!(measured["rows"][0]["ttft_s"], report["rows"][0]["ttft_s"]);
+    assert_eq!(
+      measured["rows"][0]["decode_tok_s"],
+      report["rows"][0]["decode_tok_s"]
+    );
     let row = &report["rows"][0];
     assert_eq!(row["backend"], mode);
     assert_eq!(row["output"], n);
@@ -211,7 +256,7 @@ fn np101_reads_each_measured_repeat_before_the_summary() {
   ] {
     run.write(&format!("board/native/{name}.json"), "{}");
   }
-  let report = query(&run.0, &["results", "--platform", "np101"], 0);
+  let report = query(&run.0, &["analyze", "performance"], 0);
   assert_eq!(report["total"], 3);
   assert_eq!(report["incomplete"], false);
 }
@@ -228,7 +273,7 @@ fn preserves_valid_rows_after_failure() {
     r#"{"tokens":[1,2],"total_seconds":1,"first_token_seconds":1}"#,
   );
   d.write("measured.2.json", "{");
-  let x = query(&d.0, &["results"], 1);
+  let x = query(&d.0, &["analyze", "performance"], 1);
   assert_eq!(x["incomplete"], true);
   assert_eq!(x["total"], 1);
   assert_eq!(x["rows"][0]["output_tok_s"], 1.0);
@@ -245,7 +290,14 @@ fn no_implicit_request_identity() {
   let d = Scratch::new("paired");
   let head = RESULTS_HEADER;
   let row = "M\tB\tw4\t3\t64\t2\t2\teos\t1\tsingle\t1\t2\t1\t1\tS\t";
-  let args = ["compare", "--precision", "w4,w6"];
+  let args = [
+    "analyze",
+    "performance",
+    "--view",
+    "compare",
+    "--precision",
+    "w4,w6",
+  ];
   let file = d.0.join("pair.tsv");
   let candidate = row.replace("w4", "w6");
   d.write("pair.tsv", &format!("{head}{row}\n{candidate}\n"));
@@ -288,12 +340,12 @@ fn final_event_and_fault_hold() {
     ),
   );
   d.write("control/halt", "");
-  let report = query(&d.0, &["status"], 0);
+  let report = query(&d.0, &["manage", "jobs", "--status"], 0);
   assert_eq!(report["warnings"], 1);
   assert_eq!(report["summary"]["controller"], "held");
   assert_eq!(report["summary"]["counts"], json!({"done":1,"deferred":1}));
   assert!(report["summary"]["eta"].is_null());
-  let missing = query(&d.0, &["logs", "--job", "b"], 1);
+  let missing = query(&d.0, &["manage", "jobs", "--log", "--name", "b"], 1);
   assert_eq!(missing["incomplete"], true);
 }
 
@@ -302,14 +354,14 @@ fn recovery_is_independent_of_success() {
   let d = Scratch::new("health");
   d.write("result.json", r#"{"clean":true}"#);
   assert_eq!(
-    query(&d.0, &["status"], 0)["summary"]["recovery"],
+    query(&d.0, &["manage", "jobs", "--status"], 0)["summary"]["recovery"],
     "unknown"
   );
   d.write("np101-recovery-required.json", r#"{"reason":"test"}"#);
   d.write("preflight.json", r#"{"passed":true}"#);
   d.write("incident.json", r#"{"reason":"fault"}"#);
   d.write("health.json", r#"{"clean":false}"#);
-  let report = query(&d.0.join("result.json"), &["status"], 0);
+  let report = query(&d.0.join("result.json"), &["manage", "jobs", "--status"], 0);
   let archived = query(
     &d.0,
     &["manage", "env", "--target", "np101-soc", "--show"],
@@ -320,7 +372,7 @@ fn recovery_is_independent_of_success() {
   assert_eq!(report["summary"]["recovery"], "required");
   d.write("np101-recovery-required.json", "{");
   assert_eq!(
-    query(&d.0, &["status"], 1)["summary"]["recovery"],
+    query(&d.0, &["manage", "jobs", "--status"], 1)["summary"]["recovery"],
     "required"
   );
 }
@@ -335,12 +387,20 @@ fn bounded_log_groups() {
       "error".repeat(15000)
     ),
   );
-  let report = query(&d.0, &["logs", "--errors", "--tail", "3"], 0);
+  let report = query(
+    &d.0,
+    &["manage", "jobs", "--log", "--errors", "--tail", "3"],
+    0,
+  );
   assert_eq!(report["total"], 1);
+  assert_eq!(report["summary"]["ranges"].as_array().unwrap().len(), 1);
   assert_eq!(report["rows"][0]["count"], 2);
   assert_eq!(report["rows"][0]["last_time"], "2026-12-20T00:01:00Z");
   assert!(report["rows"][0]["byte"].as_u64().unwrap() > 65536);
-  assert_eq!(query(&d.0, &["logs", "--tail", "2"], 0)["total"], 2);
+  assert_eq!(
+    query(&d.0, &["manage", "jobs", "--log", "--tail", "2"], 0)["total"],
+    2
+  );
 }
 
 #[cfg(unix)]
@@ -354,7 +414,10 @@ fn logs_cannot_follow_external_links() {
   );
   d.write("outside.log", "must not appear");
   std::os::unix::fs::symlink(d.0.join("outside.log"), d.0.join("queue/evidence/job.log")).unwrap();
-  assert_eq!(query(&d.0.join("queue"), &["logs"], 1)["total"], 0);
+  assert_eq!(
+    query(&d.0.join("queue"), &["manage", "jobs", "--log"], 1)["total"],
+    0
+  );
 }
 
 #[test]
@@ -369,11 +432,11 @@ fn estimate_requires_consistent_serial_evidence() {
   }
   d.write("evidence/tasks.tsv", &events);
   assert_eq!(
-    query(&d.0, &["status"], 0)["summary"]["eta"]["remaining_s"],
+    query(&d.0, &["manage", "jobs", "--status"], 0)["summary"]["eta"]["remaining_s"],
     10.0
   );
   d.write("control/jobs", "a run\nb run\nc run\nd build\n");
-  assert!(query(&d.0, &["status"], 0)["summary"]["eta"].is_null());
+  assert!(query(&d.0, &["manage", "jobs", "--status"], 0)["summary"]["eta"].is_null());
 }
 
 #[test]
@@ -394,7 +457,14 @@ fn cross_platform_requires_same_request_and_timing() {
     "request_id": "R"
   });
   let file = d.0.join("device/measured.0.json");
-  let args = ["compare", "--candidate", file.to_str().unwrap()];
+  let args = [
+    "analyze",
+    "performance",
+    "--view",
+    "compare",
+    "--candidate",
+    file.to_str().unwrap(),
+  ];
   d.write("device/measured.0.json", &np.to_string());
   let report = query(&d.0.join("runs.tsv"), &args, 0);
   assert_eq!(report["rows"][0]["decode_x"], 0.5);
@@ -414,9 +484,13 @@ fn repository_requires_explicit_queue_when_ambiguous() {
     d.write(&format!(".cache/rk1828/{q}/control/jobs"), "a build\n");
     d.write(&format!(".cache/rk1828/{q}/evidence/tasks.tsv"), "");
   }
-  assert!(query(&d.0, &["status"], 1).is_null());
+  assert!(query(&d.0, &["manage", "jobs", "--status"], 1).is_null());
   assert_eq!(
-    query(&d.0.join(".cache/rk1828/one"), &["status"], 0)["total"],
+    query(
+      &d.0.join(".cache/rk1828/one"),
+      &["manage", "jobs", "--status"],
+      0
+    )["total"],
     1
   );
 }
@@ -433,7 +507,7 @@ fn controller_only_shell_errors() {
     "evidence/queue.log",
     "2026-12-20T12:59:54+08:00\tqueue\tstarted\t123\nline 33: bad substitution\n",
   );
-  let x = query(&d.0, &["logs", "--errors"], 0);
+  let x = query(&d.0, &["manage", "jobs", "--log", "--errors"], 0);
   assert_eq!(x["rows"][0]["file"], "queue.log");
   assert_eq!(x["rows"][0]["time"], "2026-12-20T12:59:54+08:00");
   assert_eq!(x["rows"][0]["message"], "line 33: bad substitution");
@@ -441,14 +515,14 @@ fn controller_only_shell_errors() {
 
 #[test]
 fn coverage_counts_selected_rows_once() {
-  let report = query(&root(), &["coverage", "--features"], 0);
+  let report = query(&root(), &["analyze", "coverage", "--features"], 0);
   assert_eq!(report["summary"]["records"], 154);
   assert_eq!(report["summary"]["executed"], 150);
   assert_eq!(report["summary"]["scopes"]["diagnostic"], 14);
   assert_eq!(report["summary"]["scopes"]["excluded-capacity"], 4);
   let soc = query(
     &root().join("tests/fixtures/specferry/soc"),
-    &["coverage"],
+    &["analyze", "coverage"],
     0,
   );
   assert_eq!(soc["summary"]["executed"], 1);
@@ -474,7 +548,7 @@ fn screening_aliases_do_not_replace_controls_or_change_caps() {
     for mode in ["independent", "compare", "grouped"] {
       let result = query(
         &dir.0.join("jobs.tsv"),
-        &["bench", "schedule", "--profile", profile, "--mode", mode],
+        &["bench", "requests", "--profile", profile, "--mode", mode],
         0,
       );
       let expected = if mode == "grouped" {
@@ -514,7 +588,7 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
   cmd
     .args([
       "bench",
-      "schedule",
+      "requests",
       "--mode",
       "compare",
       "--profile",
@@ -527,7 +601,7 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
     let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
       .args([
         "bench",
-        "schedule",
+        "requests",
         "--profile",
         profile,
         "--budget",
@@ -572,7 +646,11 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
     .is_file());
   assert!(dir.join("bad/control/halt").is_file());
   assert!(!dir.join("bad/results/grouped-0005/accepted.json").exists());
-  let logs = query(&dir.join("bad"), &["logs", "--job", "grouped-0005"], 0);
+  let logs = query(
+    &dir.join("bad"),
+    &["manage", "jobs", "--log", "--name", "grouped-0005"],
+    0,
+  );
   assert_eq!(logs["summary"]["files"], 3);
   assert!(logs["rows"].as_array().unwrap().iter().any(|row| {
     row["file"] == "failure.txt"
@@ -581,7 +659,7 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
         .unwrap()
         .contains("Isolation mismatch")
   }));
-  let logs = query(&dir.join("good"), &["logs"], 0);
+  let logs = query(&dir.join("good"), &["manage", "jobs", "--log"], 0);
   assert_eq!(logs["summary"]["files"], 10);
   assert!(logs["rows"]
     .as_array()
@@ -599,14 +677,25 @@ fn deployment_is_complete_and_never_overwrites() {
   let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
   dir.write("source/model/data", "abc");
   dir.write("source/SHA256SUMS", &format!("{sha}  model/data\n"));
-  let stage = ["deploy", "stage", from, to];
+  let stage = ["manage", "artifacts", "--stage", from, "--output", to];
   assert_eq!(query(&dir.0, &stage, 0)["summary"]["payload_files"], 1);
   query(&dir.0, &stage, 1);
   dir.write("copy/model/data", "bad");
-  query(&dir.0, &["deploy", "verify", to], 1);
+  query(&dir.0, &["manage", "artifacts", "--verify", to], 1);
   dir.write("source/SHA256SUMS", &format!("{sha}  ../copy/model/data\n"));
   let bad = dir.0.join("bad");
-  query(&dir.0, &["deploy", "stage", from, bad.to_str().unwrap()], 1);
+  query(
+    &dir.0,
+    &[
+      "manage",
+      "artifacts",
+      "--stage",
+      from,
+      "--output",
+      bad.to_str().unwrap(),
+    ],
+    1,
+  );
   assert!(!bad.exists());
   dir.write("soc/model/data", "abc");
   dir.write(
@@ -616,7 +705,7 @@ fn deployment_is_complete_and_never_overwrites() {
     .to_string(),
   );
   let soc = dir.0.join("soc");
-  let verify = ["deploy", "verify", soc.to_str().unwrap()];
+  let verify = ["manage", "artifacts", "--verify", soc.to_str().unwrap()];
   query(&dir.0, &verify, 0);
   std::os::unix::fs::symlink(&src, soc.join("alias")).unwrap();
   query(&dir.0, &verify, 1);
@@ -629,8 +718,12 @@ fn tensor_acceptance_handles_block_boundary_and_signed_zero() {
   let actual = dir.0.join("actual");
   let run = |args: &[&str], exit| {
     let mut cmd = vec![
-      "validate",
+      "analyze",
+      "output",
+      "--check",
+      "--reference",
       reference.to_str().unwrap(),
+      "--actual",
       actual.to_str().unwrap(),
       "--dtype",
       "f16",
@@ -647,6 +740,21 @@ fn tensor_acceptance_handles_block_boundary_and_signed_zero() {
   data[65537] = 0x3c;
   fs::write(&actual, &data).unwrap();
   assert_eq!(run(&["--atol", "1"], 0)["max_abs_error"], 1.);
+  let mut analyze = vec![
+    "analyze",
+    "output",
+    "--reference",
+    reference.to_str().unwrap(),
+    "--actual",
+    actual.to_str().unwrap(),
+    "--dtype",
+    "f16",
+  ];
+  let diagnostic = query(&dir.0, &analyze, 0);
+  assert_eq!(diagnostic["summary"]["passed"], false);
+  assert!(diagnostic["summary"]["relative_l2"].is_null());
+  analyze.push("--check");
+  assert_eq!(query(&dir.0, &analyze, 1)["summary"]["failed_elements"], 1);
   data[65537] = 0x7e;
   fs::write(&actual, &data).unwrap();
   run(&[], 1);
@@ -669,9 +777,9 @@ fn discover_offline_without_checkout() {
   assert!(page.contains("np101-ep") && page.contains("np101-soc"));
   assert!(page.contains("rust-parity --dry-run") && page.contains("Run on hardware"));
   assert!(!page.contains('\x1b'));
-  assert!(invoke(&["list", "--compact"]).contains("omitted=0 "));
-  assert!(invoke(&["list", "--format", "man"]).contains(".SH \"specferry bench run\""));
-  let profiles = invoke(&["list", "profiles", "--target", "rk1828", "--json"]);
+  assert!(invoke(&["help", "--compact"]).contains("omitted=0 "));
+  assert!(invoke(&["help", "--format", "man"]).contains(".SH \"specferry bench parity\""));
+  let profiles = invoke(&["help", "profiles", "--target", "rk1828", "--json"]);
   let report: Value = serde_json::from_str(&profiles).unwrap();
   assert!(report["rows"]
     .as_array()
@@ -679,3 +787,6 @@ fn discover_offline_without_checkout() {
     .iter()
     .any(|r| r["name"] == "gemma12-w4"));
 }
+
+#[path = "specferry_workflow.rs"]
+mod workflow;

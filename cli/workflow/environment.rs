@@ -1,5 +1,5 @@
 use super::{
-  error, legacy,
+  error,
   registry::{read, Catalog},
 };
 use crate::{
@@ -12,8 +12,23 @@ use std::path::Path;
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("operation")
-  .args(["init","show","check","refresh","retire","restore"])))]
+  .args(["init","show","check","refresh","retire","restore","shell","exec","paths"])))]
 pub struct Environment {
+  /// Print shell exports for one local target.
+  #[arg(long,conflicts_with_all=["json","compact","verbose","limit","dry_run","device"])]
+  pub shell: bool,
+  /// Execute a local utility after -- in the selected target environment.
+  #[arg(long, requires="argv",
+    conflicts_with_all=["json","compact","verbose","limit","dry_run","device"])]
+  pub exec: bool,
+  #[arg(last = true, requires = "exec", value_name = "COMMAND")]
+  argv: Vec<std::ffi::OsString>,
+  /// Inspect resolved local tool and SDK settings.
+  #[arg(long,conflicts_with_all=["dry_run","device"])]
+  paths: bool,
+  /// Override one path for --shell, --paths or --exec only.
+  #[arg(long = "set", value_name = "KEY=PATH")]
+  overrides: Vec<String>,
   /// Fill missing discovery records without editing manual settings.
   #[arg(long)]
   init: bool,
@@ -50,9 +65,9 @@ pub struct Environment {
 fn observe(root: &Path, host: &str, adapter: &str) -> Query<Value> {
   let mut record = json!({"checked":time::OffsetDateTime::now_utc().unix_timestamp()});
   let report = if host != "local" {
-    legacy(root, &["remote", "doctor"])?
+    crate::remote::Action::Inspect.run(root)?
   } else {
-    legacy(root, &["doctor", adapter])?
+    crate::config::TargetArgs::new(adapter, vec![])?.check(root)?
   };
   if !report.errors.is_empty() {
     return Err(report.errors.join(", "));
@@ -110,7 +125,26 @@ fn encode(data: &Value) -> Query<String> {
 }
 
 impl Environment {
+  fn local(&self, root: &Path) -> Query<crate::config::TargetArgs> {
+    if self.host != "local" {
+      return Err("This action requires a local environment".into());
+    }
+    super::local_target(root, &self.targets, self.overrides.clone())
+  }
+  pub fn exports(&self, root: &Path) -> Query<String> {
+    self.local(root)?.exports(root)
+  }
   pub fn run(&self, root: &Path) -> Query<Report> {
+    if self.exec {
+      return self.local(root)?.execute(root, &self.argv);
+    }
+    if self.paths {
+      return self.local(root)?.env(root);
+    }
+    if !self.overrides.is_empty() {
+      return Err("--set requires --paths, --exec or --shell".into());
+    }
+
     if self.host != "local" && self.host != crate::remote::HOST {
       return Err("Unknown compile host".into());
     }
@@ -124,7 +158,7 @@ impl Environment {
         .iter()
         .all(|t| matches!(t.as_str(), "np101-ep" | "np101-soc"))
     {
-      return legacy(root, &["status"]);
+      return crate::status::status(root);
     }
     if self.retire || self.restore {
       if self.host != "local" {

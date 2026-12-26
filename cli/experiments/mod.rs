@@ -1,31 +1,20 @@
 mod compare;
-use crate::common::{Options, Platform, Query, Report};
+use crate::common::{Platform, Query, Report};
 use crate::platform::{np101, rk1828, source};
-use clap::Args;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct Filters {
-  #[arg(long)]
-  model: Option<String>,
-  /// Backend name, or baseline,candidate in compare.
-  #[arg(long)]
-  backend: Option<String>,
-  /// Decoder precision such as w6, or baseline,candidate in compare.
-  #[arg(long)]
-  precision: Option<String>,
-  /// Exact input token count.
-  #[arg(long)]
-  input: Option<u64>,
+  pub model: Option<String>,
+  pub backend: Option<String>,
+  pub precision: Option<String>,
+  pub input: Option<u64>,
 }
 
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct Comparison {
-  #[command(flatten)]
   pub filters: Filters,
-  /// Compare --location against this second explicit data file.
-  #[arg(long, requires = "location")]
   pub candidate: Option<PathBuf>,
 }
 
@@ -51,8 +40,8 @@ fn accept(row: &Value, key: &str, filter: Option<&str>) -> bool {
   })
 }
 
-fn load(location: &Path, opts: &Options, f: &Filters) -> Query<Report> {
-  let (kind, path) = source(location, opts, true)?;
+fn load(location: &Path, f: &Filters) -> Query<Report> {
+  let (kind, path) = source(location, true)?;
   let mut report = Report::new(&[
     "model",
     "backend",
@@ -91,8 +80,8 @@ fn load(location: &Path, opts: &Options, f: &Filters) -> Query<Report> {
   Ok(report)
 }
 
-pub fn results(location: &Path, opts: &Options, filters: &Filters) -> Query<Report> {
-  let mut report = load(location, opts, filters)?;
+pub fn results(location: &Path, filters: &Filters) -> Query<Report> {
+  let mut report = load(location, filters)?;
   let mut scopes = std::collections::BTreeMap::new();
   for row in &report.rows {
     *scopes
@@ -105,17 +94,13 @@ pub fn results(location: &Path, opts: &Options, filters: &Filters) -> Query<Repo
 
 pub use compare::compare;
 
-#[derive(Args)]
 pub struct Coverage {
-  #[command(flatten)]
-  filters: Filters,
-  /// Split counts by the selected execution path.
-  #[arg(long)]
-  features: bool,
+  pub filters: Filters,
+  pub features: bool,
 }
 
-pub fn coverage(location: &Path, opts: &Options, args: &Coverage) -> Query<Report> {
-  let data = results(location, opts, &args.filters)?;
+pub fn coverage(location: &Path, args: &Coverage) -> Query<Report> {
+  let data = results(location, &args.filters)?;
   let mut report = Report::new(&[
     "model",
     "backend",

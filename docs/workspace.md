@@ -1,6 +1,6 @@
 # Build outputs and local records
 
-Run `specferry doctor --layout` from a checkout to identify loose files or
+Run `specferry manage workspace` from a checkout to identify loose files or
 unexpected entries in `build/`, `.cache/` and `.cache/work/`. The command is
 read-only. It skips missing directories and does not walk builds, packages
 or experiment trees. A reported path needs review, never automatic removal.
@@ -13,6 +13,7 @@ under the repository's `build/`. Never create a `bin/` under source or tests.
 | Path under `build/` | Owner and purpose |
 | --- | --- |
 | `cargo/` | Cargo workspace targets, including `debug/specferry` |
+| `workflow/<job>-<attempt>/` | CLI binaries pinned for dependent benchmarks |
 | `<target>/<backend>/<mode>/` | CLI-managed CMake tree with its own `bin/`, Cargo output and `build.json` |
 | `checks/<purpose>-<id>/` | Isolated compiler checks and temporary executables |
 | `man/` | Generated manual pages |
@@ -41,6 +42,7 @@ storage. Check the [storage rules](rk1828/deployment/storage.md) before staging.
 | `transfers/<package>/` | Resumable copy from the compiler host, separate from the final destination |
 | `reports/<purpose>-<id>/` | Offline checks, reports and logs, including failed attempts |
 | `specferry/`, `ruff/` | Tool dependencies and caches |
+| `specferry/scheduler/` | Durable job state, immutable event revisions and ownership locks. Preserve across restarts |
 | `work/plans/`, `work/handoffs/`, `work/archive/` | Current plans, handoffs and superseded material |
 
 Separate `scratch/` from `evidence/` at creation. Board runs also use

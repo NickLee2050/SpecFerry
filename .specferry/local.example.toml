@@ -28,3 +28,17 @@
 # gemma-rk = ".specferry/parity/adapter-rust"
 # qwen-control = ".specferry/parity/adapter-cpp"
 # qwen-rk = ".specferry/parity/adapter-rust"
+
+# Optional workflow settings. See docs/cli/workflows.md before enabling a supervisor.
+# [scheduler]
+# compile_slots = 2
+# [workflow]
+# targets = ["rk1828"]
+# [workflow.target-options.rk1828]
+# backend = "specferry"
+# [supervisors]
+# qwen4-9b-a3b-w6 = ".specferry/adapters/qwen4-w6"
+# [export]
+# libraries = "/path/on/compiler/to/libraries"
+# toolkit = "/path/on/compiler/to/toolkit"
+# verified_home = "/path/on/compiler/to/verified-worker-home"

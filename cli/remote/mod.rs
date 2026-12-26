@@ -1,5 +1,4 @@
 use crate::common::{Query, Report};
-use clap::{Args, Subcommand};
 use serde_json::json;
 use std::{
   fs,
@@ -7,39 +6,27 @@ use std::{
   process::Command,
 };
 
-#[derive(Args)]
-pub struct Remote {
-  #[command(subcommand)]
-  action: Action,
-  /// Show transport arguments without contacting a host.
-  #[arg(long, global = true)]
-  dry_run: bool,
-}
-
-#[derive(Subcommand)]
-enum Action {
-  /// Inspect compiler host free space and tools.
-  Doctor,
-  /// Execute a trusted model export script on the compiler host.
+pub(crate) enum Action {
+  Inspect,
   Compile {
     name: String,
     script: PathBuf,
-    #[arg(long)]
-    scratch_mib: std::num::NonZeroU64,
-    #[arg(long)]
-    package_mib: std::num::NonZeroU64,
-    /// Stage large exports under the remote model workspace when /tmp is constrained.
-    #[arg(long)]
-    home_scratch: bool,
-    /// Release a newly created isolated scratch tree after verified publication.
-    #[arg(long)]
-    disposable: bool,
-    /// Reserve memory for this worker alongside other SpecFerry workers.
-    #[arg(long, default_value = "1")]
-    memory_mib: std::num::NonZeroU64,
+    scratch_mib: u64,
+    package_mib: u64,
+    memory_mib: u64,
   },
-  /// Download a persistent package and verify before publication.
-  Fetch { name: String, output: PathBuf },
+  Fetch {
+    name: String,
+    output: PathBuf,
+  },
+}
+
+pub(crate) fn fetch(root: &Path, name: &str, output: &Path) -> Query<Report> {
+  Action::Fetch {
+    name: name.to_owned(),
+    output: output.to_owned(),
+  }
+  .run(root)
 }
 
 pub(crate) const HOST: &str = "fpga03";
@@ -202,15 +189,11 @@ done"#;
   Ok(report)
 }
 
-impl Remote {
+impl Action {
   pub fn run(&self, root: &Path) -> Query<Report> {
     let mut report = Report::new(&["command", "output"]);
-    report.summary = json!({"host":HOST,"preview":self.dry_run});
+    report.summary = json!({"host":HOST,"preview":false});
     let run = |cmd: &mut Command| -> Query<String> {
-      let command = format!("{cmd:?}");
-      if self.dry_run {
-        return Ok(command);
-      }
       let output = cmd.output().map_err(|e| e.to_string())?;
       let text = String::from_utf8_lossy(&output.stdout);
       if !output.status.success() {
@@ -223,8 +206,8 @@ impl Remote {
       }
       Ok(text.trim().to_owned())
     };
-    let (action, output) = match &self.action {
-      Action::Doctor => (
+    let (action, output) = match self {
+      Action::Inspect => (
         "doctor",
         run(ssh().arg(concat!(
           "df -Ph /tmp \"$HOME\" && getconf _NPROCESSORS_ONLN && ",
@@ -236,35 +219,25 @@ impl Remote {
         script,
         scratch_mib,
         package_mib,
-        home_scratch,
-        disposable,
         memory_mib,
       } => {
         check_name(name)?;
         if [scratch_mib, package_mib, memory_mib]
           .iter()
-          .any(|v| v.get() > u32::MAX as u64)
+          .any(|v| **v == 0 || **v > u32::MAX as u64)
         {
-          return Err("Resource values must fit unsigned 32-bit MiB".into());
+          return Err("Resource values must be positive 32-bit MiB counts".into());
         }
         let script = fs::File::open(script).map_err(|e| e.to_string())?;
         let mut cmd = ssh();
-        let storage = if *home_scratch { "home" } else { "tmp" };
-        let retention = if *disposable { "disposable" } else { "keep" };
         let script_body = format!("{VERIFY}{COMPILE}");
         let command = shlex::try_quote(&script_body).map_err(|e| e.to_string())?;
         cmd
           .arg(format!(
-            "bash -c {command} -- {name} {scratch_mib} {package_mib} {storage} \
-             {retention} {memory_mib}"
+            "bash -c {command} -- {name} {scratch_mib} {package_mib} tmp \
+             disposable {memory_mib}"
           ))
           .stdin(script);
-        if self.dry_run {
-          report
-            .rows
-            .push(json!({"command":"compile","output":run(&mut cmd)?}));
-          return Ok(report);
-        }
         let output = cmd.output().map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&output.stdout);
         if output.status.code() == Some(75)
@@ -304,9 +277,7 @@ impl Remote {
           ])
           .arg(&source)
           .arg(&staging);
-        let mut verify = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-        verify.args(["deploy", "stage"]).arg(&staging).arg(output);
-        if !self.dry_run {
+        {
           let (parent, cache) = (
             output
               .parent()
@@ -348,10 +319,9 @@ impl Remote {
             }
           }
         }
-        (
-          "fetch",
-          format!("{}\n{}", run(&mut sync)?, run(&mut verify)?),
-        )
+        let result = run(&mut sync)?;
+        crate::deploy::stage(&staging, output).map_err(|e| e.to_string())?;
+        ("fetch", result)
       }
     };
     report.rows.push(json!({"command":action,"output":output}));

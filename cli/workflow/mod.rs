@@ -1,21 +1,18 @@
 //! Workflow commands share a catalog and delegate to the original execution adapters.
+mod analysis;
+mod binding;
 mod environment;
+pub(crate) mod history;
 mod manage;
+pub(crate) mod plan;
 pub(crate) mod registry;
 
+pub use analysis::Analyze;
 pub use manage::Manage;
+pub(crate) use plan::Task;
+pub use plan::{Compile, Request};
 
-use crate::common::{Query, Report};
-use crate::Cli;
-use clap::Parser;
-use std::path::Path;
-
-pub(crate) fn legacy(root: &Path, args: &[&str]) -> Query<Report> {
-  let mut cli = Cli::try_parse_from(std::iter::once("specferry").chain(args.iter().copied()))
-    .map_err(|e| e.to_string())?;
-  cli.options.location = Some(root.to_owned());
-  cli.query()
-}
+use crate::common::Query;
 
 pub(crate) fn error(e: impl std::fmt::Display) -> String {
   e.to_string()
@@ -31,4 +28,22 @@ pub(crate) fn identifier(s: &str) -> Query<()> {
     return Err(format!("Invalid name: {s:?}"));
   }
   Ok(())
+}
+
+fn local_target(
+  root: &std::path::Path,
+  names: &[String],
+  overrides: Vec<String>,
+) -> Query<crate::config::TargetArgs> {
+  let db = registry::Catalog::load(root)?;
+  let selected = db.targets(names)?;
+  let key = match selected.as_slice() {
+    [] => "native",
+    [one] => one,
+    _ => return Err("Select a single local target".into()),
+  };
+  let adapter = db.0["targets"][key]["adapter"]
+    .as_str()
+    .ok_or("Missing adapter")?;
+  crate::config::TargetArgs::new(adapter, overrides)
 }

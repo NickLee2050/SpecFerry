@@ -6,48 +6,52 @@ mod plan;
 mod schedule;
 pub(crate) use schedule::experiment::legacy_trim;
 pub use schedule::experiment::work;
-pub(crate) use schedule::order::next_job;
-pub(crate) use schedule::{binding, supervised};
+pub(crate) use schedule::order::{edit, next_job};
+pub(crate) use schedule::{binding, preview, supervised};
 
-use crate::common::{Options, Platform, Query, Report};
-use clap::{Args, Subcommand};
+use crate::common::{Query, Report};
+use clap::Subcommand;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
-#[derive(Args)]
-pub struct Bench {
-  #[command(subcommand)]
-  action: Action,
+#[derive(Subcommand)]
+pub enum Bench {
+  /// Benchmark a model, selection or registered artifact.
+  Model(crate::workflow::Request),
+  /// Benchmark a registered isolated operator.
+  Operator(crate::workflow::Request),
+  /// Benchmark a registered program.
+  Program(crate::workflow::Request),
+  /// Group requests from a TSV for a synchronous board supervisor.
+  Requests(schedule::Schedule),
+  /// Preview or run a supervised implementation comparison.
+  Parity(schedule::experiment::Run),
+}
+
+impl Bench {
+  pub fn run(&self, root: &Path) -> Query<Report> {
+    match self {
+      Self::Model(r) => r.run(root, "models", "bench"),
+      Self::Operator(r) => r.run(root, "operators", "bench"),
+      Self::Program(r) => r.run(root, "programs", "bench"),
+      Self::Requests(s) => s.run(root),
+      Self::Parity(r) => r.start(root).map_err(|e| e.to_string()),
+    }
+  }
 }
 
 #[derive(Subcommand)]
-enum Action {
-  /// Preview or submit an isolated backend comparison.
-  Run(schedule::experiment::Run),
-  /// Keep the Gemma pair and cancel the pending Qwen pair in a rust-parity run.
-  Trim {
-    /// Last retained job. Only complete backend pairs can be kept.
-    #[arg(long, value_parser = ["gemma-rk"])]
-    after: String,
-  },
-  /// Promote one eligible pending job to run next, keeping other jobs in order.
-  Reorder {
-    /// Exact pending job name from status.
-    #[arg(long)]
-    next: String,
-  },
+pub enum Study {
   /// Recompute parity and timing from released jobs at --location.
-  Report,
+  Parity,
   /// Refresh a candidate ledger from released RK1828 runs and verified fixtures.
-  Merge(merge::Merge),
+  Ledger(merge::Merge),
   /// Summarize measured generation JSON, an array or a directory of measured.*.json.
-  Summarize,
+  Measurements,
   /// Forecast natural Decode from complete, untraced observations. Does not launch requests.
   Budget(metrics::Budget),
-  /// Group fresh requests or run independent regression controls under supervision.
-  Schedule(schedule::Schedule),
   /// Replay independent local Gemma Session launches from a released queue.
-  Plan {
+  Grouping {
     /// Restrict the simulation to one historical series of task tags.
     #[arg(long)]
     prefix: String,
@@ -66,33 +70,19 @@ enum Action {
   },
 }
 
-pub fn bench(location: &Path, opts: &Options, args: &Bench) -> Query<Report> {
-  match &args.action {
-    Action::Summarize => metrics::summarize(&metrics::records(location, opts.platform)?),
-    Action::Budget(budget) => budget.estimate(&metrics::records(location, opts.platform)?),
-    _ if opts.platform == Some(Platform::Np101) => {
-      Err("Only RK1828 benchmarking is supported".into())
+impl Study {
+  pub fn run(&self, location: &Path) -> Query<Report> {
+    match self {
+      Self::Measurements => metrics::summarize(&metrics::records(location)?),
+      Self::Budget(b) => b.estimate(&metrics::records(location)?),
+      Self::Parity => schedule::experiment::report(location).map_err(|e| e.to_string()),
+      Self::Ledger(m) => m.run(location).map_err(|e| e.to_string()),
+      Self::Grouping {
+        prefix,
+        max_group,
+        budget,
+      } => plan::replay(location, prefix, max_group.get(), budget.get()),
+      Self::Impact { change } => impact::select(location, change),
     }
-    Action::Run(run) => run.start(location).map_err(|e| e.to_string()),
-    Action::Trim { .. } | Action::Reorder { .. } => {
-      opts
-        .location
-        .as_ref()
-        .ok_or("Select the run with --location")?;
-      let next = match &args.action {
-        Action::Reorder { next } => Some(next.as_str()),
-        _ => None,
-      };
-      schedule::order::edit(location, next).map_err(|e| e.to_string())
-    }
-    Action::Report => schedule::experiment::report(location).map_err(|e| e.to_string()),
-    Action::Merge(args) => args.run(location).map_err(|e| e.to_string()),
-    Action::Schedule(schedule) => schedule.run(location),
-    Action::Plan {
-      prefix,
-      max_group,
-      budget,
-    } => plan::replay(location, prefix, max_group.get(), budget.get()),
-    Action::Impact { change } => impact::select(location, change),
   }
 }

@@ -1,12 +1,12 @@
 pub mod np101;
 pub mod rk1828;
 
-use crate::common::{child, repository, Options, Platform, Query, NP_RUNS, RK_RUNS};
+use crate::common::{child, repository, Platform, Query, NP_RUNS, RK_RUNS};
 use std::path::{Path, PathBuf};
 
 pub const LEDGER: &str = "docs/rk1828/performance/generation-coverage.tsv";
 
-pub fn source(location: &Path, opts: &Options, metrics: bool) -> Query<(Platform, PathBuf)> {
+pub fn source(location: &Path, metrics: bool) -> Query<(Platform, PathBuf)> {
   if !repository(location) {
     let rk = location.join("control/jobs").exists()
       || location.join("generation-coverage.tsv").exists()
@@ -17,9 +17,6 @@ pub fn source(location: &Path, opts: &Options, metrics: bool) -> Query<(Platform
     } else {
       Platform::Np101
     };
-    if opts.platform.is_some_and(|p| p != kind) {
-      return Err("Location does not match --platform".into());
-    }
     if rk && !metrics && location.is_file() {
       let dir = location
         .parent()
@@ -33,15 +30,12 @@ pub fn source(location: &Path, opts: &Options, metrics: bool) -> Query<(Platform
     return Ok((kind, location.to_owned()));
   }
   if metrics {
-    if opts.platform == Some(Platform::Np101) {
-      return Err("Select an NP101 run under .cache/runs with --location".into());
-    }
     return Ok((Platform::Rk1828, child(location, LEDGER)?));
   }
 
   // Only inspect immediate children with a known queue signature.
   let mut candidates = vec![];
-  if opts.platform != Some(Platform::Np101) {
+  {
     let root = location.join(RK_RUNS);
     if root.exists() {
       let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -63,7 +57,7 @@ pub fn source(location: &Path, opts: &Options, metrics: bool) -> Query<(Platform
     }
   }
   let runs = location.join(NP_RUNS);
-  if opts.platform != Some(Platform::Rk1828) && runs.join(np101::MARKER).is_file() {
+  if runs.join(np101::MARKER).is_file() {
     child(location, &format!("{NP_RUNS}/{}", np101::MARKER))?;
     candidates.push((Platform::Np101, runs));
   }

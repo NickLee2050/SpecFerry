@@ -23,7 +23,7 @@ enum Template {
 #[derive(Args)]
 pub struct Run {
   /// Registered experiment. Preview is the default.
-  #[arg(value_enum)]
+  #[arg(long = "name", value_enum)]
   experiment: Template,
   /// Plan only, without probing boards or contacting remote hosts.
   #[arg(long, conflicts_with = "background")]

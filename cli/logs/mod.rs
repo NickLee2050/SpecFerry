@@ -1,6 +1,5 @@
-use crate::common::{child, Options, Platform, Query, Report};
+use crate::common::{child, Platform, Query, Report};
 use crate::platform::{rk1828, source};
-use clap::Args;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -11,17 +10,17 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 const WINDOW: u64 = 64 * 1024;
 const MAX_FILES: usize = 64;
 
-#[derive(Args)]
 pub struct Logs {
-  /// Keep and group error-like messages within the selected tail.
-  #[arg(long)]
-  errors: bool,
-  /// Read at most this many final lines per log.
-  #[arg(long, default_value = "100")]
-  tail: NonZeroUsize,
-  /// Select a recorded RK1828 job by exact name.
-  #[arg(long)]
-  job: Option<String>,
+  pub errors: bool,
+  pub tail: NonZeroUsize,
+  pub job: Option<String>,
+  pub include_ranges: bool,
+}
+
+impl Logs {
+  pub(crate) fn read(&self, path: &Path) -> Query<Report> {
+    logs(path, self)
+  }
 }
 
 fn error_like(line: &str) -> bool {
@@ -125,7 +124,7 @@ fn parse(report: &mut Report, path: &Path, args: &Logs) -> std::io::Result<()> {
   Ok(())
 }
 
-pub fn logs(location: &Path, opts: &Options, args: &Logs) -> Query<Report> {
+pub fn logs(location: &Path, args: &Logs) -> Query<Report> {
   let mut report = Report::new(&["file", "byte", "time", "count", "message"]);
   let mut paths = vec![];
   if location.is_file() && location.extension().is_some_and(|s| s == "log") {
@@ -134,7 +133,7 @@ pub fn logs(location: &Path, opts: &Options, args: &Logs) -> Query<Report> {
     }
     paths.push(location.to_owned());
   } else {
-    let (kind, root) = source(location, opts, false)?;
+    let (kind, root) = source(location, false)?;
     match kind {
       Platform::Rk1828 => {
         let mut queue = Report::new(&[]);
@@ -219,7 +218,7 @@ pub fn logs(location: &Path, opts: &Options, args: &Logs) -> Query<Report> {
       report.errors.push(format!("{}: {e}", file.display()));
     }
   }
-  if !opts.verbose && !opts.json {
+  if !args.include_ranges {
     let truncated = report.summary["ranges"]
       .as_array()
       .unwrap()

@@ -1,7 +1,7 @@
 use crate::common::{Query, Report};
 use crate::config::Environment;
 use crate::config::{Target, TargetArgs};
-use clap::{Args, ValueEnum};
+use clap::ValueEnum;
 use serde_json::json;
 use std::path::Path;
 use std::{fs, process::Command};
@@ -13,29 +13,33 @@ enum Backend {
   All,
 }
 
-#[derive(Args)]
-pub struct Build {
-  #[command(flatten)]
+struct Build {
   config: TargetArgs,
-  /// Rebuild only the checkout CLI in the debug profile.
-  #[arg(long, conflicts_with_all = ["backend", "debug", "target"])]
   cli: bool,
-  /// RK1828 builds only. The validated pair defaults to native Rust.
-  #[arg(long)]
   backend: Option<Backend>,
-  #[arg(long)]
-  debug: bool,
-  #[arg(long)]
   dry_run: bool,
 }
-#[derive(Args)]
-pub struct Test {
-  #[command(flatten)]
-  config: TargetArgs,
-  #[arg(long)]
-  dry_run: bool,
-  #[arg(long)]
-  offline: bool,
+
+pub fn program(
+  root: &Path,
+  name: &str,
+  adapter: &str,
+  implementation: Option<&str>,
+  preview: bool,
+) -> Query<Report> {
+  let config = TargetArgs::new(adapter, vec![])?;
+  if name == "cli" && (config.target != Target::Host || implementation.is_some()) {
+    return Err("The CLI requires native without --implementation".into());
+  }
+  Build {
+    config,
+    cli: name == "cli",
+    backend: implementation
+      .map(|s| Backend::from_str(s, false))
+      .transpose()?,
+    dry_run: preview,
+  }
+  .run(root)
 }
 
 struct Plan<'a> {
@@ -161,7 +165,7 @@ impl Build {
   pub fn run(&self, root: &Path) -> Query<Report> {
     let target = self.config.target;
     if self.backend.is_some() && target != Target::Rk1828 {
-      return Err("Only rk1828 supports --backend".into());
+      return Err("Only rk1828 supports --implementation".into());
     }
     let mut plan = Plan::new(&self.config, root, self.dry_run, !self.cli)?;
     if target == Target::Host {
@@ -173,48 +177,42 @@ impl Build {
         plan.step(&mut cargo)?;
         return Ok(plan.report);
       }
-      if !self.debug {
-        cargo.arg("--release");
-      }
+      cargo.arg("--release");
       plan.step(&mut cargo)?;
     }
     match self.backend.unwrap_or(Backend::Rust) {
       Backend::All => {
         for backend in [Backend::Cpp, Backend::Rust] {
-          plan.native(target, backend, self.debug, false)?;
+          plan.native(target, backend, false, false)?;
         }
       }
-      backend => plan.native(target, backend, self.debug, false)?,
+      backend => plan.native(target, backend, false, false)?,
     }
     Ok(plan.report)
   }
 }
 
-impl Test {
-  pub fn run(&self, root: &Path) -> Query<Report> {
-    let target = self.config.target;
-    if target == Target::Np101Soc && !self.dry_run {
-      return Err(
-        "Cross-built tests require supervised execution. Use --dry-run to inspect.".into(),
-      );
-    }
-    let mut plan = Plan::new(&self.config, root, self.dry_run, target != Target::Host)?;
-    if matches!(target, Target::Host | Target::Rk1828) {
-      let mut cargo = Command::new("cargo");
-      cargo.args(["test", "--locked", "--offline"]);
-      if target == Target::Rk1828 {
-        cargo.args([
-          "-p",
-          "specferry-rk1828",
-          "--features",
-          "native-sdk,native-delta",
-        ]);
-      }
-      plan.step(&mut cargo)?;
-    }
-    if target != Target::Host {
-      plan.native(target, Backend::Rust, false, true)?;
-    }
-    Ok(plan.report)
+pub fn test(root: &Path, config: &TargetArgs, dry_run: bool) -> Query<Report> {
+  let target = config.target;
+  if target == Target::Np101Soc && !dry_run {
+    return Err("Cross-built tests require supervised execution. Use --dry-run to inspect.".into());
   }
+  let mut plan = Plan::new(config, root, dry_run, target != Target::Host)?;
+  if matches!(target, Target::Host | Target::Rk1828) {
+    let mut cargo = Command::new("cargo");
+    cargo.args(["test", "--locked", "--offline"]);
+    if target == Target::Rk1828 {
+      cargo.args([
+        "-p",
+        "specferry-rk1828",
+        "--features",
+        "native-sdk,native-delta",
+      ]);
+    }
+    plan.step(&mut cargo)?;
+  }
+  if target != Target::Host {
+    plan.native(target, Backend::Rust, false, true)?;
+  }
+  Ok(plan.report)
 }

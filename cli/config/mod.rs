@@ -1,9 +1,10 @@
 //! Resolve checkout-local build settings without mutating the caller's environment.
 mod layout;
+pub(crate) use layout::inspect;
 mod rust_tools;
 
 use crate::common::{repository, Query, Report};
-use clap::{Args, ValueEnum};
+use clap::ValueEnum;
 use serde_json::json;
 use std::{
   collections::BTreeMap,
@@ -40,28 +41,21 @@ pub fn settings(root: &Path) -> Query<toml::Table> {
   }
 }
 
-#[derive(Args)]
 pub struct TargetArgs {
-  #[arg(value_enum,default_value_t=Target::Host)]
   pub target: Target,
-  /// Override one local path, e.g. --set sdk_include=/opt/rknn/include.
-  #[arg(long = "set", value_name = "KEY=PATH")]
   overrides: Vec<String>,
 }
 
-#[derive(Args)]
-pub struct Env {
-  #[command(flatten)]
-  pub config: TargetArgs,
-  /// Print quoted Bash/Zsh exports for this shell only.
-  #[arg(long, conflicts_with_all = ["json", "compact", "verbose", "limit"])]
-  pub shell: bool,
-}
-
-impl Env {
+impl TargetArgs {
+  pub fn new(adapter: &str, overrides: Vec<String>) -> Query<Self> {
+    Ok(Self {
+      target: Target::from_str(adapter, false)?,
+      overrides,
+    })
+  }
   pub fn exports(&self, root: &Path) -> Query<String> {
     let mut output = String::new();
-    for (key, path) in self.config.resolve(root)?.vars {
+    for (key, path) in self.resolve(root)?.vars {
       let value = path.to_str().ok_or_else(|| format!("Non-UTF-8 {key}"))?;
       if value.chars().any(char::is_control) {
         return Err(format!("Control character in {key}"));
@@ -73,21 +67,9 @@ impl Env {
   }
 }
 
-#[derive(Args)]
-pub struct Doctor {
-  #[command(flatten)]
-  config: TargetArgs,
-  /// Inspect output directories only. No recursion, device access or cleanup.
-  #[arg(long, conflicts_with_all = ["target", "overrides"])]
-  layout: bool,
-}
-
-impl Doctor {
-  pub fn doctor(&self, root: &Path) -> Query<Report> {
-    if self.layout {
-      return layout::inspect(root);
-    }
-    let mut report = self.config.env(root)?;
+impl TargetArgs {
+  pub fn check(&self, root: &Path) -> Query<Report> {
+    let mut report = self.env(root)?;
     report.errors = std::mem::take(&mut report.warnings);
     report.summary["ready"] = json!(report.errors.is_empty());
     Ok(report)
@@ -295,19 +277,12 @@ impl TargetArgs {
   }
 }
 
-#[derive(Args)]
-pub struct Exec {
-  #[command(flatten)]
-  config: TargetArgs,
-  /// Local utility and arguments. No device admission is performed.
-  #[arg(last = true, required = true)]
-  argv: Vec<OsString>,
-}
-impl Exec {
-  pub fn run(&self, root: &Path) -> Query<Report> {
-    let mut command = Command::new(&self.argv[0]);
-    command.args(&self.argv[1..]).current_dir(root);
-    self.config.resolve(root)?.configure(&mut command);
+impl TargetArgs {
+  pub fn execute(&self, root: &Path, argv: &[OsString]) -> Query<Report> {
+    let (program, args) = argv.split_first().ok_or("Missing local command after --")?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(root);
+    self.resolve(root)?.configure(&mut command);
     let status = command.status().map_err(|e| e.to_string())?;
     if !status.success() {
       return Err(format!("Command failed: {status}"));

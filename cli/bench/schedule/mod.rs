@@ -81,7 +81,7 @@ enum Mode {
 }
 
 #[derive(Args)]
-pub(super) struct Schedule {
+pub struct Schedule {
   #[arg(skip)]
   expected_deployment: Option<String>,
   #[arg(skip)]
@@ -104,6 +104,23 @@ pub(super) struct Schedule {
   output: Option<PathBuf>,
 }
 
+pub(crate) fn preview(table: &Path, profile: &str, mode: &str) -> Query<Report> {
+  Schedule::new(profile, mode)?.run(table)
+}
+impl Schedule {
+  fn new(profile: &str, mode: &str) -> Query<Self> {
+    Ok(Self {
+      profile: Profile::from_str(profile, false)?,
+      mode: Mode::from_str(mode, false)?,
+      parity: false,
+      expected_deployment: None,
+      max_group: 3.try_into().unwrap(),
+      budget: 900.try_into().unwrap(),
+      supervisor: None,
+      output: None,
+    })
+  }
+}
 pub(crate) fn supervised(
   profile: &str,
   mode: &str,
@@ -113,14 +130,10 @@ pub(crate) fn supervised(
   deployment: &str,
 ) -> Query<Report> {
   Schedule {
-    profile: Profile::from_str(profile, false)?,
-    mode: Mode::from_str(mode, false)?,
-    parity: false,
     expected_deployment: Some(deployment.into()),
-    max_group: 3.try_into().unwrap(),
-    budget: 900.try_into().unwrap(),
     supervisor: Some(supervisor.into()),
     output: Some(run.into()),
+    ..Schedule::new(profile, mode)?
   }
   .run(table)
 }

@@ -1,7 +1,11 @@
-use super::{environment::Environment, registry::Catalog};
-use crate::common::{Query, Report};
+use super::{environment::Environment, error, identifier, registry::Catalog};
+use crate::{
+  common::{Query, Report},
+  scheduler::{self, Jobs, Queues},
+};
 use clap::{Args, Subcommand};
-use std::path::Path;
+use serde_json::json;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Manage {
@@ -20,8 +24,26 @@ pub enum Manage {
     #[arg(long)]
     dry_run: bool,
   },
+  /// List, fetch, stage or verify a package without opening devices.
+  Artifacts(Artifacts),
   /// Show registered inputs and request policies.
   Workloads(Selection),
+  /// Inspect, pause or resume queues and dispatch eligible work.
+  Queues(Queues),
+  /// Inspect job evidence or change pending order.
+  Jobs(Jobs),
+  /// Inspect workspace layout or the files of one attempt.
+  Workspace {
+    #[arg(long = "of-job", visible_alias = "job")]
+    job: Option<String>,
+    /// Run offline workspace tests. Defaults to the local CPU.
+    #[arg(long, conflicts_with = "job")]
+    test: bool,
+    #[arg(long, requires = "test")]
+    target: Option<String>,
+    #[arg(long, requires = "test")]
+    dry_run: bool,
+  },
 }
 
 #[derive(Args)]
@@ -32,10 +54,58 @@ pub struct Selection {
   pub targets: Vec<String>,
 }
 
+#[derive(Args)]
+pub struct Artifacts {
+  #[command(subcommand)]
+  package: Option<crate::deploy::Package>,
+  #[command(flatten)]
+  selection: Selection,
+  #[arg(long = "of-model", visible_alias = "model")]
+  model: Option<String>,
+  /// Verified remote package to retrieve.
+  #[arg(long,requires="output",conflicts_with_all=["verify","stage"])]
+  fetch: Option<String>,
+  #[arg(long, requires = "output", conflicts_with = "verify")]
+  stage: Option<PathBuf>,
+  #[arg(long, conflicts_with = "output")]
+  verify: Option<PathBuf>,
+  #[arg(long)]
+  output: Option<PathBuf>,
+}
+
 impl Manage {
-  pub fn run(&self, root: &Path) -> Query<Report> {
+  pub fn run(&self, root: &Path, opts: &crate::common::Options) -> Query<Report> {
     match self {
       Self::Env(e) => e.run(root),
+      Self::Queues(q) => q.run(root),
+      Self::Jobs(j) => j.run(root, opts),
+      Self::Workspace {
+        test: true,
+        target,
+        dry_run,
+        ..
+      } => {
+        let config = super::local_target(root, target.as_slice(), vec![])?;
+        crate::build::test(root, &config, *dry_run)
+      }
+      Self::Workspace { job: None, .. } => crate::config::inspect(root),
+      Self::Workspace { job: Some(id), .. } => {
+        let dir = scheduler::results(root, id)?;
+        let mut r = Report::new(&["file", "bytes", "directory"]);
+        for file in std::fs::read_dir(&dir).map_err(error)? {
+          let file = file.map_err(error)?;
+          let ty = file.file_type().map_err(error)?;
+          if ty.is_symlink() {
+            continue;
+          }
+          r.rows.push(
+            json!({"file":file.file_name().to_string_lossy(),"directory":ty.is_dir(),
+            "bytes":if ty.is_file(){Some(file.metadata().map_err(error)?.len())}else{None}}),
+          )
+        }
+        r.summary = json!({"location":dir,"recursive":false});
+        Ok(r)
+      }
       Self::Models {
         selection,
         retire,
@@ -53,6 +123,85 @@ impl Manage {
         let db = Catalog::load(root)?;
         db.list("workloads", s.name.as_deref(), &db.targets(&s.targets)?)
       }
+      Self::Artifacts(a) => a.run(root),
     }
+  }
+}
+
+impl Artifacts {
+  fn run(&self, root: &Path) -> Query<Report> {
+    if self.output.is_some() || self.verify.is_some() || self.package.is_some() {
+      if self.selection.name.is_some() || !self.selection.targets.is_empty() || self.model.is_some()
+      {
+        return Err("Do not combine package actions with listing filters".into());
+      }
+      if let Some(p) = &self.package {
+        if self.output.is_some() || self.verify.is_some() {
+          return Err("Choose one package action".into());
+        }
+        return p.run().map_err(error);
+      }
+      if let Some(p) = &self.verify {
+        return crate::deploy::verify(p).map_err(error);
+      }
+      let out = self.output.as_deref().ok_or("Missing output")?;
+      if let Some(key) = &self.fetch {
+        identifier(key)?;
+        return crate::remote::fetch(root, key, out);
+      }
+      let p = self.stage.as_deref().ok_or("Choose --stage or --fetch")?;
+      return crate::deploy::stage(p, out).map_err(error);
+    }
+    let db = Catalog::load(root)?;
+    let targets = db.targets(&self.selection.targets)?;
+    let artifact = match &self.selection.name {
+      Some(s) => Some(db.lookup("artifacts", s)?.unwrap_or_else(|| s.clone())),
+      None => None,
+    };
+    let mut r = Report::new(&[
+      "artifact",
+      "name",
+      "target",
+      "backend",
+      "precision",
+      "profile",
+      "deployment",
+    ]);
+    let model = self
+      .model
+      .as_deref()
+      .map(|m| db.resolve("models", m))
+      .transpose()?;
+    for (id, row) in db.entries("artifacts")? {
+      if artifact.as_ref().is_some_and(|s| s != id)
+        || model.as_ref().is_some_and(|m| row["name"] != *m)
+        || !targets.is_empty() && !targets.iter().any(|t| row["target"] == *t)
+      {
+        continue;
+      }
+      r.rows.push(
+        json!({"artifact":id,"name":row["name"],"target":row["target"],
+        "backend":row["settings"]["backend"],"precision":row["settings"]["precision"],
+        "profile":row["profile"],"deployment":row["deployment"]}),
+      )
+    }
+    for job in scheduler::records(root)? {
+      if job["action"] != "compile"
+        || job["state"] != "done"
+        || artifact.as_ref().is_some_and(|s| job["job"] != *s)
+        || model.as_ref().is_some_and(|m| job["name"] != *m)
+        || !targets.is_empty() && !targets.iter().any(|t| job["target"] == *t)
+        || r.rows.iter().any(|v| v["artifact"] == job["job"])
+      {
+        continue;
+      }
+      r.rows.push(
+        json!({"artifact":job["job"],"name":job["name"],"target":job["target"],
+        "backend":job["backend"],"precision":job["precision"],"deployment":"build only",
+        "source":job["location"]}),
+      );
+    }
+    r.summary = json!({"source":"catalog and completed builds","verified_now":false});
+    Ok(r)
   }
 }

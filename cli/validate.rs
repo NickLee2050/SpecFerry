@@ -1,12 +1,12 @@
 //! Stream raw tensors in fixed-size blocks. Never load two full model outputs.
 use crate::common::Report;
-use clap::{Args, ValueEnum};
+use clap::ValueEnum;
 use serde_json::json;
 use specferry_inference::{fp16, Result};
 use std::{fs::File, io::Read, path::PathBuf};
 
 #[derive(ValueEnum, Clone, Copy)]
-enum Dtype {
+pub enum Dtype {
   F16,
   Bf16,
   F32,
@@ -42,22 +42,14 @@ impl Dtype {
   }
 }
 
-#[derive(Args)]
 pub struct Validate {
-  expected: PathBuf,
-  actual: PathBuf,
-  #[arg(long, value_enum)]
-  dtype: Dtype,
-  /// Require this many elements in both files.
-  #[arg(long)]
-  elements: Option<u64>,
-  #[arg(long, default_value_t = 0.)]
-  atol: f64,
-  #[arg(long, default_value_t = 0.)]
-  rtol: f64,
-  /// Compare encoded words, including the sign of zero. Nonfinite data still fails.
-  #[arg(long,conflicts_with_all=["atol","rtol"])]
-  bitwise: bool,
+  pub expected: PathBuf,
+  pub actual: PathBuf,
+  pub dtype: Dtype,
+  pub elements: Option<u64>,
+  pub atol: f64,
+  pub rtol: f64,
+  pub bitwise: bool,
 }
 
 impl Validate {
@@ -81,6 +73,7 @@ impl Validate {
     }
     let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
     let (mut index, mut failed, mut first, mut max_error) = (0u64, 0u64, None, 0f64);
+    let (mut squared, mut norm, mut actual_norm, mut dot) = (0., 0., 0., 0.);
     while remaining > 0 {
       let n = remaining.min(a.len() as u64) as usize;
       expected.read_exact(&mut a[..n])?;
@@ -92,6 +85,10 @@ impl Validate {
           return Err(format!("Nonfinite difference at element {index}").into());
         }
         max_error = max_error.max(err);
+        squared += err * err;
+        norm += reference * reference;
+        actual_norm += value * value;
+        dot += reference * value;
         if (self.bitwise && x != y) || err > self.atol + self.rtol * reference.abs() {
           failed += 1;
           first.get_or_insert(index);
@@ -102,6 +99,8 @@ impl Validate {
     }
     let mut report = Report::new(&[]);
     report.summary = json!({"passed":failed==0,"elements":index,"failed_elements":failed,
+      "relative_l2":(norm>0.).then(||squared.sqrt()/norm.sqrt()),
+      "cosine":(norm>0.&&actual_norm>0.).then(||dot/norm.sqrt()/actual_norm.sqrt()),
       "first_failed_index":first,"max_abs_error":max_error,"atol":self.atol,"rtol":self.rtol,
       "bitwise":self.bitwise});
     if failed > 0 {
