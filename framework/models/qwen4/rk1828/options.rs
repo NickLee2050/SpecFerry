@@ -40,6 +40,7 @@ pub(super) struct Options<'a> {
   pub replay_window: Option<&'a Path>,
   pub joined_graphs: Option<&'a Path>,
   pub decode_inputs: Option<Vec<u32>>,
+  pub verify_restore: bool,
   pub diagnostics: Diagnostics,
   pub pipeline: Option<usize>,
   pub workers_per_card: usize,
@@ -87,6 +88,7 @@ impl<'a> Options<'a> {
       replay_window: None,
       joined_graphs: None,
       decode_inputs: None,
+      verify_restore: false,
       diagnostics: Diagnostics::default(),
       pipeline: None,
       workers_per_card: 1,
@@ -144,6 +146,7 @@ impl<'a> Options<'a> {
         Some("--replay-block") => config.replay = Some(Path::new(value()?)),
         Some("--replay-window") => config.replay_window = Some(Path::new(value()?)),
         Some("--joined-graphs") => config.joined_graphs = Some(Path::new(value()?)),
+        Some("--verify-restore") => config.verify_restore = true,
         Some("--replay-decode") => {
           config.decode_inputs = Some(numbers(&fs::read_to_string(value()?)?)?);
         }
@@ -195,6 +198,9 @@ impl<'a> Options<'a> {
 
   pub fn validate_package(&self, package: &Package<'_>) -> Result<()> {
     self.validate_precision(package.precision)?;
+    if self.verify_restore && (package.precision != "W8A16" || package.policy.capacity() != 128) {
+      return Err("State restoration is limited to W8A16 C128".into());
+    }
     if self.quantized_pairs && package.policy.capacity() < 512 {
       return Err("Quantized pairs require C512 or larger".into());
     }
@@ -331,6 +337,15 @@ impl<'a> Options<'a> {
   }
 
   fn validate(&self) -> Result<()> {
+    if self.verify_restore
+      && (self.pipeline.is_some()
+        || self.prefill.is_some()
+        || self.decode_inputs.is_none()
+        || self.repeats != 1
+        || !(3..=5).contains(&self.count))
+    {
+      return Err("Use --verify-restore with one serial M1 replay of 2 to 4 Decode steps".into());
+    }
     if self.independent
       && (self.conversation.is_some()
         || self.capture.is_some()
@@ -851,6 +866,13 @@ mod tests {
     }
     options.decode_inputs = Some(vec![7, 8]);
     assert!(options.validate().is_ok());
+    options.verify_restore = true;
+    assert!(options.validate().is_ok());
+    options.repeats = 2;
+    assert!(options.validate().is_err());
+    options.repeats = 1;
+    options.decode_inputs = None;
+    assert!(options.validate().is_err());
   }
 
   #[test]
