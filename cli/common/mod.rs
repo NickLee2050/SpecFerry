@@ -23,7 +23,7 @@ pub struct Options {
   /// Repository, run directory or supported data file.
   #[arg(long, global = true)]
   pub location: Option<PathBuf>,
-  /// Restrict results to one hardware platform.
+  /// Legacy queries only. Use --target for workflow commands.
   #[arg(long, global = true)]
   pub platform: Option<Platform>,
   /// Print a brief summary and tab-separated rows (default limit 10).

@@ -11,6 +11,7 @@ pub mod platform;
 pub mod remote;
 pub mod status;
 mod validate;
+pub mod workflow;
 
 use clap::{Parser, Subcommand};
 use common::{locate, Options, Query, Report};
@@ -29,6 +30,9 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+  /// Inspect and manage environments, models and workloads.
+  #[command(subcommand)]
+  Manage(workflow::Manage),
   #[command(name = "__parity-worker", hide = true)]
   ParityWorker {
     #[arg(num_args = 5)]
@@ -73,8 +77,12 @@ pub enum Command {
 impl Cli {
   pub fn query(&self) -> Query<Report> {
     let opts = &self.options;
+    if opts.platform.is_some() && matches!(self.command, Command::Manage(_)) {
+      return Err("Select workflow targets with --target".into());
+    }
     let path = || locate(opts.location.as_deref());
     match &self.command {
+      Command::Manage(a) => a.run(&path()?),
       Command::ParityWorker { paths } => {
         bench::work(paths.clone()).map_err(|e| e.to_string())?;
         Ok(Report::new(&[]))

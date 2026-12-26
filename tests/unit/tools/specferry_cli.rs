@@ -310,6 +310,12 @@ fn recovery_is_independent_of_success() {
   d.write("incident.json", r#"{"reason":"fault"}"#);
   d.write("health.json", r#"{"clean":false}"#);
   let report = query(&d.0.join("result.json"), &["status"], 0);
+  let archived = query(
+    &d.0,
+    &["manage", "env", "--target", "np101-soc", "--show"],
+    0,
+  );
+  assert_eq!(archived["summary"]["recovery"], "required");
   assert_eq!(report["total"], 5);
   assert_eq!(report["summary"]["recovery"], "required");
   d.write("np101-recovery-required.json", "{");

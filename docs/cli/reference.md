@@ -10,6 +10,7 @@ Manage deployments, validate tensors and run supervised experiments
 Usage: specferry [OPTIONS] <COMMAND>
 
 Commands:
+  manage       Inspect and manage environments, models and workloads
   doctor       Inspect the workspace layout or diagnose local toolchain and SDK configuration
   env          Show resolved child environment settings
   exec         Run an explicit command with the selected environment
@@ -33,7 +34,7 @@ Options:
           Repository, run directory or supported data file
 
       --platform <PLATFORM>
-          Restrict results to one hardware platform
+          Legacy queries only. Use --target for workflow commands
 
           [possible values: rk1828, np101]
 
@@ -54,6 +55,111 @@ Options:
 
   -V, --version
           Print version
+```
+
+## `specferry manage`
+
+```text
+Inspect and manage environments, models and workloads
+
+Usage: specferry manage <COMMAND>
+
+Commands:
+  env        Initialize, inspect and check build hosts, targets and runtime devices
+  models     Show definitions or change local model availability without deleting data
+  workloads  Show registered inputs and request policies
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `specferry manage env`
+
+```text
+Initialize, inspect and check build hosts, targets and runtime devices
+
+Usage: specferry manage env [OPTIONS]
+
+Options:
+      --init
+          Fill missing discovery records without editing manual settings
+
+      --show
+          Read configured values and previous observations offline (default)
+
+      --check
+          Probe now without saving observations
+
+      --refresh
+          Replace successful observations, flag stale ones
+
+      --retire
+          Retire selected targets locally. Does not change running tasks
+
+      --restore
+          Restore locally retired targets without overriding the catalog
+
+      --on-compile-host <HOST>
+          [default: local]
+          [alias: --compile-host]
+
+      --target <TARGETS>
+
+
+      --on-device <DEVICE>
+          [alias: --device]
+
+      --dry-run
+          Only show which checks and writes would run
+
+  -h, --help
+          Print help
+```
+
+## `specferry manage models`
+
+```text
+Show definitions or change local model availability without deleting data
+
+Usage: specferry manage models [OPTIONS]
+
+Options:
+      --name <NAME>
+
+
+      --target <TARGETS>
+
+
+      --retire
+          Retire on selected targets or everywhere if no target is given
+
+      --restore
+          Remove a local retirement. Project exclusions still apply
+
+      --dry-run
+
+
+  -h, --help
+          Print help
+```
+
+## `specferry manage workloads`
+
+```text
+Show registered inputs and request policies
+
+Usage: specferry manage workloads [OPTIONS]
+
+Options:
+      --name <NAME>
+
+
+      --target <TARGETS>
+
+
+  -h, --help
+          Print help
 ```
 
 ## `specferry doctor`
