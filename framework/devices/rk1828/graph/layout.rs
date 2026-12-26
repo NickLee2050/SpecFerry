@@ -70,7 +70,7 @@ pub(super) fn compact(a: &rknn3_tensor_attr, dtype: rknn3_tensor_type) -> bool {
   let capacity = a.aligned_size / bytes;
   let mut count = 1u64;
   for (&dim, &stride) in dims.iter().zip(strides).rev() {
-    if dim == 0 || count != stride || count > capacity / u64::from(dim) {
+    if dim == 0 || (dim > 1 && count != stride) || count > capacity / u64::from(dim) {
       return false;
     }
     count *= u64::from(dim);
@@ -175,6 +175,18 @@ mod tests {
     b.n_dims = u32::MAX;
     assert_eq!(row_bytes(&b), 0);
     assert!(!same_shape(&b, &b));
+  }
+  #[test]
+  fn padded_single_row_exposes_only_live_scores() {
+    let mut a = tensor(&[1, 64], RKNN3_TENSOR_UNDEFINED);
+    a.dtype = RKNN3_TENSOR_FLOAT16;
+    a.aligned_size = 512;
+    a.stride[0] = 256;
+    assert_eq!(check_region(&a, Region::Tensor, 128), Ok(None));
+    assert!(check_region(&a, Region::Tensor, 512).is_err());
+    assert!(check_region(&a, Region::Range(128), 2).is_err());
+    a.stride[1] = 2;
+    assert!(check_region(&a, Region::Tensor, 128).is_err());
   }
   #[test]
   fn recurrent_state_requires_matching_channels() {

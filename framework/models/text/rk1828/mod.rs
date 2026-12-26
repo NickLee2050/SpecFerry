@@ -3,6 +3,7 @@
 
 mod model;
 pub mod profile;
+pub mod routing;
 pub mod rows;
 pub use model::gemma;
 pub use model::{QwenPipeline, Schedule, TextDecoder, TextModel};

@@ -122,8 +122,9 @@ impl Handle {
         RKNN3_QUERY_DYNAMIC_SHAPE_CONFIG,
         rknn3_shape_config::default(),
       )?;
-      if cores != 1 || shapes.n_shapes != 2 {
-        return Err("Expected a single-core graph with two shapes".into());
+      let routed_ffn = cores == 8 && inputs == 2 && outputs == 1;
+      if (cores != 1 && !routed_ffn) || shapes.n_shapes != 2 {
+        return Err("Expected a two-shape single-core graph or eight-core FFN".into());
       }
     }
     let reserve = fixed_capacity.unwrap_or_default() as u64;
