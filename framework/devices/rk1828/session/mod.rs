@@ -1,9 +1,11 @@
 //! Greedy Session runners. The SDK owns execution and KV storage. Every independent
-//! request after the first clears both stages before starting the generation clock.
+//! request after the first clears all stages before starting the generation clock.
 mod callbacks;
+mod config;
 mod engine;
 #[path = "../../../models/gemma4/rk1828/session.rs"]
 pub mod gemma;
+mod inputs;
 #[path = "../../../models/qwen3_5/rk1828/session.rs"]
 pub mod qwen;
 #[path = "../../../models/qwen3_5/rk1828/segmented_session.rs"]
@@ -23,7 +25,7 @@ struct Package<'a> {
   device: &'a OsStr,
   model: PathBuf,
   weights: Weights,
-  external: Option<gemma::Tables>,
+  external: Option<inputs::Tables>,
 }
 
 enum Weights {
@@ -32,6 +34,7 @@ enum Weights {
 }
 
 struct Model {
+  bos: Option<i32>,
   vocabulary: u32,
   width: u32,
   capacity: usize,
@@ -49,6 +52,34 @@ fn positive(value: &OsStr) -> Result<usize> {
 }
 
 impl Model {
+  fn validate_packages(&self, packages: &[Package]) -> Result<()> {
+    if packages.is_empty()
+      || packages
+        .iter()
+        .enumerate()
+        .any(|(i, p)| packages[..i].iter().any(|q| p.device == q.device))
+    {
+      return Err("Distinct Session devices required".into());
+    }
+    for package in packages {
+      self.validate(&package.weights)?;
+    }
+    Ok(())
+  }
+
+  fn inspect(&self, packages: &[Package]) -> Result<()> {
+    self.validate_packages(packages)?;
+    let table = Embedding::open(&self.embedding, self.vocabulary, self.width as usize * 2)?;
+    for (index, package) in packages.iter().enumerate() {
+      // Query each initialized model separately. No Session, callbacks or generation are needed.
+      let mut stage = Stage::load(package, &table)?;
+      let result = config::inspect(&stage, index, self);
+      stage.close()?;
+      result?;
+    }
+    Ok(())
+  }
+
   fn requests(&self, path: &OsStr) -> Result<Vec<Vec<u32>>> {
     let ids = requests(Path::new(path))?;
     if ids.len() > 64
@@ -95,16 +126,15 @@ impl Model {
     index: usize,
     host: Option<(Option<&OsStr>, Instant)>,
   ) -> Result<()> {
-    let segmented = packages.len() == 2;
-    let gemma = packages[0].external.is_some();
-    if segmented && packages[0].device == packages[1].device {
-      return Err("Two distinct Session devices required".into());
-    }
-    for package in packages {
-      self.validate(&package.weights)?;
-    }
+    let segmented = packages.len() > 1;
+    let gemma = self.bos.is_some();
+    self.validate_packages(packages)?;
     for prompt in prompts.iter() {
-      if limit > self.capacity - prompt.len() || gemma && prompt.first() != Some(&2) {
+      if limit > self.capacity - prompt.len()
+        || self
+          .bos
+          .is_some_and(|bos| prompt.first() != Some(&(bos as u32)))
+      {
         return Err("Invalid generation limit or missing Gemma BOS".into());
       }
     }
@@ -124,8 +154,11 @@ impl Model {
         package,
         &table,
         segmented,
-        i == 0 && segmented,
+        i + 1 < packages.len(),
       )?);
+    }
+    if segmented && stages[..stages.len() - 1].iter().any(|s| s.bucket() != 128) {
+      return Err("Expected M128 intermediate stage".into());
     }
     let setup = start.elapsed().as_secs_f64();
     let mut records = String::new();
@@ -142,7 +175,7 @@ impl Model {
         0.
       };
       let (result, start, wall) = if segmented {
-        tail.segmented(&stages[0], self, prompt, limit)?
+        tail.segmented(&stages[..stages.len() - 1], self, prompt, limit, None)?
       } else {
         tail.independent(self, prompt, limit)?
       };

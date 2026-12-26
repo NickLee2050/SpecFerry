@@ -1,158 +1,122 @@
 use super::*;
-use crate::sdk::*;
-use std::ffi::{c_void, OsString};
-use std::io::Read;
+use std::ffi::OsString;
 
 pub const USAGE: &str = concat!(
-  "Usage: specferry_rk1828_gemma_session DEVICE E4B_DIRECTORY PROMPT_IDS MAX_NEW\n",
+  "Usage: specferry_rk1828_gemma_session [--local-e4b] DEVICE E4B_DIRECTORY PROMPT_IDS MAX_NEW\n",
   "       specferry_rk1828_gemma_session [--local-12b] FIRST SECOND DIRECTORY PROMPT_IDS MAX_NEW\n",
-  "Append --progress FILE to save provisional requests in a new file."
+  "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY PROMPT_IDS MAX_NEW\n",
+  "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY IDS --trace-stages REF\n",
+  "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY IDS --compare-chunks OUTPUT\n",
+  "       Append --chunks N,N,... to select distinct prompt split sizes from 1 to 128.\n",
+  "       --probe-moe DEVICE DIRECTORY LAYER OUTPUT_DIRECTORY\n",
+  "Append --progress FILE for provisional results. Replace PROMPT_IDS MAX_NEW with ",
+  "--inspect-config for a supervised configuration query without generation."
 );
 const VOCAB: u32 = 262144;
-const LAYER_BYTES: usize = 42 * 256 * 2;
-const PORTS: [&[u8]; 5] = [
-  b"rope_cos_cache_0",
-  b"rope_sin_cache_0",
-  b"rope_cos_cache_1",
-  b"rope_sin_cache_1",
-  b"per_layer_inputs",
-];
-
-struct Manifest {
-  capacity: usize,
-  sizes: [(u64, u64); 2],
-}
-
-impl Manifest {
-  fn parse(text: &str) -> Result<Self> {
-    let mut rows = text.lines();
-    let capacity = match rows.next() {
-      Some("specferry-gemma4-12b-c1024-w4a16-m128-session-v1") => 1024,
-      Some("specferry-gemma4-12b-c2048-w4a16-m128-session-v1") => 2048,
-      _ => return Err("Invalid local Session manifest header".into()),
-    };
-    let mut sizes = [(0u64, 0u64); 2];
-    for (i, pair) in sizes.iter_mut().enumerate() {
-      let row = rows.next().ok_or("Missing segment sizes")?;
-      let value = row
-        .strip_prefix(&format!("seg{i}\t"))
-        .ok_or("Unordered segments")?;
-      let (model, weights) = value.split_once('\t').ok_or("Missing weight size")?;
-      *pair = (model.parse()?, weights.parse()?);
-      if !(1..1 << 30).contains(&pair.0) || !(1..5 << 30).contains(&pair.1) {
-        return Err("Invalid Session model or weight size".into());
-      }
-    }
-    if rows.next().is_some() {
-      return Err("Unexpected manifest data".into());
-    }
-    Ok(Self { capacity, sizes })
-  }
-}
 
 fn package<'a>(
   root: &Path,
   device: &'a OsStr,
   capacity: usize,
   index: Option<usize>,
-  manifest: Option<&Manifest>,
 ) -> Result<Package<'a>> {
   let dir = index.map_or_else(|| root.to_owned(), |i| root.join(format!("seg{i}")));
   let (model, count, total) = if let Some(i) = index {
-    if let Some(manifest) = manifest {
-      let (len, total) = manifest.sizes[i];
-      let model = dir.join("model.rknn");
-      let mut file = File::open(&model)?;
-      let mut header = [0; 4];
-      file.read_exact(&mut header)?;
-      if &header != b"RKNX" || file.metadata()?.len() != len {
-        return Err("Invalid Session model".into());
-      }
-      (model, total.div_ceil(512 << 20), total)
-    } else {
-      let models = ["gemma-4-12b-it-40960_seg0.rknn", "gemma-4-12b-it_seg1.rknn"];
-      (root.join(models[i]), 7, [3547235328, 3617473024][i])
-    }
+    let models = ["gemma-4-12b-it-40960_seg0.rknn", "gemma-4-12b-it_seg1.rknn"];
+    (root.join(models[i]), 7, [3547235328, 3617473024][i])
   } else {
     (root.join("llm_gemma-4-e4b-it-16384.rknn"), 6, 3000512512)
   };
-  let mut parts = Vec::new();
-  for i in 0..count {
-    let part = dir.join(format!("weights-{i}"));
-    if manifest.is_some() && fs::metadata(&part)?.len() != (total - i * (512 << 20)).min(512 << 20)
-    {
-      return Err("Wrong local Session weight part size".into());
-    }
-    parts.push(part);
-  }
-  let layers = if index.is_none() {
-    Some(Embedding::open(
-      &dir.join("gemma-4-e4b-it_per_layer_inputs.embed.bin"),
-      VOCAB,
-      LAYER_BYTES,
-    )?)
-  } else {
-    None
-  };
-  let mut rotary = Vec::new();
-  for (i, name) in PORTS[..4].iter().enumerate() {
-    let file = dir.join(format!("{}.f16", std::str::from_utf8(name)?));
-    let mut file = File::open(file)?;
-    let bytes = capacity * if i < 2 { 512 } else { 1024 };
-    if file.metadata()?.len() != bytes as u64 {
-      return Err("Invalid Gemma rotary table".into());
-    }
-    let mut table = vec![0; bytes];
-    file.read_exact(&mut table)?;
-    rotary.push(table);
-  }
+  let parts = (0..count)
+    .map(|i| dir.join(format!("weights-{i}")))
+    .collect();
   Ok(Package {
     device,
     model,
     weights: Weights::Stream(parts, total),
-    external: Some(Tables {
+    external: Some(inputs::Tables::gemma(
+      &dir,
+      root,
       capacity,
-      rotary,
-      layers,
-    }),
+      index.is_none(),
+    )?),
   })
 }
 
 pub fn run(args: &[OsString]) -> Result<()> {
+  if let [flag, device, root, layer, out] = args {
+    if flag == "--probe-moe" {
+      return probe(device, Path::new(root), layer, Path::new(out));
+    }
+  }
   let start = Instant::now();
+  let (args, chunks) = match args {
+    [rest @ .., flag, values] if flag == "--chunks" => {
+      if rest.len() != 9 || rest[0] != "--local-14b" || rest[7] != "--compare-chunks" {
+        return Err(USAGE.into());
+      }
+      let mut chunks = Vec::new();
+      for value in values.to_str().ok_or(USAGE)?.split(',') {
+        let n = value.parse::<usize>()?;
+        if !(1..=128).contains(&n) || chunks.contains(&n) {
+          return Err(USAGE.into());
+        }
+        chunks.push(n);
+      }
+      (rest, chunks)
+    }
+    _ => (args, vec![128, 64, 16, 1, 127]),
+  };
+  let (args, trace) = match args {
+    [rest @ .., flag, path]
+      if (flag == "--trace-stages" || flag == "--compare-chunks")
+        && rest.len() == 7
+        && rest[0] == "--local-14b" =>
+    {
+      (&args[..args.len() - 1], Some(Path::new(path)))
+    }
+    _ => (args, None),
+  };
   let (args, progress) = match args {
     [rest @ .., flag, path] if flag == "--progress" => (rest, Some(path.as_os_str())),
     _ => (args, None),
   };
-  let local = args.first().is_some_and(|s| s == "--local-12b");
-  let [devices @ .., root, ids, limit] = &args[local as usize..] else {
-    return Err(USAGE.into());
+  let local = match args.first().and_then(|s| s.to_str()) {
+    Some("--local-14b") => Some(("gemma4-14b", 4)),
+    Some("--local-12b") => Some(("gemma4-12b", 2)),
+    Some("--local-e4b") => Some(("gemma4-e4b", 1)),
+    _ => None,
+  };
+  let (devices, root, request) = match &args[local.is_some() as usize..] {
+    [devices @ .., root, flag] if flag == "--inspect-config" && progress.is_none() => {
+      (devices, root, None)
+    }
+    [devices @ .., root, ids, limit] => (devices, root, Some((ids, limit))),
+    _ => return Err(USAGE.into()),
   };
   let segmented = devices.len() == 2;
-  if !segmented && (local || devices.len() != 1) {
+  if (local.is_none() && !matches!(devices.len(), 1 | 2))
+    || local.is_some_and(|(_, count)| count != devices.len())
+  {
     return Err(USAGE.into());
   }
   let root = Path::new(root);
-  let manifest = if local {
-    if fs::metadata(root.join(".deployment"))?.len() == 0 {
-      return Err("Missing deployment record".into());
-    }
-    Some(Manifest::parse(&fs::read_to_string(
-      root.join("session.tsv"),
-    )?)?)
-  } else {
-    None
-  };
+  let manifest = local
+    .map(|(family, _)| inputs::Manifest::open(root, family))
+    .transpose()?;
   let capacity = manifest
     .as_ref()
     .map_or(if segmented { 40960 } else { 16384 }, |m| m.capacity);
-  let (width, name) = if segmented {
+  let (width, name) = if devices.len() == 4 {
+    (2816, "gemma-4-14b.embed.bin")
+  } else if segmented {
     (3840, "gemma-4-12b-it.embed.bin")
   } else {
     (2560, "gemma-4-e4b-it.embed.bin")
   };
   let spec = Model {
     vocabulary: VOCAB,
+    bos: Some(2),
     width,
     capacity,
     linefeed: 107,
@@ -162,16 +126,61 @@ pub fn run(args: &[OsString]) -> Result<()> {
   let packages = devices
     .iter()
     .enumerate()
-    .map(|(i, device)| {
-      package(
-        root,
-        device,
-        capacity,
-        segmented.then_some(i),
-        manifest.as_ref(),
-      )
+    .map(|(i, device)| match &manifest {
+      Some(local) => local.package(root, device, i),
+      None => package(root, device, capacity, segmented.then_some(i)),
     })
     .collect::<Result<Vec<_>>>()?;
+  let Some((ids, limit)) = request else {
+    return spec.inspect(&packages);
+  };
+  if let Some(dir) = trace {
+    let mut prompts = spec.requests(ids)?;
+    if prompts.len() != 1 || prompts[0].len() != 128 || prompts[0][0] != 2 {
+      return Err("Expected one 128-token BOS prompt".into());
+    }
+    spec.validate_packages(&packages)?;
+    if limit == "--compare-chunks" {
+      return compare_chunks(&spec, &packages, &mut prompts[0], dir, &chunks);
+    }
+    let mut reference = Vec::new();
+    for i in 0..3 {
+      let data = fs::read(dir.join(format!("seg{i}.f16")))?;
+      if data.len() != 128 * width as usize * 2 {
+        return Err("Invalid reference length".into());
+      }
+      let row: Vec<_> = data
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect();
+      if row.iter().any(|x| x & 0x7c00 == 0x7c00) {
+        return Err("Nonfinite reference".into());
+      }
+      reference.push(row);
+    }
+    let table = Embedding::open(&spec.embedding, VOCAB, width as usize * 2)?;
+    let mut stages = Vec::new();
+    for (i, package) in packages.iter().enumerate() {
+      stages.push(Stage::open(&spec, package, &table, true, i < 3)?);
+    }
+    for (name, input) in [
+      ("chain", None),
+      ("isolated", Some(reference.as_mut_slice())),
+    ] {
+      if input.is_some() {
+        for stage in &stages {
+          stage.reset()?;
+        }
+      }
+      let out = dir.join(name);
+      fs::create_dir(&out)?;
+      stages[3].trace_bucket(&stages[..3], &spec, &mut prompts[0], input, &out)?;
+    }
+    for stage in stages.iter_mut().rev() {
+      stage.close()?;
+    }
+    return Ok(());
+  }
   spec.run(
     &packages,
     &mut spec.requests(ids)?,
@@ -181,127 +190,126 @@ pub fn run(args: &[OsString]) -> Result<()> {
   )
 }
 
-pub(super) struct Tables {
-  capacity: usize,
-  rotary: Vec<Vec<u8>>,
-  layers: Option<Embedding>,
-}
-
-fn name(attr: &rknn3_tensor_attr) -> &[u8] {
-  let bytes = unsafe { std::slice::from_raw_parts(attr.name.as_ptr().cast(), attr.name.len()) };
-  bytes.split(|&b| b == 0).next().unwrap_or_default()
-}
-
-impl Tables {
-  pub fn ports(&self, stage: &Stage) -> Result<Vec<i32>> {
-    let mut ports = rknn3_input_output_num::default();
-    stage.query(RKNN3_QUERY_IN_OUT_NUM, &mut ports)?;
-    let mut indices = Vec::new();
-    let mut found = [false; 5];
-    for index in 0..ports.n_input {
-      let mut attr = rknn3_tensor_attr {
-        index,
-        ..Default::default()
-      };
-      stage.query(RKNN3_QUERY_INPUT_ATTR, &mut attr)?;
-      if let Some(i) = PORTS.iter().position(|&port| port == name(&attr)) {
-        if found[i] || attr.dtype != RKNN3_TENSOR_FLOAT16 {
-          return Err("Invalid Gemma input".into());
-        }
-        found[i] = true;
-        indices.push(index as i32);
+fn compare_chunks(
+  spec: &Model,
+  packages: &[Package],
+  prompt: &mut [u32],
+  dir: &Path,
+  chunks: &[usize],
+) -> Result<()> {
+  let table = Embedding::open(&spec.embedding, VOCAB, spec.width as usize * 2)?;
+  let mut stages = Vec::new();
+  for (i, package) in packages.iter().enumerate() {
+    stages.push(Stage::open(spec, package, &table, true, i < 3)?);
+  }
+  let width = spec.width as usize;
+  let len = prompt.len() * width;
+  for (index, &chunk) in chunks.iter().enumerate() {
+    if index != 0 {
+      for stage in &stages {
+        stage.reset()?;
       }
     }
-    let mut output = rknn3_tensor_attr::default();
-    stage.query(RKNN3_QUERY_OUTPUT_ATTR, &mut output)?;
-    if ports.n_output != 1
-      || name(&output) != b"output"
-      || found[..4] != [true; 4]
-      || found[4] != self.layers.is_some()
-    {
-      return Err("Unexpected Gemma Session ports".into());
+    let mut states: Vec<_> = (0..3).map(|_| Vec::with_capacity(len)).collect();
+    let tail = &stages[3];
+    tail.prepare(16);
+    let (result, start, wall) =
+      tail.segmented(&stages[..3], spec, prompt, 16, Some((chunk, &mut states)))?;
+    println!(
+      "chunk={chunk} ttft_s={} wall_s={wall} ids={:?}",
+      (result.first - start).as_secs_f64(),
+      result.ids
+    );
+    let out = dir.join(format!("chunk{chunk}"));
+    fs::create_dir(&out)?;
+    for (i, state) in states.iter().enumerate() {
+      if state.len() != len {
+        return Err("Incomplete stage trace".into());
+      }
+      let bytes: Vec<_> = state.iter().flat_map(|v| v.to_le_bytes()).collect();
+      File::create_new(out.join(format!("seg{i}.f16")))?.write_all(&bytes)?;
     }
-    Ok(indices)
   }
+  for stage in stages.iter_mut().rev() {
+    stage.close()?;
+  }
+  Ok(())
+}
 
-  unsafe fn fill(&self, tensor: &rknn3_tensor, request: &LLMInputCallbackParam) -> bool {
-    let (Some(attr), Some(mem)) = (tensor.attr.as_ref(), tensor.mem.as_ref()) else {
-      return false;
-    };
-    if mem.virt_addr.is_null()
-      || attr.dtype != RKNN3_TENSOR_FLOAT16
-      || request.num_tokens <= 0
-      || request.pos < 0
-    {
-      return false;
+// Exercise lookup and intermediate embed input on identical rows. The caller
+// compares both schedules to the unquantized layer and checks the continuation.
+fn probe(device: &OsStr, root: &Path, layer: &OsStr, out: &Path) -> Result<()> {
+  use crate::sdk::rknn3_llm_tensor;
+  let width = match layer.to_str() {
+    Some("0") => 256,
+    Some("5") => 512,
+    _ => return Err(USAGE.into()),
+  };
+  let spec = Model {
+    width: 2816,
+    // A standalone local layer reports its sliding window, even with 2048 RoPE positions.
+    capacity: if width == 256 { 1024 } else { 2048 },
+    bos: Some(2),
+    linefeed: 107,
+    stops: &[1, 106, 50],
+    vocabulary: VOCAB,
+    embedding: root.join("input.f16"),
+  };
+  let package = Package {
+    device,
+    model: root.join("block.rknn"),
+    weights: Weights::File(root.join("block.weight")),
+    external: Some(inputs::Tables::read(
+      root,
+      2048,
+      &inputs::ROTARY_PORTS,
+      &[width, width],
+      None,
+    )?),
+  };
+  spec.validate(&package.weights)?;
+  let stride = spec.width as usize;
+  let table = Embedding::open(&spec.embedding, 129, 2 * stride)?;
+  let mut data: Vec<u16> = fs::read(&spec.embedding)?
+    .chunks_exact(2)
+    .map(|v| u16::from_le_bytes([v[0], v[1]]))
+    .collect();
+  let mut stage = Stage::open(&spec, &package, &table, true, true)?;
+  config::inspect(&stage, 0, &spec)?;
+  let rows = stage.bucket();
+  let mut ids: Vec<i32> = (0..129).collect();
+  for (name, chunks) in [
+    ("lookup", &[rows, 1][..]),
+    ("embed", &[rows / 2, rows / 2, 1][..]),
+  ] {
+    if name == "embed" {
+      stage.reset()?
     }
-    let pos = request.pos as usize;
-    let rows = request.num_tokens as usize;
-    if pos + rows > self.capacity {
-      return false;
-    }
-    let shape = &attr.shape;
-    let Some(index) = PORTS.iter().position(|&port| port == name(attr)) else {
-      return false;
-    };
-    if index == 4 {
-      let Some(layers) = &self.layers else {
-        return false;
+    let mut file = File::create_new(out.join(name))?;
+    let mut offset = 0;
+    for &rows in chunks {
+      let mut input = rknn3_llm_tensor {
+        n_tokens: rows as u64,
+        ..Default::default()
       };
-      let bytes = (rows * LAYER_BYTES) as u64;
-      return attr.n_dims == 4
-        && shape[0] == 1
-        && shape[1] >= rows as u32
-        && shape[2..4] == [42, 256]
-        && mem.size >= bytes
-        && layers.fill(request.tokens, rows as u64, mem.virt_addr, bytes, true);
-    }
-    // NC1HWC2 places the time axis within each group of 16 channels.
-    let table = &self.rotary[index];
-    let channels = table.len() / (self.capacity * 32);
-    let width = shape[3] as usize;
-    if attr.n_dims != 5
-      || shape[..3] != [1, channels as u32, 1]
-      || shape[4] != 16
-      || width < rows
-      || pos + width > self.capacity
-      || mem.size < (channels * width * 32) as u64
-    {
-      return false;
-    }
-    for c in 0..channels {
-      std::ptr::copy_nonoverlapping(
-        table.as_ptr().add((c * self.capacity + pos) * 32),
-        mem.virt_addr.cast::<u8>().add(c * width * 32),
-        width * 32,
+      if name == "lookup" {
+        input.tokens = ids[offset..].as_mut_ptr()
+      } else {
+        input.embed = data[offset * stride..].as_mut_ptr().cast()
+      }
+      let start = Instant::now();
+      let hidden = stage.forward(input, spec.width)?;
+      println!(
+        "mode={name} rows={rows} ms={:.3}",
+        start.elapsed().as_secs_f64() * 1e3
       );
-    }
-    true
-  }
-}
-
-pub(super) unsafe extern "C" fn supply(
-  user: *mut c_void,
-  tensors: *mut rknn3_tensor,
-  count: u32,
-  request: LLMInputCallbackParam,
-) -> i32 {
-  if user.is_null() || tensors.is_null() || count == 0 || count > 5 {
-    return -1;
-  }
-  let tables = &*user.cast::<Tables>();
-  for i in 0..count {
-    if !tables.fill(&*tensors.add(i as usize), &request) {
-      return -1;
+      let bytes: Vec<_> = hidden.data[..rows * stride]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+      file.write_all(&bytes)?;
+      offset += rows;
     }
   }
-  0
-}
-
-#[test]
-fn local_segments_are_ordered_and_bounded() {
-  let text = "specferry-gemma4-12b-c2048-w4a16-m128-session-v1\nseg0\t10\t20\nseg1\t30\t40\n";
-  assert_eq!(Manifest::parse(text).unwrap().sizes[1], (30, 40));
-  assert!(Manifest::parse(&text.replace("seg1", "seg0")).is_err());
-  assert!(Manifest::parse(&text.replace("40", "5368709120")).is_err());
+  stage.close()
 }
