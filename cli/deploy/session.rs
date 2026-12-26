@@ -1,4 +1,4 @@
-//! Stage local Gemma4-12B Session segments. Preserve native blocked rotary order
+//! Stage local Session segments. Preserve native blocked rotary order
 //! and split each weight stream at the exact boundaries used by the board loader.
 use serde_json::{json, Value};
 use specferry_inference::Result;
@@ -14,7 +14,10 @@ fn copy_range(file: &mut File, bytes: u64, dest: &Path) -> Result<()> {
   Ok(())
 }
 
-fn rotary(source: &Path, dest: &Path, capacity: u64) -> Result<()> {
+const GEMMA: &[(&str, u64)] = &[("_0", 256), ("_1", 512)];
+const QWEN: &[(&str, u64)] = &[("", 64)];
+
+fn rotary(source: &Path, dest: &Path, capacity: u64, tables: &[(&str, u64)]) -> Result<()> {
   let mut file = File::open(source)?;
   let mut length = [0; 8];
   file.read_exact(&mut length)?;
@@ -56,8 +59,8 @@ fn rotary(source: &Path, dest: &Path, capacity: u64) -> Result<()> {
     return Err("Unaccounted tensor data".into());
   }
   for kind in ["cos", "sin"] {
-    for (index, width) in [256u64, 512].into_iter().enumerate() {
-      let name = format!("rope_{kind}_cache_{index}");
+    for &(suffix, width) in tables {
+      let name = format!("rope_{kind}_cache{suffix}");
       let entry = &entries[&name];
       let offsets = &entry["data_offsets"];
       let len = capacity * width * 2;
@@ -77,7 +80,13 @@ fn rotary(source: &Path, dest: &Path, capacity: u64) -> Result<()> {
   Ok(())
 }
 
-fn segment(model: &Path, dest: &Path, capacity: u64, part_size: u64) -> Result<(u64, u64)> {
+fn segment(
+  model: &Path,
+  dest: &Path,
+  capacity: u64,
+  part_size: u64,
+  tables: &[(&str, u64)],
+) -> Result<(u64, u64)> {
   let mut input = File::open(model)?;
   let mut magic = [0; 4];
   input.read_exact(&mut magic)?;
@@ -91,12 +100,63 @@ fn segment(model: &Path, dest: &Path, capacity: u64, part_size: u64) -> Result<(
   if fs::copy(model, dest.join("model.rknn"))? != model_size {
     return Err("Model size changed".into());
   }
-  rotary(&model.with_extension("safetensors"), dest, capacity)?;
+  rotary(&model.with_extension("safetensors"), dest, capacity, tables)?;
   for n in 0..total.div_ceil(part_size) {
     let bytes = (total - n * part_size).min(part_size);
     copy_range(&mut weights, bytes, &dest.join(format!("weights-{n}")))?;
   }
   Ok((model_size, total))
+}
+
+pub(super) fn pack_local(
+  source: &Path,
+  front: &Path,
+  tail: Option<&Path>,
+  dest: &Path,
+) -> Result<()> {
+  let (family, tables, segments, embeddings) =
+    match (front.file_name().and_then(|s| s.to_str()), tail) {
+      (Some("gemma-4-e4b-it.rknn"), None) => (
+        "gemma4-e4b",
+        GEMMA,
+        vec![front],
+        vec![
+          ("gemma-4-e4b-it", 262144 * 2560 * 2u64),
+          ("gemma-4-e4b-it_per_layer_inputs", 262144 * 42 * 256 * 2u64),
+        ],
+      ),
+      (Some("Qwen3.5-9B-llm_seg0.rknn"), Some(last))
+        if last.ends_with("Qwen3.5-9B-llm_seg1.rknn") =>
+      {
+        (
+          "qwen35-9b",
+          QWEN,
+          vec![front, last],
+          vec![("Qwen3.5-9B-llm", 248320 * 4096 * 2u64)],
+        )
+      }
+      _ => return Err("Expected one Gemma4-E4B model or ordered Qwen3.5-9B segments".into()),
+    };
+  let mut lines = format!("specferry-{family}-c2048-m128-session-v1\n");
+  for (i, model) in segments.into_iter().enumerate() {
+    let (len, total) = segment(
+      model,
+      &dest.join(format!("seg{i}")),
+      2048,
+      512 << 20,
+      tables,
+    )?;
+    lines.push_str(&format!("seg{i}\t{len}\t{total}\n"));
+  }
+  for (stem, expected) in embeddings {
+    let name = format!("{stem}.embed.bin");
+    let path = source.join(&name);
+    if path.metadata()?.len() != expected || fs::copy(&path, dest.join(&name))? != expected {
+      return Err(format!("Invalid embedding table {name}").into());
+    }
+  }
+  fs::write(dest.join("session.tsv"), lines)?;
+  Ok(())
 }
 
 pub(super) fn pack(
@@ -105,14 +165,16 @@ pub(super) fn pack(
   capacity: u64,
   dest: &Path,
 ) -> Result<()> {
-  const EMBEDDING_BYTES: u64 = 262144 * 3840 * 2;
-  if !matches!(capacity, 1024 | 2048) || segments.len() != 2 {
-    return Err("Expected two C1024 or C2048 segments".into());
-  }
-  if embedding.metadata()?.len() != EMBEDDING_BYTES {
+  let (family, precision, width, stem) = match (segments.len(), capacity) {
+    (2, 1024 | 2048) => ("12b", "w4a16", 3840u64, "gemma-4-12b-it"),
+    (4, 2048) => ("14b", "w6a16", 2816, "gemma-4-14b"),
+    _ => return Err("Expected two C1024/C2048 or four C2048 segments".into()),
+  };
+  let embedding_bytes = 262144 * width * 2;
+  if embedding.metadata()?.len() != embedding_bytes {
     return Err("Invalid embedding table size".into());
   }
-  let mut lines = format!("specferry-gemma4-12b-c{capacity}-w4a16-m128-session-v1\n");
+  let mut lines = format!("specferry-gemma4-{family}-c{capacity}-{precision}-m128-session-v1\n");
   for (i, model) in segments.iter().enumerate() {
     if !model
       .as_os_str()
@@ -121,10 +183,16 @@ pub(super) fn pack(
     {
       return Err(format!("Expected stage {i} model, got {}", model.display()).into());
     }
-    let (len, total) = segment(model, &dest.join(format!("seg{i}")), capacity, 512 << 20)?;
+    let (len, total) = segment(
+      model,
+      &dest.join(format!("seg{i}")),
+      capacity,
+      512 << 20,
+      GEMMA,
+    )?;
     lines.push_str(&format!("seg{i}\t{len}\t{total}\n"));
   }
-  if fs::copy(embedding, dest.join("gemma-4-12b-it.embed.bin"))? != EMBEDDING_BYTES {
+  if fs::copy(embedding, dest.join(format!("{stem}.embed.bin")))? != embedding_bytes {
     return Err("Embedding size changed".into());
   }
   fs::write(dest.join("session.tsv"), lines)?;
@@ -164,7 +232,7 @@ fn segment_preserves_block_order_and_rejects_reinterpreted_shapes() -> Result<()
   };
   save(&header)?;
   let dest = root.join("seg0");
-  assert_eq!(segment(&model, &dest, 3, 7)?, (8, 9));
+  assert_eq!(segment(&model, &dest, 3, 7, GEMMA)?, (8, 9));
   assert_eq!(fs::read(dest.join("weights-0"))?, b"1234567");
   assert_eq!(fs::read(dest.join("weights-1"))?, b"89");
   for (name, table) in tables {
@@ -172,7 +240,7 @@ fn segment_preserves_block_order_and_rejects_reinterpreted_shapes() -> Result<()
   }
   header["rope_cos_cache_0"]["shape"] = json!([1, 3, 256]);
   save(&header)?;
-  assert!(rotary(&source, &dest, 3)
+  assert!(rotary(&source, &dest, 3, GEMMA)
     .unwrap_err()
     .to_string()
     .contains("rope_cos_cache_0"));

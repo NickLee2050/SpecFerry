@@ -219,7 +219,7 @@ Options:
 ```text
 Execute a trusted model export script on the compiler host
 
-Usage: specferry remote compile --scratch-mib <SCRATCH_MIB> --package-mib <PACKAGE_MIB> <NAME> <SCRIPT>
+Usage: specferry remote compile [OPTIONS] --scratch-mib <SCRATCH_MIB> --package-mib <PACKAGE_MIB> <NAME> <SCRIPT>
 
 Arguments:
   <NAME>
@@ -234,6 +234,17 @@ Options:
 
       --package-mib <PACKAGE_MIB>
 
+
+      --home-scratch
+          Stage large exports under the remote model workspace when /tmp is constrained
+
+      --disposable
+          Release a newly created isolated scratch tree after verified publication
+
+      --memory-mib <MEMORY_MIB>
+          Reserve memory for this worker alongside other SpecFerry workers
+
+          [default: 1]
 
   -h, --help
           Print help
@@ -290,11 +301,37 @@ Stage or verify a local deployment without opening any device
 Usage: specferry deploy <COMMAND>
 
 Commands:
-  gemma   Package two compiled Gemma4-12B Session stages and their embedding
-  verify  Verify a complete SHA256SUMS tree or NP101 SoC bundle.json
-  stage   Copy a package to a new local directory and verify the destination before publication
+  session  Package a local C2048 M128 Gemma4-E4B or segmented Qwen3.5-9B Session
+  gemma    Package two Gemma4-12B or four ranked Gemma4-14B Session stages
+  verify   Verify a complete SHA256SUMS tree or NP101 SoC bundle.json
+  stage    Copy a package to a new local directory and verify the destination before publication
 
 Options:
+  -h, --help
+          Print help
+```
+
+## `specferry deploy session`
+
+```text
+Package a local C2048 M128 Gemma4-E4B or segmented Qwen3.5-9B Session
+
+Usage: specferry deploy session [OPTIONS] <TABLES> <MODEL> <OUTPUT>
+
+Arguments:
+  <TABLES>
+          Directory containing the matching exported embedding tables
+
+  <MODEL>
+          First or only compiled model, with .weight and .safetensors siblings
+
+  <OUTPUT>
+
+
+Options:
+      --tail <TAIL>
+          Second compiled model for Qwen3.5-9B
+
   -h, --help
           Print help
 ```
@@ -302,7 +339,7 @@ Options:
 ## `specferry deploy gemma`
 
 ```text
-Package two compiled Gemma4-12B Session stages and their embedding
+Package two Gemma4-12B or four ranked Gemma4-14B Session stages
 
 Usage: specferry deploy gemma [OPTIONS] <EMBEDDING> <FRONT> <TAIL> <OUTPUT>
 
@@ -320,6 +357,9 @@ Arguments:
 
 
 Options:
+      --middle <MIDDLE> <MIDDLE>
+          Ordered stage 1 and 2 models for Gemma4-14B W6 C2048
+
       --capacity <CAPACITY>
           [default: 1024]
           [possible values: 1024, 2048]

@@ -44,6 +44,33 @@ Use `control/env` from the fpga03 work directory `width-reuse-mzFvK5x2`
 in a subshell with a fresh scratch directory. Keep the private toolchain
 home distinct from the absolute checkpoint path.
 
+RKNN3 resolves its RISC-V binaries under the **worker's final** `$HOME/.local`.
+On December 22, four Session conversions reached code generation and failed
+with exit code 2. Each isolated home had unpacked a stock toolchain. Both
+Clang and its LLVM library required `GLIBC_2.29`. The previously patched
+toolchain still worked in its own home. Checking the login shell, GCC or
+Python imports alone cannot detect this error.
+
+After sourcing the verified environment, save its private home. If a worker
+needs another HOME, set it before the check. Run this in the worker's
+subshell before starting Python, including on retries. Stage the helper
+with the worker scripts when the host has no checkout.
+
+```bash
+verified_home=$HOME
+export HOME="$worker_dir/home" TMPDIR="$worker_dir/tmp"
+mkdir -p "$HOME" "$TMPDIR"
+bash "$repo/tools/deploy/export/rk1828/check_toolchain.sh" "$toolkit" "$verified_home" || exit 1
+```
+
+Here `toolkit` contains `rknn/3rdparty`. The helper selects the exact archive
+version, links the verified directory only into an empty private slot, then
+compiles and links a RISC-V object through the worker's path. It rejects
+conflicting installations. Preserve failed workspaces and reuse closed ONNX
+files in a fresh run. A running worker can adopt the link only before SDK
+extraction. Check the path recorded in `tmp/model_build/compiler_config.json`
+if code generation fails.
+
 Start with four independent converter processes per large model. On
 Gemma4-12B W8 an eight-worker conversion hit SIGSEGV at layer 10 and
 a four-worker continuation hit it at layer 45. Both stopped during SDK
@@ -168,6 +195,9 @@ failed release. Do not infer recovery from an application exit.
 
 Preserve all holds, including direct fusion, the combined single-core head
 graph, failed wide Prefill runs and the repeated two-layer Qwen4 Session.
+The [December 23 MoE Session failure](../models/whole-model-coverage.md#grouped-moe-session-hold)
+also affected a previously passing W8 control. Stop board work on the affected
+boot and require fresh cold, warm and joint qualification after restart.
 The [joint W8 check](../performance/context-scaling.md#qualification) is specific to
 its boot, graph set and placement. Individual card checks alone do not qualify
 joint generation. Keep defaults unchanged.

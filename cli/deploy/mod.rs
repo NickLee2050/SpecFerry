@@ -1,6 +1,6 @@
 //! Offline packaging only. Verification here does not admit a device run.
-mod gemma;
 mod manifest;
+mod session;
 
 use crate::common::Report;
 use clap::Subcommand;
@@ -19,12 +19,26 @@ pub struct Deploy {
 
 #[derive(Subcommand)]
 enum Action {
-  /// Package two compiled Gemma4-12B Session stages and their embedding.
+  /// Package a local C2048 M128 Gemma4-E4B or segmented Qwen3.5-9B Session.
+  Session {
+    /// Directory containing the matching exported embedding tables.
+    tables: PathBuf,
+    /// First or only compiled model, with .weight and .safetensors siblings.
+    model: PathBuf,
+    output: PathBuf,
+    /// Second compiled model for Qwen3.5-9B.
+    #[arg(long)]
+    tail: Option<PathBuf>,
+  },
+  /// Package two Gemma4-12B or four ranked Gemma4-14B Session stages.
   Gemma {
     embedding: PathBuf,
     front: PathBuf,
     tail: PathBuf,
     output: PathBuf,
+    /// Ordered stage 1 and 2 models for Gemma4-14B W6 C2048.
+    #[arg(long, num_args = 2)]
+    middle: Vec<PathBuf>,
     #[arg(long, default_value = "1024", value_parser = ["1024", "2048"])]
     capacity: String,
   },
@@ -37,6 +51,18 @@ enum Action {
 impl Deploy {
   pub fn run(&self) -> Result<Report> {
     let (path, count) = match &self.action {
+      Action::Session {
+        tables,
+        model,
+        output,
+        tail,
+      } => {
+        let count = publish(output, |dir| {
+          session::pack_local(tables, model, tail.as_deref(), dir)?;
+          manifest::write(dir)
+        })?;
+        (output, count)
+      }
       Action::Verify { source } => (source, manifest::verify(source)?),
       Action::Stage { source, output } => {
         let dest = output
@@ -60,16 +86,15 @@ impl Deploy {
         embedding,
         front,
         tail,
+        middle,
         capacity,
         output,
       } => {
         let count = publish(output, |dir| {
-          gemma::pack(
-            embedding,
-            &[front.clone(), tail.clone()],
-            capacity.parse()?,
-            dir,
-          )?;
+          let mut stages = vec![front.clone()];
+          stages.extend_from_slice(middle);
+          stages.push(tail.clone());
+          session::pack(embedding, &stages, capacity.parse()?, dir)?;
           manifest::write(dir)
         })?;
         (output, count)

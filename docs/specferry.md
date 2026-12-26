@@ -125,8 +125,18 @@ specferry deploy stage package new-copy
   `--bitwise` for exact encodings or set tolerances relative to the first file.
   Size errors, nonfinite values and tolerance violations fail the command.
   The caller must supply the correct layout.
+- `deploy session TABLES MODEL OUTPUT [--tail SECOND_MODEL]` stages local
+  C2048 M128 Session exports. Use the embedding directory and the E4B model
+  or both Qwen3.5-9B segments in order. Keep each model beside its matching
+  `.weight` and `.safetensors`. The command splits weights, extracts the
+  blocked rotary tables and writes a manifest. Check the compiler reports
+  for width, precision and memory before use. Keep deployment records and
+  use the supervised runners with `--local-e4b` or `--local-9b`.
 - `deploy gemma EMBEDDING FRONT TAIL OUTPUT [--capacity 2048]` builds a local
-  Gemma4-12B package (default C1024). `stage` copies a complete directory to
+  Gemma4-12B package (default C1024). For ranked Gemma4-14B W6 use
+  `deploy gemma EMBEDDING SEG0 SEG3 OUTPUT --middle SEG1 SEG2 --capacity 2048`.
+  Use ordered `*_segN.rknn` files with matching weight and rotary files.
+  Packaging does not authorize device execution. `stage` copies a complete directory to
   a new location, verifies the copy and publishes it without replacement.
   Both require free space for a full copy. Use a trusted, immutable source tree
   and a private destination parent. `verify` checks file inventory and hashes
@@ -275,6 +285,16 @@ The separate Gemma Session executable accepts a trailing `--progress FILE` for
 a new, exclusive file. A flushed block ends with `provisional_request=N`.
 Keep partial output on failure. Publish a group only after checking every request
 against its independent control, normal exit, kernel health and delayed release.
+
+For a supervised device query, the native Rust Gemma, Qwen and segmented Qwen
+Session runners accept `--inspect-config` in place of the prompt file, token
+limit and optional request index. Omit `--progress`. For example, the supervisor
+can pass `specferry_rk1828_gemma_session DEVICE E4B_DIRECTORY --inspect-config`.
+This loads one stage at a time, queries its compiled attention settings, KV length
+groups and page types per core, and closes it without generation. Keep the usual
+deployment, memory and delayed release checks. Numeric enum values follow
+the installed RKNN3 header. The queries do not show active kernels or execution
+times. An empty page list does not imply the absence of KV storage.
 
 ## Schedule bounded RK1828 benchmarks
 
