@@ -46,7 +46,9 @@ class GroupedExperts(PackedExperts):
     def forward(self, hidden, selected, weights):
         # All experts and routing weights are retained. Only the accumulation order changes.
         # One 45056-column projection produced a 50.6 MiB command buffer at M16.
-        scales = self.expert_scales(selected, weights)
+        return self.weighted(hidden, self.expert_scales(selected, weights))
+
+    def weighted(self, hidden, scales):
         branches = []
         for first in range(0, 64, self.group_size):
             end = first + self.group_size
