@@ -308,7 +308,7 @@ fn write_rows(graph: &Graph, name: &str, rows: usize, values: &[u16]) -> Result<
   Ok(())
 }
 
-fn pack_history(keys: &[u16], values: &[u16], heads: usize) -> Vec<u16> {
+pub(super) fn pack_history(keys: &[u16], values: &[u16], heads: usize) -> Vec<u16> {
   // Local 12B layers use all 16 lanes. Other shapes leave zero padding.
   let mut packed = keys.to_vec();
   for (dst, src) in packed

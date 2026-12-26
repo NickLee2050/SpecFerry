@@ -6,6 +6,7 @@ pub mod profile;
 pub mod routing;
 pub mod rows;
 pub use model::gemma;
+pub use model::{prefill, resident};
 pub use model::{QwenPipeline, Schedule, TextDecoder, TextModel};
 // Existing users can migrate without changing their deployment command.
 pub use model::TextDecoder as DenseModel;

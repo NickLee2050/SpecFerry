@@ -3,6 +3,8 @@
 
 pub mod gemma;
 mod pipeline;
+pub mod prefill;
+pub mod resident;
 pub use pipeline::{QwenPipeline, Schedule};
 
 use super::{

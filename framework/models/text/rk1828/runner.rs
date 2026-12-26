@@ -244,6 +244,74 @@ fn run_prompts(
 }
 
 pub(super) fn generate(args: &[OsString]) -> Result<()> {
+  let (args, trace) = match args {
+    [rest @ .., flag, dir]
+      if flag == "--trace-stages" && rest.len() == 7 && rest[0] == "--resident-diagnostic" =>
+    {
+      (rest, Some(Path::new(dir)))
+    }
+    _ => (args, None),
+  };
+  if let [flag, root, base, cores, ids, limit, greedy] = args {
+    if flag == "--resident-diagnostic" && greedy == "--greedy" {
+      let head_cores = numbers::<u32>(&fs::read_to_string(cores)?)?
+        .try_into()
+        .map_err(|_| "Expected four head cores")?;
+      let prompt = numbers::<u32>(&fs::read_to_string(ids)?)?;
+      let count = limit.to_str().ok_or("Invalid output limit")?.parse()?;
+      let result = specferry_rk1828::text::resident::generate(
+        Path::new(root),
+        Path::new(base),
+        &prompt,
+        count,
+        head_cores,
+        trace,
+      )?;
+      return report(1, &result, result.started_at, true);
+    }
+  }
+  if let [flag, root, base, prompts, output, greedy] = args {
+    if flag == "--routed-prefill" && greedy == "--greedy" {
+      return specferry_rk1828::text::prefill::run(
+        Path::new(root),
+        Path::new(base),
+        requests(Path::new(prompts))?,
+        Path::new(output),
+      );
+    }
+  }
+  if let [flag, root, base, ids, limit, greedy] = args {
+    if flag == "--routed-generate" && greedy == "--greedy" {
+      let base = Path::new(base);
+      let manifest = fs::read_to_string(base.join("placement.tsv"))?;
+      if manifest.lines().next() != Some("specferry-gemma4-14b-a4b-c512-w6a16-v1") {
+        return Err("Expected Gemma4 MoE W6 C512".into());
+      }
+      let layout = fs::read_to_string(base.join("layout"))?;
+      let plan = package_plan(&manifest, Some(&layout))?;
+      let prompt = numbers::<u32>(&fs::read_to_string(ids)?)?;
+      let count = limit.to_str().ok_or("Invalid output limit")?.parse()?;
+      let result = specferry_rk1828::text::prefill::generate(
+        Path::new(root),
+        base,
+        &prompt,
+        count,
+        |heads| {
+          let mut graphs = BTreeMap::new();
+          for &(name, card, core, inputs, outputs) in &plan {
+            if name.starts_with("head") == heads {
+              graphs.insert(
+                name.to_owned(),
+                open(base, name, FOUR_CARD_ORDER[card], inputs, outputs, core)?,
+              );
+            }
+          }
+          Ok(graphs)
+        },
+      )?;
+      return report(1, &result, result.started_at, true);
+    }
+  }
   let (args, options) = RequestOptions::split(args)?;
   let multiple = args.last().is_some_and(|arg| arg == "--requests");
   let args = &args[..args.len() - usize::from(multiple)];
