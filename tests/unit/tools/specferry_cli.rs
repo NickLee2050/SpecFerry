@@ -451,6 +451,38 @@ fn coverage_counts_selected_rows_once() {
 
 #[cfg(unix)]
 #[test]
+fn screening_aliases_do_not_replace_controls_or_change_caps() {
+  let dir = Scratch::new("screening");
+  dir.write(
+    "jobs.tsv",
+    concat!(
+      "tag\tkind\tcap\tseconds\tids\n",
+      "a\tscreen\t6\t10\t1 2\n",
+      "b\tscreen\t6\t10\t1  2\n",
+      "c\tscreen\t5\t10\t1 2\n",
+      "d\trequest\t6\t10\t1 2\n",
+      "e\tscreen\t6\t10\t1 2\n",
+    ),
+  );
+  for profile in ["qwen35-9b-w4", "gemma4-e4b-w4", "gemma4-14b-w6"] {
+    for mode in ["independent", "compare", "grouped"] {
+      let result = query(
+        &dir.0.join("jobs.tsv"),
+        &["bench", "schedule", "--profile", profile, "--mode", mode],
+        0,
+      );
+      let expected = if mode == "grouped" {
+        json!([{"ordinal":2,"tag":"b","duplicate_of":"a"}])
+      } else {
+        json!([])
+      };
+      assert_eq!(result["summary"]["skipped"], expected);
+      assert_eq!(result["summary"]["requests"], 5);
+    }
+  }
+}
+
+#[test]
 fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
   use std::os::unix::fs::PermissionsExt;
   let scratch = Scratch::new("schedule");

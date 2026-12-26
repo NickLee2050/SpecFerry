@@ -324,10 +324,17 @@ specferry status --location "$new_run"
 - `independent` starts a process per row. `compare` runs independent controls
   first and checks each grouped output against its unique tag. Include the
   same prompt under distinct tags for A/B/A. Seeds run once in isolation.
+- Use `screen` instead of `request` only for disposable screening rows.
+  In grouped mode, within a contiguous run of screens, the first matching
+  token sequence and cap wins. A seed or ordinary request breaks the run.
+  Preview reports aliases under `skipped`. The queue saves them in
+  `control/skipped.json` without inventing new timings. Independent and
+  comparison modes keep every row.
 - Use one verified deployment per queue. `gemma12-w4` covers Gemma4-12B
   W4A16 C2048 two-stage Session and splits on cap changes. `qwen4-w6` covers
   Qwen4-9B-A3B W6A16 C512 with the combined layout and independent prompts.
-  Both require input length plus cap within capacity.
+  Additional native profiles awaiting hardware comparison are listed below.
+  All require input length plus cap within capacity.
 - For caps above eight, put a two-to-eight-token seed before the first group.
   Only shorter completed outputs from earlier released jobs in this run count
   toward [Decode admission](rk1828/models/whole-model-coverage.md#decode-admission).
@@ -345,6 +352,16 @@ Keep the controller and monitoring independent of the terminal for long runs.
 |---|---|
 | gemma12-w4 | `PROMPTS CAP --progress FILE` |
 | qwen4-w6 | `PROMPTS MAX_CAP 1 --independent-prompts` followed for grouped jobs by `--request-caps CAP,...` |
+| qwen35-9b-w4 | `PROMPTS MAX_CAP 1 --greedy --pipeline-delta --requests` for Qwen3.5-9B grouped C512 |
+| gemma4-14b-w6 | `PROMPTS MAX_CAP 1 --greedy --ranged-kv --requests` for Gemma4-14B-A4B grouped C512 |
+| gemma4-e4b-w4 | `PROMPTS MAX_CAP 1 --greedy --requests` for Gemma4-E4B packed C1024 M128 |
+
+For the three additional profiles, grouped jobs append `--request-caps CAP,...`.
+Pass the two C512 argument lists to the dense runner after the package.
+For E4B, bind both banks, check IDs and forced ID in the supervisor, followed by
+`MAX_CAP 1 AUDIT_DIR --greedy --requests PROMPTS` and optional caps. Keep the
+arithmetic and forced audits out of measured trials. Do not mix M1 tails into
+this wide-only comparison.
 
 The supervisor binds the allowlisted runner, package, libraries, placement and
 policy. Insert Qwen layout flags **before** the trailing request caps. Validate

@@ -70,14 +70,12 @@ const ARMS: [Arm; 4] = [
 
 impl Arm {
   fn name(self) -> &'static str {
-    match self.profile {
-      Profile::Gemma12W4 => "gemma12-w4",
-      Profile::Qwen4W6 => "qwen4-w6",
-    }
+    self.profile.name()
   }
 
   fn schedule(self, dir: &Path, supervisor: PathBuf) -> Schedule {
     Schedule {
+      expected_deployment: None,
       parity: true,
       profile: self.profile,
       mode: Mode::Grouped,

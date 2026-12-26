@@ -28,10 +28,11 @@ pub(super) struct Queue<'a> {
   deployment: Option<String>,
   durations: HashMap<&'static str, f64>,
   deferred: usize,
+  invalid: usize,
 }
 
 impl<'a> Queue<'a> {
-  pub fn open(config: &'a Schedule, jobs: &[Launch]) -> Result<Option<Self>> {
+  pub fn open(config: &'a Schedule, jobs: &[Launch], aliases: &[Value]) -> Result<Option<Self>> {
     let Some(path) = &config.supervisor else {
       return Ok(None);
     };
@@ -48,6 +49,12 @@ impl<'a> Queue<'a> {
     for dir in ["control", "evidence", "results"] {
       fs::create_dir(root.join(dir))?;
     }
+    if !aliases.is_empty() {
+      fs::write(
+        root.join("control/skipped.json"),
+        json!(aliases).to_string(),
+      )?;
+    }
     let mut plan = File::create_new(root.join("control/jobs"))?;
     for job in jobs {
       writeln!(plan, "{} {}", job.name, job.arm)?;
@@ -60,7 +67,7 @@ impl<'a> Queue<'a> {
         writeln!(
           manifest,
           "{}",
-          json!({"tag":row.tag,"cap":row.cap,"seconds":row.seconds})
+          json!({"tag":row.tag,"ordinal":row.ordinal,"cap":row.cap,"seconds":row.seconds})
         )?;
       }
     }
@@ -75,6 +82,7 @@ impl<'a> Queue<'a> {
       deployment: None,
       durations: HashMap::new(),
       deferred: 0,
+      invalid: 0,
     };
     q.event("queue", "started", std::process::id())?;
     Ok(Some(q))
@@ -118,21 +126,27 @@ impl<'a> Queue<'a> {
     let mut command = Command::new(&self.supervisor);
     let cap = job.rows.iter().map(|r| r.cap).max().unwrap().to_string();
     let input = dir.join("prompts.ids");
-    command.arg(dir).arg(job.seconds.to_string());
+    command
+      .arg(dir)
+      .arg(job.seconds.to_string())
+      .arg(self.config.profile.name());
     match self.config.profile {
       Profile::Gemma12W4 => {
         command
-          .arg("gemma12-w4")
           .arg(input)
           .arg(cap)
           .arg("--progress")
           .arg(dir.join("progress"));
       }
-      Profile::Qwen4W6 => {
-        command
-          .arg("qwen4-w6")
-          .arg(input)
-          .args([&cap, "1", "--independent-prompts"]);
+      profile => {
+        command.arg(input).args([&cap, "1"]);
+        match profile {
+          Profile::Qwen4W6 => command.arg("--independent-prompts"),
+          Profile::Qwen35Dense => command.args(["--greedy", "--pipeline-delta", "--requests"]),
+          Profile::GemmaE4b => command.args(["--greedy", "--requests"]),
+          Profile::GemmaMoe => command.args(["--greedy", "--ranged-kv", "--requests"]),
+          Profile::Gemma12W4 => unreachable!(),
+        };
         if job.arm == "grouped" {
           let caps = job
             .rows
@@ -159,14 +173,30 @@ impl<'a> Queue<'a> {
         "Supervisor failed, exceeded budget or did not release",
       ));
     }
-    if self.config.parity {
+    if self.config.parity || self.config.expected_deployment.is_some() {
       crate::platform::rk1828::release::monitor(dir)?;
     }
     let identity = fs::read_to_string(dir.join("deployment"))?;
-    if identity.trim().is_empty() || self.deployment.as_ref().is_some_and(|old| old != &identity) {
+    if identity.trim().is_empty()
+      || self.deployment.as_ref().is_some_and(|old| old != &identity)
+      || self
+        .config
+        .expected_deployment
+        .as_ref()
+        .is_some_and(|d| identity.trim() != d)
+    {
       return Err(Error::other("Missing or changed deployment identity"));
     }
     self.deployment = Some(identity);
+    // Only an explicit supervisor verdict after verified release can isolate a bad output.
+    if self.config.expected_deployment.is_some() && dir.join("numerical-invalid").try_exists()? {
+      let reason = fs::read_to_string(dir.join("numerical-invalid"))?;
+      if !matches!(reason.trim(), "all-zero" | "tolerance-exceeded") {
+        return Err(Error::other("Unknown numerical verdict"));
+      }
+      self.invalid += 1;
+      return Ok(());
+    }
     let samples = results::validate(
       self.config.profile,
       job,
@@ -229,12 +259,17 @@ impl<'a> Queue<'a> {
       }
     }
     self.event(&job.name, "running", job.seconds)?;
+    let previous = self.invalid;
     if let Err(e) = self.launch(job, &dir) {
       fs::write(dir.join("failure.txt"), e.to_string())?;
       record_halt(&self.root, &format!("{}: {e}", job.name))?;
       self.event(&job.name, "failed", 1)?;
       self.event("queue", "held", 1)?;
       return Err(e);
+    }
+    if self.invalid != previous {
+      self.event(&job.name, "invalid", 1)?;
+      return Ok("invalid");
     }
     self.event(&job.name, "done", 0)?;
     Ok("done")
@@ -245,12 +280,13 @@ impl<'a> Queue<'a> {
       self.durations.get("independent"),
       self.durations.get("grouped"),
     ) {
-      (Some(a), Some(b)) if self.deferred == 0 && *b > 0. => Some(a / b),
+      (Some(a), Some(b)) if self.deferred == 0 && self.invalid == 0 && *b > 0. => Some(a / b),
       _ => None,
     };
     let summary = json!({
       "supervised_s": self.durations,
       "turnaround_ratio": ratio,
+      "invalid_groups":self.invalid,
       "deferred_groups": self.deferred
     });
     fs::write(self.root.join("evidence/summary.json"), summary.to_string())?;

@@ -30,18 +30,11 @@ pub(super) fn run(paths: Vec<PathBuf>) -> Result<()> {
   let mut active = "queue";
   let result = (|| -> Result<()> {
     // The worker owns the board across all seeds, controls and delayed release checks.
-    use std::os::fd::AsRawFd;
     let runs = root.parent().ok_or("Invalid run directory")?;
     if !runs.ends_with(crate::common::RK_RUNS) {
       return Err("Expected an RK1828 run directory".into());
     }
-    let lock = fs::OpenOptions::new()
-      .append(true)
-      .create(true)
-      .open(runs.join("board.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-      return Err(std::io::Error::last_os_error().into());
-    }
+    let _board = crate::common::storage::lock(&runs.join("board.lock"), false)?;
     let mut dispatch = Dispatch::open(root, ARMS.iter().map(|a| (a.name, a.name())))?;
     let mut skipped = 0;
     for _ in ARMS {

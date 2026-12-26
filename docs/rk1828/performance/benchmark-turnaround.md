@@ -84,6 +84,15 @@ fresh processes on an isolation discrepancy. Device faults stop the queue.
 
 Use [the bounded scheduler](../../specferry.md#schedule-bounded-rk1828-benchmarks) for the two validated profiles. Single A/B/A screens measured 202.81 to 65.91 seconds for Gemma4-12B W4A16 C2048 and 529.42 to 196.08 seconds for Qwen4-9B-A3B W6A16 C512. Both preserved output IDs and stop reasons after reset. These are turnaround measurements for the runner paths, including release. They do not establish internal state equality or a generation speedup.
 
+The native scheduler also accepts Qwen3.5-9B W4 and Gemma4-14B-A4B W6 at C512,
+and Gemma4-E4B W4 at C1024 with packed M128. On December 22 the supervised
+64/16, 384/6, 64/16 comparison after an isolated 64/6 seed retained all repeats.
+Both arms produced 12, 6 and 12 tokens with identical IDs and stopping reasons
+on each measured model. Excluding the seed, total time including release fell
+from 387.53 to 158.32 s for Qwen3.5-9B (2.45×) and from 619.51 to 234.00 s
+for E4B (2.65×). Setup alone fell from 281.79 to 93.99 s and from 388.77
+to 129.28 s respectively. The 14B profile was skipped before device access.
+
 Start with a finite list known before launch. The queue controller owns the
 card lease, budgets, independent fault monitor and result directory. A child
 owns one deployment and its buffers until its last scheduled request. Use
@@ -183,7 +192,8 @@ Keep one autoregressive request active at a time.
 For 896, 1025 and 1920 inputs at C2048, use a positional limit of 128 and
 trailing `--request-caps 128,16,16` when admitted. Split the group if its
 combined budget is unsafe. Compare IDs, stop reasons and original indices
-against standalone runs. Use `--skip-duplicates` only for identical ID and cap
+against standalone runs. In the scheduler use `screen` for optional rows only.
+In standalone native runners use `--skip-duplicates` only for identical ID and cap
 pairs in a screening batch. Preserve required repeats, A/B/A, retained history
 and order-sensitive controls. A skipped row references its first occurrence
 and contributes no new timing sample.
@@ -196,6 +206,20 @@ serially. Compare isolated A, concurrent A+B and isolated A again, checking B
 against its own isolated run. Check output, host pressure, transfer contention,
 thermal drift and delayed release. Stop both on a device fault. If interference
 exceeds the measured variation of the controls, return to serial screening.
+
+The projection probe's `--moe-pair` mode checks two distinct, warmed cards
+against the same 16 W8A16 reference rows. Each of eight rounds measures A,
+B, A+B, A, B with both graphs resident. Compare each card's change against
+its isolated variation. Overlap measures synchronous host call intervals,
+not internal kernel concurrency. A result applies only to this graph and pair.
+
+December 22, Qwen4-9B-A3B layer 0 MoE, W8A16, cards 0 and 1. Each batch of
+16 rows matched its reference bitwise. Median isolated and simultaneous
+batch times were 42.41 and 42.86 ms on card 0, 43.46 and 42.75 ms on card 1.
+Taking the median of the eight within-round changes gave +2.06% and −1.52%.
+Both were smaller than the respective median absolute changes between the
+two isolated controls (4.51% and 5.17%). Delayed release passed. This does not
+establish equivalence or justify concurrent whole-model measurements.
 
 Keep formal runs exclusive. Four-card generation occupies the entire board.
 Overlap remote compilation and offline analysis where safe. Keep package
@@ -215,6 +239,18 @@ capture, storage, restore and synchronization costs. For K trials proceed only
 if capture plus K restorations costs less than the Prefills saved. Invalidate
 on a change to the producer or state layout. Keep a fresh end-to-end control.
 Replay cannot establish TTFT, natural generation speed or answer quality.
+
+The Qwen4 diagnostic uses `--replay-decode IDS --verify-restore` with a single
+serial M1 W8A16 C128 request and two to four forced inputs. The boundary
+cannot leave the process or change models. Compare two fresh Prefills and
+check predictions, PLE, recurrent, convolution and valid KV bits at every
+continuation length. PLE output is readable only after a step. Budget three
+copies of the state in host memory. Keep this diagnostic outside normal timing.
+
+On December 22 the 96-token test matched predictions and state bits through
+one and two forced steps. A fresh Prefill took 50.101 s, capture of 69,595,136
+bytes took 59.7 ms and the two restores took 184.1 and 183.6 ms. These costs
+apply to a repeated prefix inside one process.
 
 ## Review
 

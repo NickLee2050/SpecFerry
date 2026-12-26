@@ -706,7 +706,7 @@ Usage: specferry bench schedule [OPTIONS] --profile <PROFILE>
 
 Options:
       --profile <PROFILE>
-          [possible values: gemma12-w4, qwen4-w6]
+          [possible values: gemma12-w4, qwen4-w6, qwen35-9b-w4, gemma4-e4b-w4, gemma4-14b-w6]
 
       --mode <MODE>
           [default: grouped]

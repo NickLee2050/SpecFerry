@@ -49,7 +49,9 @@ pub(super) fn read_arm(root: &Path, arm: Arm, legacy: bool) -> Result<Value> {
   if prompts.len() != 2 || prompts[0] != prompts[1] || prompts[0].split_whitespace().count() != 64 {
     return Err("Expected two identical 64-token inputs".into());
   }
-  let rows = ["A", "B"].map(|tag| Request {
+  let rows = [(1, "A"), (2, "B")].map(|(ordinal, tag)| Request {
+    ordinal,
+    screen: false,
     tag: tag.into(),
     seed: false,
     ids: prompts[0].into(),

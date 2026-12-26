@@ -86,8 +86,17 @@ impl List {
           "rk1828" => "ARM64 board with PCIe NPU cards",
           "np101-ep" => "Linux x86_64 PCIe endpoint",
           "np101-soc" => "RISC-V board with cross-compiled runtime",
-          "gemma12-w4" => "RK1828 Gemma4-12B W4A16 C2048 dual-card Session",
-          "qwen4-w6" => "RK1828 Qwen4-9B-A3B W6A16 C512 four-card generation",
+          _ if topic == "profiles" => {
+            let b = crate::bench::binding(&name)?;
+            let description = format!(
+              "RK1828 {} {} C{} {}",
+              b.model, b.precision, b.capacity, b.description
+            );
+            report
+              .rows
+              .push(json!({"name":name,"description":description}));
+            continue;
+          }
           "rust-parity" => "RK1828 C++ and Rust generation and Session comparison",
           _ => "See --help",
         };

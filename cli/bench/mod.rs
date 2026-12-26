@@ -7,6 +7,7 @@ mod schedule;
 pub(crate) use schedule::experiment::legacy_trim;
 pub use schedule::experiment::work;
 pub(crate) use schedule::order::next_job;
+pub(crate) use schedule::{binding, supervised};
 
 use crate::common::{Options, Platform, Query, Report};
 use clap::{Args, Subcommand};
