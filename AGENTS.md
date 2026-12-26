@@ -6,12 +6,31 @@ Read `.agents/AGENTS.local.md` when present for local machine selection and oper
 
 ### During development
 
-- Use the repository’s `specferry` CLI first for supported work. When unsure, consult `specferry list --compact` or the relevant subcommand’s `--help`. See [workflows](docs/specferry.md) and the [command reference](docs/cli/reference.md).
-- Run `specferry` by name. Skip startup checks. If the CLI is missing or resolves to another checkout during authorized development, follow the [environment guide](docs/specferry.md#shells-editors-and-codex). Build with Cargo only if needed. In Codex, configure PATH on demand in this checkout's ignored `.codex/config.toml`. Preserve existing settings and use a process-local PATH if the session has not reloaded them. Never change user or system settings or initialize files for read-only work.
+- Use only `compile`, `bench`, `analyze`, `manage` and `help` for supported
+  [workflows](docs/cli/workflows.md). Preview new combinations with `--dry-run`.
+  Use `manage workspace --test` for offline tests and `help profiles` for board profiles.
+  Do not introduce aliases or command strings for the removed syntax.
+  Use `manage queues` and `manage jobs` for workflow submissions. Keep earlier
+  queues with their original controllers. Never infer device admission from
+  a ready artifact, an offline preview or a historical release marker.
+
+- **Highest implementation priority after safety and explicit user constraints:** use
+  the repository's `specferry` CLI for every supported project operation, including
+  deployment, queue management, testing and result analysis. Before writing or
+  reusing a script, check the relevant command and its supported profiles with
+  `specferry help commands --compact` or `--help` if coverage is uncertain. Use the CLI for
+  supported steps even when another step needs a custom probe. A familiar script
+  or a shorter command is not a reason to bypass the CLI.
+- For missing functionality follow the extension rule below. When a fallback is
+  necessary, state which CLI capability is missing and what ran instead. Distinguish
+  CLI checks from CLI execution. See [workflows](docs/specferry.md) and the
+  [command reference](docs/cli/reference.md).
+- Start commands with the program name. Never prepend routine PATH assignments or export blocks to each command. Use `specferry manage env --target TARGET --exec -- ...` for target settings. Avoid persistent interactive shells for local setup. If a session has stale PATH, use the checkout binary directly until the next session. Leave ordinary shell commands alone.
+- Run `specferry` by name. Skip startup checks. If the CLI is missing or resolves to another checkout during authorized development, follow the [environment guide](docs/specferry.md#shells-editors-and-codex). Build with Cargo only if needed. In Codex, configure PATH on demand in this checkout's ignored `.codex/config.toml`. Preserve existing settings. Never change user or system settings or initialize files for read-only work.
 - When a task needs a missing SpecFerry operation and code changes are in scope, implement the smallest usable version in the CLI first, even on first use. Prefer extending an existing command. Check the affected path and immediately use the updated binary for the task. Limit features, never error handling, correctness, permissions, device admission, supervision or recovery checks.
 - Use ordinary tools directly for basic shell operations, one-off inspection, CLI bootstrap or repair, and urgent recovery. If a safe implementation would materially delay or expand the task, use a safe fallback and briefly explain the gap. Respect read-only and analysis-only requests.
 - At task completion, report each CLI addition, an example invocation, what actually ran and known limits. Record these and any cleanup needed in `.cache/work/handoffs/cli-additions.md`. On reuse, update the entry briefly. Count retries and repeated queries within one task once.
-- After changing the command tree, regenerate the reference with `specferry list --format markdown > docs/cli/reference.md` using the updated binary.
+- After changing the command tree, regenerate the reference with `specferry help --format markdown > docs/cli/reference.md` using the updated binary.
 
 ### Before opening a PR
 
@@ -23,7 +42,7 @@ Read `.agents/AGENTS.local.md` when present for local machine selection and oper
 
 - Keep inference code under `framework/` and reserve top-level `cli/` for the unified `specferry` command. Never put a bin directory or generated outputs under source, test or tool directories. Use out-of-tree builds and direct caches outside code.
 - Follow the [workspace layout](docs/workspace.md) for every new output. Keep builds under `build/`, offline logs under `.cache/reports/<purpose>-<id>/`, RK1828 runs under `.cache/rk1828/` and NP101 runs under `.cache/runs/`. Keep local plans, handoffs and superseded instructions in `.cache/work/{plans,handoffs,archive}/`.
-- After changing output paths or organizing local files, and before a PR, run `specferry doctor --layout`. Investigate reported entries without deleting them automatically. Preserve active paths, CMake trees, recovery markers and existing evidence. Update the layout guide and checker together when changing conventions.
+- After changing output paths or organizing local files, and before a PR, run `specferry manage workspace`. Investigate reported entries without deleting them automatically. Preserve active paths, CMake trees, recovery markers and existing evidence. Update the layout guide and checker together when changing conventions.
 - Check new or renamed modules and import-path changes for name collisions with the standard library, dependencies and vendor SDKs. Include temporary helpers, remote build scripts and child processes. Keep helper directories off inherited search paths. Before a batch run, use the worker's actual interpreter, working directory and environment to verify that affected imports resolve to their intended locations.
 - Use Ninja's default build parallelism. Do not pass `--parallel`/`-j` or set a parallelism override by default; apply an explicit limit only for a concrete resource constraint.
 - Use descriptive names, focused functions, explicit ownership/errors and comments for non-obvious decisions. Separate logical blocks; never trade readability for fewer lines.

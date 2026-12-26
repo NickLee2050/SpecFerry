@@ -29,7 +29,7 @@ Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.85 or later and the matching R
 runtime and headers. The board binary reads token IDs. Model conversion, tokenization
 and CPU reference generation happen separately. Run `cargo fetch --locked` once before offline builds.
 For Qwen4 and Gemma Session comparisons, use [the CLI build](../../specferry.md#backend-parity-workflow)
-with `specferry build rk1828 --backend all`. The manual C++ bridge example below
+with `specferry compile program --name runtime --target rk1828 --implementation all`. The manual C++ bridge example below
 assumes the locally archived RKNN3 1.2.0 headers and a system RKNN3 library.
 If Cargo is outside `PATH`, add its toolchain directory first.
 

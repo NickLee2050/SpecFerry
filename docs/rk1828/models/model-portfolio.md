@@ -957,8 +957,8 @@ took 1485.8 and 1330.6 s. From `c1024-first`, stage with
 the SpecFerry CLI:
 
 ```sh
-specferry deploy gemma onnx/gemma-4-12b-it.embed.bin \
-    stage0/gemma-4-12b-it_seg0.rknn stage1/gemma-4-12b-it_seg1.rknn NEW
+specferry manage artifacts pack-gemma --embedding onnx/gemma-4-12b-it.embed.bin \
+    --front stage0/gemma-4-12b-it_seg0.rknn --tail stage1/gemma-4-12b-it_seg1.rknn --output NEW
 ```
 
 Verify `SHA256SUMS` at destination, record sizes and mtimes of the
@@ -990,7 +990,7 @@ download and reuses completed ranges. Start a fresh supervised plan for board wo
 ### Native Session deployment
 
 For locally compiled C2048 M128 E4B and Qwen3.5-9B exports, use
-[`specferry deploy session`](../../specferry.md) and select the local package
+[`specferry manage artifacts pack-session`](../../specferry.md) and select the local package
 explicitly. Both use external rotary input. Qwen has one cosine/sine pair per
 segment, while E4B has two pairs and per-layer embeddings. Supplying rotary
 tables does not select the tokenizer or BOS policy. Verify context, shape

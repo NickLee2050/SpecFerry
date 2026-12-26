@@ -1,11 +1,15 @@
-# Query and schedule experiments with specferry
+# Compile, benchmark and analyze with specferry
 
-> 在仓库根目录构建后，用 `specferry results` 查询记录，`compare` 做同条件对照，
-> `status` 查看最后一次任务事件，`logs` 提取日志。显式指定位置用 `--location`。
+> 在仓库根目录构建后，用 `specferry help examples` 查看示例，`manage jobs` 查看任务，
+> `analyze performance` 查询性能。读取指定目录用 `--location`。用`manage workspace --test`运行离线测试。
 > 历史记录不能证明设备当前健康，缺少对照依据时不计算倍率。
 
-Queries and schedule previews read local files only. They never start a worker, contact a board, change a recovery
-marker or execute an archived script. Only an explicit schedule with a supervisor and a new output directory runs benchmarks.
+Start with the [workflow guide](cli/workflows.md) and the
+[generated command reference](cli/reference.md). Use `compile` and `bench` with
+`--dry-run` for an offline preview. Submitting without a preview can execute work.
+Queries are offline unless you explicitly request a live or remote check.
+Each hardware benchmark needs a registered supervisor or an existing supervised workflow.
+Select a run directory to read existing records without resubmitting work.
 
 ## Build and try
 
@@ -32,8 +36,11 @@ and project root on PATH. No shell startup files or global configuration are nee
 - **VS Code on Linux**. Open a new integrated terminal in the workspace.
   The checked-in settings and tasks use the same PATH. The **first build** task
   accepts a Cargo executable. Subsequent tasks invoke `specferry` by name.
+  **Build CLI** submits a local compile job. Check `specferry manage queues`
+  first. Dispatch may also start pending work in other unpaused queues.
+  For an isolated CLI rebuild use **first build**.
 - **Bash or Zsh**. For an ordinary terminal outside VS Code, run
-  `source <(build/cargo/debug/specferry env --shell)` once per shell.
+  `source <(build/cargo/debug/specferry manage env --shell)` once per shell.
 - **Codex**. [AGENTS.md](../AGENTS.md) requests setup on demand. In a trusted
   checkout, the first development task that needs a missing or misdirected CLI
   can prepare the local PATH. No per-session check or marker file is needed.
@@ -51,50 +58,52 @@ and project root on PATH. No shell startup files or global configuration are nee
    order, dropping duplicates and temporary `codex-path` and `codex-arg0*` entries.
    Codex does not expand `$PATH` or workspace variables here. Keep custom settings
    intact if a safe merge is unclear.
-4. A running session may still have its old PATH. For that process only, use
-   `PATH="$PWD/build/cargo/debug:$PWD:$PATH"` from the root. Do not rewrite a valid
-   file. In a fresh session, `command -v specferry` should resolve to this checkout's
-   debug binary. After moving the checkout, refresh stale paths as needed.
+4. Check the actual command environment in a fresh Codex session. Run
+   `command -v specferry` and `specferry --version` as two independent commands.
+   The first must resolve to this checkout's debug binary. A successful build,
+   a VS Code terminal or an isolated app-server check cannot verify an existing
+   conversation. If it retained the old environment, reopen the trusted project
+   in a fresh app-server session. Avoid repeated exports and interactive shells
+   kept open to hold PATH. Refresh stale paths after moving the checkout.
 
 #### Try the CLI
 
 After activation, try the following commands.
 
 ```sh
-specferry doctor host --compact
-specferry build --cli
-specferry test
-specferry --help
-specferry results --model Qwen3.5-0.8B --precision w6 --compact
-specferry compare --model Qwen3.5-0.8B --backend specferry,session --precision w6 --input 64
-specferry compare --model Qwen3.5-9B --precision w4,w6 --compact
-specferry results --platform np101 --location tests/fixtures/specferry/soc --json
-specferry results --platform np101 --location tests/fixtures/specferry/ep --json
+specferry help commands
+specferry manage env --check --compact
+specferry manage workspace --test
+specferry analyze performance --model qwen3.5-0.8b --precision w6 --compact
+specferry analyze performance --view compare --model qwen3.5-0.8b \
+  --backend specferry,llm-session --precision w6 --input 64
+specferry analyze performance --view compare --model qwen3.5-9b --precision w4,w6 --compact
+specferry analyze performance --target np101-soc --location tests/fixtures/specferry/soc --json
+specferry analyze performance --target np101-ep --location tests/fixtures/specferry/ep --json
 ```
 
 The workspace member in [cli/](../cli/) builds a single executable. The existing
 [framework entry points](../framework/cli/) still run inference.
 
-Use `specferry doctor --layout` to inspect the [output directories](workspace.md)
+Use `specferry manage workspace` to inspect the [output directories](workspace.md)
 without SDK discovery or cleanup. Review the reported paths before moving files.
 
 ## Discover commands
 
 Run `specferry` without arguments for a short offline guide, including outside a checkout.
-Browse `specferry list --compact` (all commands unless limited), drill down with
-`specferry list bench` and inspect options with `specferry bench schedule --help`.
-Use `list targets`, `list profiles --target rk1828` and `list experiments` for
-built-in choices. These lists describe supported interfaces. Use `doctor` to check
-local prerequisites. The separate `experiments` command reads historical evidence.
+Browse `specferry help commands --compact` and `specferry help bench`.
+Inspect options with `specferry help bench model`. Use `help targets`,
+`help profiles --target rk1828` and `help experiments` for built-in choices.
+Use `manage env --check` for local prerequisites and `analyze runs` for historical evidence.
 Scripts can request `--json`.
 
 The [command reference](cli/reference.md) and Linux manual use the same command tree.
 After building the current CLI, update the reference and install the local manual with
 
 ```sh
-specferry list --format markdown > docs/cli/reference.md
+specferry help --format markdown > docs/cli/reference.md
 mkdir -p build/man "$HOME/.local/share/man/man1"
-specferry list --format man > build/man/specferry.1
+specferry help --format man > build/man/specferry.1
 install -m 644 build/man/specferry.1 "$HOME/.local/share/man/man1/"
 man specferry
 ```
@@ -106,40 +115,40 @@ shared inference and Linux process guard tests without a vendor SDK. See the
 [RKNN3 build](rk1828/deployment/qwen4.md#board-build) for the optional device crate.
 
 ```sh
-specferry bench summarize --location measured.0.json --platform np101 --json
-specferry bench budget --location observations.json --deployment exact-key --cap 64
-specferry validate reference.f16 result.f16 --dtype f16 --elements 4096 --atol 0.001
-specferry deploy verify package
-specferry deploy stage package new-copy
+specferry analyze measurements --location measured.0.json --json
+specferry analyze budget --location observations.json --deployment exact-key --cap 64
+specferry analyze output --reference ref.f16 --actual result.f16 --dtype f16 --elements 4096 --atol 0.001
+specferry manage artifacts --verify package
+specferry manage artifacts --stage package --output new-copy
 ```
 
-- `summarize` accepts measured JSON or a directory of `measured.*.json` records.
+- `analyze measurements` accepts measured JSON or a directory of `measured.*.json` records.
   Use `post_first_tokens_per_second` for Decode across requests. The legacy
   interval rate excludes gaps between recorded steps.
-- `budget` takes an array of reviewed, untraced observations with `deployment`,
+- `analyze budget` takes an array of reviewed, untraced observations with `deployment`,
   `source`, `generated`, `first_seconds` and `total_seconds`. It estimates
   (cap − 1) / (1.25 × fastest shorter Decode rate) for the exact deployment.
-  The default 60 s screen cannot authorize a run. Use `bench merge` for
+  The default 60 s screen cannot authorize a run. Use `analyze ledger` for
   [released queues](rk1828/performance/context-scaling.md).
-- `validate` compares flat little-endian tensors in bounded blocks. Use
+- `analyze output` compares flat little-endian tensors in bounded blocks. Use
   `--bitwise` for exact encodings or set tolerances relative to the first file.
-  Size errors, nonfinite values and tolerance violations fail the command.
+  With no tolerance use `--check` to require equal values. Size errors and nonfinite data always fail.
   The caller must supply the correct layout.
-- `deploy session TABLES MODEL OUTPUT [--tail SECOND_MODEL]` stages local
+- `manage artifacts pack-session --tables TABLES --model MODEL --output OUTPUT [--tail SECOND_MODEL]` stages local
   C2048 M128 Session exports. Use the embedding directory and the E4B model
   or both Qwen3.5-9B segments in order. Keep each model beside its matching
   `.weight` and `.safetensors`. The command splits weights, extracts the
   blocked rotary tables and writes a manifest. Check the compiler reports
   for width, precision and memory before use. Keep deployment records and
   use the supervised runners with `--local-e4b` or `--local-9b`.
-- `deploy gemma EMBEDDING FRONT TAIL OUTPUT [--capacity 2048]` builds a local
+- `manage artifacts pack-gemma --embedding EMBEDDING --front FRONT --tail TAIL --output OUTPUT [--capacity 2048]` builds a local
   Gemma4-12B package (default C1024). For ranked Gemma4-14B W6 use
-  `deploy gemma EMBEDDING SEG0 SEG3 OUTPUT --middle SEG1 SEG2 --capacity 2048`.
+  `manage artifacts pack-gemma --embedding EMBEDDING --front SEG0 --tail SEG3 --output OUTPUT --middle SEG1 SEG2 --capacity 2048`.
   Use ordered `*_segN.rknn` files with matching weight and rotary files.
-  Packaging does not authorize device execution. `stage` copies a complete directory to
+  Packaging does not authorize device execution. `--stage` copies a complete directory to
   a new location, verifies the copy and publishes it without replacement.
   Both require free space for a full copy. Use a trusted, immutable source tree
-  and a private destination parent. `verify` checks file inventory and hashes
+  and a private destination parent. `--verify` checks file inventory and hashes
   against SHA256SUMS or an NP101 SoC bundle.json using Linux sha256sum.
   This checks package contents only. SDK identity, deployment records, executable
   policy, memory admission and board recovery remain the platform adapter's job.
@@ -151,7 +160,7 @@ Build with `-DSPECFERRY_RUST_SUPERVISOR=ON` to select the Rust process guard
 for a native host build. It retains the readiness pipe, independent deadlines,
 stop channel, process group cleanup and child evidence. The platform policy owner
 must supply those channels and check release. Keep the C++ guard for SoC bundles.
-The RK1828 `bench schedule --supervisor` argument still requires the complete
+The RK1828 `bench requests --supervisor` argument still requires the complete
 board policy adapter. Never pass this lower-level process guard there.
 
 ## Locations and output
@@ -162,7 +171,7 @@ board policy adapter. Never pass this lower-level process guard there.
   queue directories and the NP101 recovery marker in .cache/runs. Multiple sources
   require a choice. It never selects the newest directory by timestamp.
 - `--location` selects a repository, supported run directory or file. A missing explicit
-  path is an error. `--platform rk1828` or `--platform np101` narrows discovery.
+  path is an error. Use `--target` with `analyze performance` to filter by execution target.
 - Use one of `--compact` (tab-separated, ten rows by default), `--verbose` (all fields)
   or `--json` (one document). `--limit N` sets a positive row limit after aggregation.
   In JSON, `total` counts filtered rows before truncation, `omitted` counts hidden rows,
@@ -184,7 +193,7 @@ in it or under board/native (SoC), native (SoC) or device (EP). Select one direc
 if multiple groups exist. The reader uses platform.json and initialization.json where
 available. A result.json with adjacent measurements resolves to those records. A
 performance-only result.json with request counts is a summary. Health-only reports
-belong to `status`. Missing metadata stays unknown, including model, precision or input
+belong to `manage jobs --status`. Missing metadata stays unknown, including model, precision or input
 length. Consumed positions can include prior state.
 
 For raw requests, output throughput is N / total_seconds and post-first-token Decode is
@@ -197,7 +206,7 @@ the sum of token intervals for Decode, so the last decimals can differ.
 ## Comparisons
 
 Supply one axis in baseline,candidate order. A fixed filter on the other axis is allowed.
-To compare two explicit files, use `specferry compare --location FILE --candidate OTHER`.
+To compare two explicit files, use `specferry analyze performance --view compare --location FILE --candidate OTHER`.
 For cross-platform comparisons both records need compatible model, request_id, input length,
 context capacity, output limit, decoder precision, timing scope, output count and stop reason.
 NP101 JSON uses input_tokens, max_new_tokens and stop_reason for those request fields.
@@ -220,9 +229,9 @@ These examples need a local queue archive. Substitute the path to your run.
 
 ```sh
 queue=.cache/rk1828/queue-1220-1255
-specferry status --location "$queue" --compact --limit 1
-specferry logs --location "$queue" --errors --limit 5
-specferry logs --location "$queue" --job n4-seed --tail 5
+specferry manage jobs --status --location "$queue" --compact --limit 1
+specferry manage jobs --log --location "$queue" --errors --limit 5
+specferry manage jobs --log --location "$queue" --name n4-seed --tail 5
 ```
 
 RK1828 queues use control/jobs and evidence/tasks.tsv. The last complete event per
@@ -241,7 +250,7 @@ Logs accept a .log file, RK1828 queue, or NP101 run with native, supervisor, mon
 postflight or kernel stream logs. Queue queries read archived `evidence/<job>.log` files
 and scheduler logs under `results/<job>/`, including failure and deferral diagnostics.
 They include the controller log when present
-and up to 64 files in total. Use --job to narrow the search. Each file contributes at
+and up to 64 files in total. Use --name to narrow the search. Each file contributes at
 most 64 KiB of complete-line starts and 100 trailing lines by default. JSON ranges give
 byte offsets. --errors uses keyword matching after tail selection, groups identical
 messages per file, and retains first and last offsets and timestamps. A timestamp can
@@ -251,12 +260,12 @@ does not rule out faults outside the selected range.
 ## Find evidence and identify gaps
 
 ```sh
-specferry context --compact
-specferry experiments list --compact
-specferry experiments search q6-combined --compact
-specferry experiments show rk1828:.cache/rk1828/grouped-recovery-1221 --compact
-specferry coverage --features --compact
-specferry coverage --platform np101 --location "$np101_run" --json
+specferry analyze context --compact
+specferry analyze runs --compact
+specferry analyze runs --search q6-combined --compact
+specferry analyze runs --name rk1828:.cache/rk1828/grouped-recovery-1221 --compact
+specferry analyze coverage --features --compact
+specferry analyze coverage --location "$np101_run" --json
 ```
 
 Use the same location for discovery and lookup. IDs refer to the selected tree.
@@ -270,8 +279,8 @@ output quality or clears a recovery hold.
 ## Estimate benchmark work
 
 ```sh
-specferry bench impact --change framework/devices/rk1828/graph/graph.cpp --compact
-specferry bench plan --location .cache/rk1828/grouped-recovery-1221 \
+specferry analyze impact --change framework/devices/rk1828/graph/graph.cpp --compact
+specferry analyze grouping --location .cache/rk1828/grouped-recovery-1221 \
   --prefix sess-u4-expanded- --max-group 3 --budget 900 --compact
 ```
 
@@ -311,10 +320,10 @@ a2	request	16	282	1 2
 ```
 
 ```sh
-specferry bench schedule --location requests.tsv --profile qwen4-w6 --compact
-specferry bench schedule --location requests.tsv --profile qwen4-w6 --mode compare \
+specferry bench requests --location requests.tsv --profile qwen4-w6 --compact
+specferry bench requests --location requests.tsv --profile qwen4-w6 --mode compare \
   --supervisor "$fresh_supervisor" --output "$new_run"
-specferry status --location "$new_run"
+specferry manage jobs --status --location "$new_run"
 ```
 
 - Default `grouped` preserves order and duplicates, up to three requests and
@@ -379,9 +388,9 @@ wall times by arm and the independent/grouped ratio excluding seeds.
 
 ## Build environments and offline tests
 
-Run `specferry doctor rk1828` to check local paths and architecture, then
-`specferry env rk1828` to see the child settings. Neither probes hardware.
-`specferry exec host -- cargo --version` runs a trusted local utility in the
+Run `specferry manage env --target rk1828 --check` to check local paths and architecture, then
+`specferry manage env --target rk1828 --paths` to see the child settings. Neither probes hardware.
+`specferry manage env --exec -- cargo --version` runs a trusted local utility in the
 checkout with these settings. Device commands still require supervision.
 
 For nonstandard installations, copy the tracked
@@ -393,82 +402,71 @@ test -e .specferry/local.toml || cp .specferry/local.example.toml .specferry/loc
 ```
 
 Relative paths resolve from the checkout. Only `cargo_home` and `rust_bin` inherit from host.
-An explicit `--set key=path` overrides the selected section. Omit optional paths
+Use `--set key=path` with `manage env --paths`, `--exec` or `--shell` to override one setting. Omit optional paths
 to use tool discovery or system defaults. If you change Cargo's cache directory,
-run `specferry exec host -- cargo fetch --locked` once before
-offline builds. Check each target separately with `specferry doctor TARGET`.
+run `specferry manage env --exec -- cargo fetch --locked` once before
+offline builds. Check each target separately with `specferry manage env --target TARGET --check`.
 
 For host and RK1828 commands, an explicit `rust_bin` pins a directory containing
 both Cargo and rustc. Without a pin the CLI checks paired tools on PATH in order,
 then checks `/usr/lib/rust-*/bin` from the highest numeric version down. Both
 tools must report at least the CLI's minimum Rust version for automatic selection.
-To see which compiler a build will use, run `specferry exec host -- rustc --version`.
+To see which compiler a build will use, run `specferry manage env --exec -- rustc --version`.
 The CLI refreshes cached CMake tool paths when configuring host and RK1828 builds.
 
-`specferry build rk1828 --backend all` isolates the two validated Release targets
+`specferry compile program --name runtime --target rk1828 --implementation all` isolates the two validated Release targets
 in `build/rk1828/{cpp,rust}/release`. The default selects Rust. A C++ control
-keeps the Rust Qwen4 generator linked to the old bridge. Debug uses a distinct
-directory. Build records use checkout-relative paths. CMake reads the selected
-SDK paths from the child environment and stores resolved paths in its local cache.
-Use `--dry-run` to preview steps or `--verbose` to inspect commands after a build.
-Preview EP and SoC separately with `specferry build np101-ep --dry-run` and
-`specferry build np101-soc --dry-run`. Use `specferry test --offline` for host
-tests or add a target. SoC test execution is excluded on the cross-build host.
+keeps the Rust Qwen4 generator linked to the old bridge. Build records use checkout-relative paths.
+CMake reads the selected SDK paths from the child environment.
+Preview both NP101 builds with
+`specferry compile program --name runtime --target np101-ep,np101-soc --dry-run`.
+Use `specferry manage workspace --test` for host tests or add `--target TARGET`.
+Cross-built SoC tests require a supervised device. Only preview them on the host.
 
 ## Remote model packages
 
-`specferry remote doctor` checks space and basic tools on fpga03. Preview any
-remote operation with `--dry-run`. No automatic failover occurs. Use a trusted
-Bash exporter that resolves its own compiler and verifies imports in the worker
-environment. It receives `SPECFERRY_MODELS` pointing to persistent sources and
-must produce `package/SHA256SUMS` plus exactly the listed regular files in a
-private scratch directory. Run the compiler in a sibling directory so that
-SDK reports and temporary files stay outside the package. Publication rejects
-unlisted files and links before the transfer begins.
-
-```sh
-specferry remote compile example export.sh --scratch-mib 2048 --package-mib 1024 --dry-run
-specferry remote fetch example /path/to/new-copy --dry-run
-```
-
-Supply actual peak budgets including extraction. Commands are synchronous. Use
-an independent supervised background job for long exports. Inspect logs under
-`~/models/SpecFerry/jobs` on failure. Completed packages are published under
-`~/models/SpecFerry/packages` after verification. Repeat fetch after interruption
-to reuse `.cache/transfers/<name>`. Reserve capacity for this cache and the
-verified final copy. Fetch does not authorize the package to run on a device.
+`specferry manage env --compile-host fpga03 --check` inspects storage and transport tools.
+Use the [compiler workflow](cli/workflows.md#compiler-and-device-boundaries)
+with an authorized exporter and explicit peak budgets. Long jobs support
+`--background`. The exporter must write a complete manifest in the package,
+keeping SDK reports and temporary files in a sibling directory. Publication
+rejects unlisted files and links. Inspect logs under `~/models/SpecFerry/jobs`
+on failure. Retrieve a completed package from `~/models/SpecFerry/packages` with
+`specferry manage artifacts --fetch PACKAGE --output NEW_DIR`. Repeat a failed fetch
+to reuse `.cache/transfers/<name>`. Reserve capacity for this cache and a verified
+final copy. Fetch does not authorize device use.
 
 ## Change a running queue
 
-Use the printed run directory and an exact job ID from `specferry status`.
+Use the printed run directory and an exact job ID from `specferry manage jobs --status --location RUN`.
 Only controllers started with support for queue edits accept these commands.
 
 ```sh
-specferry status --location "$run"
-specferry bench reorder --location "$run" --next grouped-0004
-specferry bench trim --location "$parity_run" --after gemma-rk
+specferry manage jobs --status --location "$run"
+specferry manage queues --location "$run" --next grouped-0004
+specferry manage queues --location "$parity_run" --stop-after gemma-rk
 ```
 
-`reorder` selects the next pending job. Later requests replace that choice
+`--next` selects the next pending job. Later requests replace that choice
 until the controller takes the job. All other jobs keep their order. A
 scheduled group stays intact. Jobs cannot cross a seed or move between
 independent and grouped phases. For `rust-parity`, use the parent directory
 and profile job IDs such as `qwen-control`. Each C++ arm precedes its Rust arm.
 The supervisor still enforces the original budgets and release requirements.
 
-`trim` currently retains both Gemma arms and skips both Qwen arms. Both Qwen
+`--stop-after gemma-rk` currently retains both Gemma arms and skips both Qwen arms. Both Qwen
 jobs must still be pending with no priority request for either. It leaves
 the original plan and all files intact. An accepted edit is a request.
-Check `status` for execution and `bench report` for results. A trimmed report
+Check `manage jobs --status` for execution and `analyze parity` for results. A trimmed report
 compares only the retained pair. The original pause-based controller recorded
 an operator stop as a hold. Its raw reason remains visible in `original_stop`.
 
 ## Backend parity workflow
 
-`specferry bench run rust-parity` previews four serial arms. Use `--dry-run` to
+`specferry bench parity --name rust-parity` previews four serial arms. Use `--dry-run` to
 make preview explicit. A blank missing column means local supervisor and input
 files exist. It cannot establish device health. Build the release pair first
-with `specferry build rk1828 --backend all`. The default RK build selects Rust
+with `specferry compile program --name runtime --target rk1828 --implementation all`. The default RK build selects Rust
 for these entries. Gemma compares two Session adapters. Qwen compares the
 C++ bridge and Rust SDK calls in the same Rust generator.
 
@@ -484,10 +482,10 @@ the node check and measured release logs in `monitor/results/{nodes,measured}`
 under each job. See [release checks](../cli/platform/rk1828/release.rs).
 A missing record, a changed deployment within an arm or a mismatch stops the run.
 
-After admission, `specferry bench run rust-parity --background` submits an independent
+After admission, `specferry bench parity --name rust-parity --background` submits an independent
 user systemd unit. New runs live under `.cache/rk1828/parity-<id>/`.
-Use the printed directory with `status`, `logs` and
-`bench report` via `--location`. The total reservation is a ceiling, not an ETA.
+Use the printed directory with `manage jobs --status`, `manage jobs --log` and
+`analyze parity` via `--location`. The total reservation is a ceiling, not an ETA.
 Each arm measures a six-token seed in isolation before grouping two 16-token
 caps with a reset. Seed costs remain in the child queue evidence. The report
 covers only the repeated requests. It compares IDs and stop conditions and

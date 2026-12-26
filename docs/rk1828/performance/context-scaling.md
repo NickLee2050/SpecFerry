@@ -83,7 +83,7 @@ for separate probes and holds.
 
 ```sh
 cache=.cache/rk1828
-specferry bench merge \
+specferry analyze ledger \
   --queue J "$cache/baseline-repeat-NGdrHD" \
   --queue G "$cache/grouped-recovery-1221" \
   --queue F "$cache/a4b-coverage-1221" \

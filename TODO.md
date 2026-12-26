@@ -169,7 +169,7 @@ all prior evidence. No further coverage sweep is scheduled.
    - [x] Compare [bounded groups](docs/rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication)
      with standalone requests for 12B Session and Qwen4. Preserve standalone controls.
    - [x] Add native profiles, preserve controls during optional duplicate screening
-     and check shared model dependencies in `bench impact`.
+     and check shared model dependencies in `analyze impact`.
    - [x] Compare independent and grouped requests on Qwen3.5-9B and Gemma4-E4B.
      Gemma4-14B-A4B was excluded from this comparison and remains unverified.
    - [x] Screen [two independent W8 MoE runs](docs/rk1828/performance/benchmark-turnaround.md#4-parallel-single-card-screening).
