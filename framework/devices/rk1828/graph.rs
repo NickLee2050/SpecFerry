@@ -158,6 +158,14 @@ impl Graph {
     self.execute([(owner, target)])
   }
 
+  pub(crate) fn run_with_tensor(
+    &self,
+    source: &Fp16Tensor<'_>,
+    target: &Fp16Tensor<'_>,
+  ) -> Result<(), String> {
+    self.run_with_rows([(&source.0, &target.0)])
+  }
+
   /// Borrow only outputs from completed producers.
   pub(crate) fn run_with_rows<const N: usize>(
     &self,
