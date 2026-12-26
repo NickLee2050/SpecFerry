@@ -70,6 +70,7 @@ Block diagnostics capture or replay layers 4–7 of one 96/16 request with four 
 one row per message, ranged KV and device rows. Replay checks 15 forced inputs against capture.
 --replay-decode adds a separate reset replay after each request, consuming MAX_NEW_TOKENS-1
 fixed IDs. Replay timings and predictions are diagnostics, excluded from output throughput.
+--verify-restore replaces generation with a serial W8 C128 state check using 2 to 4 replay IDs.
 In conversation mode each nonempty input line provides the token IDs to append for one turn.
 --independent-prompts resets between nonempty input lines. Each line is a separate request.
 Append --request-caps N,N,... for independent prompts within the global limit.\nAppend \

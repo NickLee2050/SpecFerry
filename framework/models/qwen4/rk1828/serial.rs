@@ -1,4 +1,5 @@
 //! Serial reference runner including the optional M8 Prefill bank.
+mod restore;
 use super::assets::InputAssets;
 use super::diagnostics::Event;
 use super::layers::{
@@ -259,7 +260,15 @@ pub(super) fn run(
       prompt.len() % PREFILL_ROWS,
     );
   }
-  let result = run_requests(&mut request, package.policy, options, "serial", &mut None);
+  let result = if options.verify_restore {
+    let inputs = options
+      .decode_inputs
+      .as_deref()
+      .ok_or("Missing replay IDs")?;
+    restore::verify(&mut request, prompt, inputs)
+  } else {
+    run_requests(&mut request, package.policy, options, "serial", &mut None)
+  };
   drop(request);
   if let Some(graphs) = prefill_graphs {
     for block in graphs.into_iter().rev().flatten() {
