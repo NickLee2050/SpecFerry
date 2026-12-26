@@ -36,12 +36,35 @@ Read `.agents/AGENTS.local.md` when present for local machine selection and oper
 ## RK3588 disk space
 
 - Use the configured offline compilation host. Keep compiler scratch separate from persistent packages. Require a complete persistent package and verified board copy before deployment. Keep transfers outside formal timing.
+- On fpga03, run the [RKNN3 toolchain check](docs/rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03) in each worker after its final HOME and library paths are set, before importing RKNN3. Repeat after changing the environment. A fresh HOME can silently unpack an incompatible Clang. Require a successful RISC-V compile and link. Preserve existing extractions and do not modify system libraries.
 - Keep checkpoints, partial downloads, resumable metadata and retained deployments on persistent storage.
+- Make cleanup part of each compiler job, including background jobs. Use a private
+  scratch directory and track disposable files at creation. After a successful
+  export, verify the persistent package, retain the inputs and reproduction
+  records, and wait for transfers and other consumers to finish. Automatically
+  remove only that job's unused, reproducible intermediates and redundant staging
+  copies. Never follow symlinks or prune by age or size. Keep logs, reports,
+  failure evidence and any uncertain files. Preserve failed and incomplete runs
+  for diagnosis. Record reclaimed space, skipped items and cleanup errors in the
+  job log. Apply the same rule to NVMe, shared memory and home scratch.
 - At the start of each coding or experiment round, check free space on the actual output filesystems with `df`. Budget peak additional writes including staging, extraction and copies before large transfers or builds. Keep the existing 4 GiB board-test reserve. Count shared filesystems once. Check sizes of specific candidates only when needed.
 - Prefer staging one model at a time and keeping large intermediates off the board. In a fresh per-run directory, separate disposable scratch from evidence at creation. Reclaim only this task's explicitly disposable, unused intermediates or staging copies after verifying their source is retained. Never follow links outside scratch. Preserve outputs needed to reproduce results, including failed runs.
 - Treat pre-existing files, ignored caches, untracked code, model packages, deployment records, reference tensors, logs and recovery markers as protected by default. Age, size, a cache name or the ability to rebuild is insufficient permission to delete. If more space is needed, report specific candidates, expected savings and recovery sources for approval before moving or removing protected data. Continue work that fits.
 
 ## Measurement
+
+- Design queues so an isolated, understood failure (e.g. a confirmed all-zero
+  model output) fails that case only. Preserve the evidence, exclude invalid
+  results from comparisons, skip only jobs that require the failed result,
+  and continue independent jobs, including in downstream queues. Report each
+  failure and skipped dependency separately. Do not require a whole batch
+  to pass when only individual results are needed.
+- After device use, continue only after successful teardown, delayed release,
+  health and kernel checks, and any required known-good control. An exit code
+  alone cannot establish safety. Stop affected device work on hardware, driver,
+  storage or supervision faults, hangs, unexpected crashes, failed controls,
+  incomplete release, unknown failures or missing safety evidence. Preserve
+  all holds and apply platform-specific recovery rules.
 
 - When a large test or queue is likely to outlast a reasonable interactive wait, plan and run it in the background. Use judgment based on total expected duration and workload. No fixed time threshold applies. Keep supervision, safety limits, automatic fault stops, resource release and durable status, results and error logs independent of the chat. Once startup is confirmed, report the scope, estimated completion time and where to check progress, then end the turn. Leave follow-up to the user. Do not wait, poll, schedule check-ins or start further work unless explicitly requested.
 - Time representative repeated work. Keep setup, explicit IO and logging outside individual graph timings. Include all required computation, transfers, synchronization and state changes in request latency. Report setup and reset separately.
@@ -65,6 +88,21 @@ Read `.agents/AGENTS.local.md` when present for local machine selection and oper
 
 ### RK3588 and RK1828
 
+- Set RK1828 resource budgets per workload before launch. Enforce hardware, driver,
+  SDK and loader limits, explicit operator restrictions and fault holds. Distinguish
+  these from measured safety margins and historical screening values. Adjust project
+  defaults autonomously for the specific run when evidence supports it. No additional
+  approval is needed solely to exceed an empirical default. Never change a live budget.
+- Use actual free memory per core, card and host. Account for the compiled capacity,
+  live history, graph widths, precision, KV layout, placement, concurrent residents,
+  loading peaks and uncertainty in SDK copies. A short request can still allocate full
+  context buffers. Recalculate for long contexts even on small models. Record the
+  limiting resource, assumptions, margin and decision alongside results. Check unknown
+  costs with a bounded smaller case before scaling up.
+- Treat historical thresholds such as 512 MiB per core and 6 MiB of aggregate commands
+  for a single-layer probe as review triggers. Compare per-task and aggregate command
+  sizes separately. Keep independent card reserves separate from per-core budgets.
+  Preserve supervision, release checks and stop rules regardless of experiment scope.
 - Before board work follow the [supervision and recovery requirements](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work). Use a fresh controller, one board owner and fixed budgets. Preserve all existing holds.
 - RK3588 with RK1828 cards (user instruction, 2026-12-13): keep the factory 8 MiB default contiguous memory allocator (CMA) pool. Reuse warmed devices and fixed buffers. Do not count the separate 32 MiB pool or aggregate `CmaFree` toward that pool. Card DDR and per-core RKNN3 workspace have separate budgets. Defer tuning until a required workload demonstrably cannot run with stock settings and verified fallback. Obtain explicit approval for boot changes.
 - Permit automatic DMA fallback only during supervised, untimed first use of one RK1828 transfer proxy at a time. For the known 64-page CMA allocation failures, preserve the kernel timeline and counter delta. Require all fourteen 256 KiB mappings, proxy evidence of pool-external buffers, bitwise W8 replay, expected owners, healthy cards, clean PCIe and storage, delayed memory release and a separate warm replay with no new warnings. Stop on any other fault or incomplete evidence. Recheck after reboot or proxy restart. During warm runs and formal tests stop immediately on any new allocation warning or `cma_alloc_fail` increase.

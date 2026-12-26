@@ -178,7 +178,7 @@ only to models with the corresponding state.
 | [Qwen4-9B-A3B](../experiments/qwen4-phase-handoff.md) | Incremental and compact KV, direct row handoff, joined pairs | Compact outputs only | Partial, selective wide trial without a repeatable request win | Paired stages | One head on last card |
 | [Gemma4-E4B](../performance/context-scaling.md#resident-prefill-and-short-tails) | Incremental KV, 24 owners and 18 readers | M1 all, M128 owners only | All 42 layers wide, C512 and selected C1024 with M1 tails | Serial layers | Four slices |
 | [Gemma4-12B](#one-weight-allocation-for-two-widths) | Incremental KV, 48 owners | Both widths at W4/W6/W8 | All 48 layers at both widths. [M1 tails tested at all three precisions](../performance/context-scaling.md#precision-and-tail-coverage) | Serial layers | Four slices, eight on earlier W4 |
-| [Gemma4-14B-A4B](#larger-gemma-checkpoints) | Incremental KV, 30 owners | C512 M1, W4 diagnostic | Wide path held | Serial M1 | Four slices |
+| [Gemma4-14B-A4B](#larger-gemma-checkpoints) | Incremental KV, 30 owners | C512 M1, W4 diagnostic | W6 C512 M128 all 30 layers, Prefill only confirmed. NPU index path held | Serial M1 | Four slices |
 
 A single decoder graph does not imply grouped IO. Head slices do not
 prove parallel execution. Gemma has no DeltaNet update. Dense layers have
@@ -988,6 +988,21 @@ compilation or inference. If interrupted, run `bash control/start g12` or
 download and reuses completed ranges. Start a fresh supervised plan for board work.
 
 ### Native Session deployment
+
+For locally compiled C2048 M128 E4B and Qwen3.5-9B exports, use
+[`specferry deploy session`](../../specferry.md) and select the local package
+explicitly. Both use external rotary input. Qwen has one cosine/sine pair per
+segment, while E4B has two pairs and per-layer embeddings. Supplying rotary
+tables does not select the tokenizer or BOS policy. Verify context, shape
+count and host rotary storage before generation.
+
+The two-card Gemma4-12B W6 C2048 M128 plan fails offline admission.
+Taking each core's larger allocation across shapes gives 5224.55 MiB on
+the first card before extra IO, above the measured 5083.70 MiB free.
+Including two IO copies leaves minimum per-core margins of −42.78 and
+−1.15 MiB on the respective cards. No device timing exists for this plan.
+
+For the original vendor packages, use the flat layout below.
 
 Build `specferry_rk1828_gemma_session` or
 `specferry_rk1828_qwen_segmented_session`. Use the

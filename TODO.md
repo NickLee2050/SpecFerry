@@ -38,6 +38,112 @@ Keep the [OPT-350M measurements](docs/archive/rk1828-opt-comparison.md) and
 [retired portfolio evidence](docs/rk1828/models/model-portfolio.md#retired-models).
 Preserve all fault markers and the independent NP101 implementation.
 
+## RK1828 active plan
+
+These IDs are permanent. Reorder execution without renumbering, reusing or
+changing the meaning of an ID. Append new subtasks under the appropriate parent.
+The numbered lists in the detailed notes below are local steps only.
+
+| ID | Scope and acceptance | Status |
+|---|---|---|
+| P0 | Benchmark turnaround, grouping and state restoration | ✅ Agreed scope complete |
+| P1A | Extend Session precision coverage and compile locally | ✅ Five admitted configurations tested |
+| P1B | Gemma4-14B-A4B vendor Session | P1B.5 timed. Repetitive outputs remain unexplained |
+| P1C | Inspect existing Session settings | ✅ Four working packages queried |
+| P1D | Gemma4-14B-A4B SpecFerry multi-row Prefill | Generation measured, second-token delay tracked in P4 |
+| P1E | Qwen4-9B-A3B Session | [Single-layer qualification](#p1e--qwen4-9b-a3b-session) before any stack |
+| P2 | Compare Session and SpecFerry, then run [controlled experiments](#four-black-box-experiments) | Partial evidence only |
+| P3 | KV layout, sliding windows and memory reuse for large graphs | Partial, reuse P1D.5 |
+| P4 | Chunk sharing, graph widths and scheduling | See [llm.npu](#llmnpu-methods-to-revisit) |
+| P5 | Decode optimization | Deferred |
+
+### P1B — vendor Session
+
+- [x] P1B.1 Review L0/L5 probes, real inputs, references and MoE command sizes.
+- [x] P1B.2 Check both ranked Session probes independently for output, state and time.
+  [L0 failed and L5 was withheld](docs/rk1828/models/whole-model-coverage.md#grouped-moe-session-hold).
+  Ranked L0/L5 completed without a new device fault. L0 missed numerical thresholds.
+  This completes the measurement only. Do not retry the original dynamic-index path.
+  See `.cache/rk1828/gemma-session-diagnostic-1854/evidence/`.
+  Ordinary graphs cannot qualify Session. Keep both holds.
+  - P1B.2a Fix the first eight expert slots and use their own probabilities.
+  - P1B.2b Feed TopK values to the same slots without using indices. Both controls
+    deliberately change routing. Verify the compiler preserves the values path.
+  - P1B.2c Rank all 64 scores with lower IDs winning ties. Check the compiled
+    operators and compare tied rows against the actual reference before deployment.
+- [x] P1B.3 Generalize the two-card Rust runner to intermediate inputs and outputs.
+  Offline tests cover two and four stages, live FP16 rows, short tails and
+  missing output. Four cards produced all three intermediate outputs and final IDs.
+  Generation quality remains open under P1B.5.
+- [x] P1B.4 Compile four ranked W6A16 M128 C2048 stages on fpga03 in parallel.
+  All stages passed offline port, rotary and estimated memory checks. Keep
+  the original TopK paths on hold. See fpga03 work/gemma-reuse-0858/evidence.
+- [ ] P1B.5 Four stages timed at 128/256/384 inputs. Treat results as diagnostic.
+  The first two tokens repeat across fresh 128-input runs. Embedding relative L2
+  is below 0.000205 and blocked RoPE RMS below 0.000003 against SpecFerry.
+  At 128 tokens, L7/L15/L23 cosine against the FP32 reference with FP16 boundaries
+  was 0.951/0.948/0.860. Injecting reference inputs gave 0.951/0.968/0.908.
+  The final segment still missed the reference first token. Compare prompt splits
+  before attributing the error to quantization or routing.
+  See `.cache/rk1828/gemma-states-1113/evidence/stages.tsv`.
+  See `.cache/rk1828/gemma-{session-1031,resident-1044}/evidence/`.
+  Verify package integrity and live node margins. Review total commands
+  (7.89–9.47 MiB) separately from the largest task (<0.88 MiB). The 6 MiB
+  aggregate screen was local to one-layer probes, with no established SDK limit.
+  Qualify stages separately before chained generation. Log numerical deviations,
+  stop on device faults and check delayed release.
+
+### P1D — SpecFerry routed layers
+
+- [x] P1D.1 Narrow the NPU fault to a reproducing dynamic index graph.
+  The failing internal instruction remains unknown.
+- [x] P1D.2 Measure CPU selection and both transfers separately.
+- [x] P1D.3 Verify [L0/L5 M16 residual reuse](docs/rk1828/models/whole-model-coverage.md#gemma4-14b-a4b-host-selected-experts).
+- [x] P1D.4 Compare W6A16 C512 M128 against M16 on both complete layers.
+  Check memory, first-block output, KV, routing and time per valid row.
+- [x] P1D.5 Compare full and incremental KV updates over consecutive chunks,
+  including a partial tail. Require bitwise agreement and report initialization separately.
+- [x] P1D.6a Compile and place all 30 W6A16 M128 C512 layers on four cards.
+- [x] P1D.6b Measure Prefill at 128/256/384/512 tokens and compare first IDs to M1.
+  Time the separately loaded head independently. Do not report the sum as measured TTFT.
+- [x] P1D.6c Compare generation TTFT, output quality and Decode against M1.
+  Include wide graph release and head load in TTFT. Charge M1 loading and full
+  history transfer to the second token. Compare total wall time at equal output counts.
+  Continue P2 independently of the Session hold.
+
+### P1E — Qwen4-9B-A3B Session
+
+- [x] P1E.1 Review [archived controls](docs/rk1828/models/whole-model-coverage.md#qwen4-9b-a3b-session).
+  The L2–3 M8 series completed its logits but failed to release DDR. The last
+  unmarked call prevents identifying the exact wait. Keep that series and
+  the eight-core batch on hold. Never use output agreement as release evidence.
+- [ ] P1E.2 Compare W8A16 C128 L3 M128, [2,128], [4,128] and [8,128].
+  Reuse static and zero-output evidence. Inspect masks, KV controls and
+  compiler plans. Attention already uses rank four. Test explicit 48-way
+  router Softmax separately because exUnifiedMoE owns the original reduction.
+- [ ] P1E.3 Qualify L3 Attention and L0 DeltaNet separately. Require native
+  state ports before device use. Start with an isolated one-row control, then
+  test retained state against four fixed FP32 rows. Record finite logits, IDs,
+  error, callback counts, teardown entry/return and delayed release. No reset loop.
+- [ ] P1E.4 Compare W8A16 C128 L4–7 and L0–3 with SpecFerry on 96 fixed
+  inputs and 15 forced steps. Pair M4 or M8 with M128. Require native
+  recurrent controls and a paged Attention layer in each group. Test the
+  PLE group last. Check hidden rows, history, teardown and delayed release
+  in fresh processes. This does not qualify standalone DeltaNet or in-process
+  reset. Keep the repeated-clear workload on hold. The two no-PLE inputs
+  matched bitwise. Compare keeping L0 live at unchanged output width against
+  running SpecFerry L0 and PLE before Session L1–3. Include front-end time.
+  Retaining L0 left half the first hidden row zero. Compare matched one- and
+  two-core PLE + L1 + L3 diagnostics, L0 outside Session, and all-row L0
+  extraction with separate PLE. Account for auxiliary layers independently.
+- [ ] P1E.5 Prepare W8A16 C128 M4/M128 stages offline on fpga03. Compile
+  L8–19, L20–31 and L32–39 with the full vocabulary head on the last card.
+  Share identical RoPE lookups per segment. Start with SpecFerry L0 and PLE
+  followed by Session L1–7. Validate all-row handoffs,
+  streaming weight parts, per-core memory and first-card coexistence before
+  device use. Compare full generation, answer quality, TTFT and Decode to
+  SpecFerry. Keep hybrid and all-Session measurements separate.
+
 ## RK1828 model comparison
 
 The [baseline release](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist)
@@ -62,10 +168,13 @@ all prior evidence. No further coverage sweep is scheduled.
    [implementation and acceptance plan](docs/rk1828/performance/benchmark-turnaround.md#five-changes-after-push-1).
    - [x] Compare [bounded groups](docs/rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication)
      with standalone requests for 12B Session and Qwen4. Preserve standalone controls.
-   - Qualify grouped requests, per-request caps and exact duplicate screening
-     against standalone runs on each applicable adapter.
-   - Evaluate isolated single-card concurrency and Decode state restoration
-     after the serial controls pass. Keep formal generation exclusive.
+   - [x] Add native profiles, preserve controls during optional duplicate screening
+     and check shared model dependencies in `bench impact`.
+   - [x] Compare independent and grouped requests on Qwen3.5-9B and Gemma4-E4B.
+     Gemma4-14B-A4B was excluded from this comparison and remains unverified.
+   - [x] Screen [two independent W8 MoE runs](docs/rk1828/performance/benchmark-turnaround.md#4-parallel-single-card-screening).
+     Keep formal generation exclusive.
+   - [x] Check Qwen4 W8 C128 prefix restoration against fresh Prefill at one and two steps.
 3. **After both milestones.** Start the [execution efficiency study](#rk1828-execution-efficiency)
    after validating benchmark turnaround. Keep the
    existing baseline runs and safety checks independent of this research.
@@ -92,6 +201,23 @@ all prior evidence. No further coverage sweep is scheduled.
 
 ### Parallel Session investigation
 
+Prioritize Prefill. Review these three efforts together before choosing operator
+and context experiments. Keep Decode optimization deferred.
+
+- [x] Compile Qwen3.5-0.8B W6 C512 at M64 and M128, Gemma4-E4B W4/W6 C2048,
+  Qwen3.5-9B and Gemma4-12B W6 C2048. The [two-card 12B plan](docs/rk1828/models/model-portfolio.md#native-session-deployment)
+  exceeds memory. Keep it off the board.
+- [x] Check the five admitted local configurations and measure the same prompt IDs
+  as the native packages. Separate reset checks and quality from timings.
+- [x] Check Gemma4-14B-A4B sliding and full attention layers on the host.
+  Compare routing, state, residual output and padded prefixes. Keep isolated
+  Session conversions separate from ordinary graph results and existing device holds.
+- [ ] Investigate the [MoE Session failure](docs/rk1828/models/whole-model-coverage.md#grouped-moe-session-hold)
+  offline. Defer full conversion until both layer types pass device checks.
+- [x] Query the four working packages under supervision with `--inspect-config`.
+  Record cache lengths, windows, precision, page and group counts. A compiled
+  option alone cannot establish actual runtime scheduling.
+
 Record package availability, local conversion, memory admission, supervised
 load, complete generation and output quality separately. Keep native and
 matched comparisons distinct. Never substitute another model's ratio.
@@ -116,6 +242,11 @@ matched comparisons distinct. Never substitute another model's ratio.
 - **Decode regression follow-up.** Separate the first history refresh from the steady cost of
   co-resident M128 graphs and the change from four to eight head slices.
   Compare M1-only placements with the same head layout first.
+- **P4 Gemma4-14B-A4B.** Follow the [shared graph plan](#llmnpu-methods-to-revisit).
+  FFN accounts for 9667 of 10565 MiB of W6 C512 Decoder weights. Unchanged
+  head slices would raise core 7 on cards 1/3 to 667/700 MiB, exceeding even
+  the observed free memory. The [512 MiB default](docs/rk1828/models/whole-model-coverage.md)
+  is a placement policy. Check actual free memory and reserves separately.
 - **Multiple graph widths.** Preserve the [binary tail experiment](docs/rk1828/models/whole-model-coverage.md#multiple-graph-widths-and-binary-tails)
   even if weight sharing fails. Repeat M128, then use the set bits of the
   remainder to select M64/M32/M16/M8/M4/M2/M1. Compare padding, short M1
@@ -311,15 +442,19 @@ the [observed phase limits](docs/rk1828/performance/context-scaling.md#e4b-phase
 
 ### Four black-box experiments
 
+P2.1–P2.4 refer to the four rows below in order. For P2.1 explain the E4B W4
+over W6 gap (1.47× in Session versus 1.05–1.19× in SpecFerry). For P2.4
+test the eight-core efficiency hypothesis without assuming Session's internal mapping.
+
 Start with a real projection and its consumer at M1 and one multi-row width.
 Reuse prior probes. Change one factor at a time before testing interactions.
 
 | Priority | Hypothesis | Matched comparison |
 |---|---|---|
-| 1. Operator mapping | Equivalent expressions select different compiler paths. | Compare supported linear, matrix multiplication and equivalent 1×1 formulations on RK1828. Fix weights, scales, layout, rows, cores and placement. Compare W4, W6 and W8 as separate experiments. |
-| 2. Shape sensitivity | Tile or alignment boundaries cause abrupt latency changes. | Test adjacent dimensions around a suspected boundary. Compare equivalent reshapes and padded layouts at fixed useful work. Charge conversion, padding and the consumer. Start with [llm.npu §4](#llmnpu-methods-to-revisit). |
-| 3. Fusion and device dataflow | Removing graph boundaries avoids materialization or synchronization. | Compare separate graphs, device-resident handoff and a joined graph with identical cores. Separate port grouping and compact KV outputs from graph joining. Check compiler reports before attributing gains to fusion. |
-| 4. Multicore scaling | Partitioning and synchronization hide useful compute. | Fix graph boundaries and compare native 1/2/4/8-core execution with explicit splits. Include dispatch, transfers, waits, imbalance and reduction. Cross the best placement with the fusion control. |
+| P2.1 Operator mapping | Equivalent expressions select different compiler paths. | Compare supported linear, matrix multiplication and equivalent 1×1 formulations on RK1828. Fix weights, scales, layout, rows, cores and placement. Compare W4, W6 and W8 as separate experiments. |
+| P2.2 Shape sensitivity | Tile or alignment boundaries cause abrupt latency changes. | Test adjacent dimensions around a suspected boundary. Compare equivalent reshapes and padded layouts at fixed useful work. Charge conversion, padding and the consumer. Start with [llm.npu §4](#llmnpu-methods-to-revisit). |
+| P2.3 Fusion and device dataflow | Removing graph boundaries avoids materialization or synchronization. | Compare separate graphs, device-resident handoff and a joined graph with identical cores. Separate port grouping and compact KV outputs from graph joining. Check compiler reports before attributing gains to fusion. |
+| P2.4 Multicore scaling | Partitioning and synchronization hide useful compute. | Fix graph boundaries and compare native 1/2/4/8-core execution with explicit splits. Include dispatch, transfers, waits, imbalance and reduction. Cross the best placement with the fusion control. |
 
 Use [tiered checks](docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier).
 Check outputs, live state, layout and memory before promotion. Time graph
@@ -352,15 +487,35 @@ unseen shapes and a second model before automating selection.
 Apply the [engineering review rule](AGENTS.md#rk1828-engineering-and-research)
 after each series. Select one method from Xu et al., *Fast On-device LLM
 Inference with NPUs* (ASPLOS 2025) according to the observed limitation.
-Review these options at each milestone. Defer new experiments to the
-[execution efficiency study](#rk1828-execution-efficiency).
+Keep existing IDs. Run the following P4 work alongside P1B.5. RKNN3 shape
+selection shares weights within one graph. Test §3.2 reuse across prompt
+chunks separately before attributing any speedup to the paper.
+
+- [x] **P4 · FFN probe.** L0 W6, eight cores. M128/M1 used 357.65 MiB
+  versus 356.98 MiB fixed. M128 outputs matched bitwise. M128 to M1 took
+  2.236 ms. See `.cache/rk1828/gemma-ffn-pair-0858/evidence/`.
+- [x] **P4 · Parallel preparation.** All 30 paired FFNs and attention graphs
+  verified on disk. L20 compiled separately after a compiler crash. L0/L5
+  switched shapes, but L0 M128 router cosine was 0.864. Keep diagnostic
+  timings separate. Head cores 7/7/7/3 leave an estimated 117 MiB minimum.
+- [ ] **P4 · Resident generation.** Compare M1, reload and resident paths
+  at matched C512 and 128/256/384 inputs. Include odd tails, output IDs,
+  second-token latency, TTFT, Decode, wall time and peak memory. Compare
+  full-buffer versus live-row sync separately (P2.3), holding compute fixed.
+- [ ] **P4 · Chunk sharing (§3.2).** Reuse fixed projections, FFN and norms
+  across chunks. Vary only history-dependent attention. Compare padded M128
+  and the existing binary tail plan on aligned and irregular prompts.
+  Repeat one supported dense case before generalizing from MoE.
+- [ ] **P4 · Scheduling (§3.4).** Only if traces show ready work stalled,
+  compare in-order and dependency-aware execution on identical graphs.
+  Count synchronization and verify state ordering. Keep P5 deferred.
 
 | Observed limitation | First adaptation on RK1828 |
 | --- | --- |
-| E4B ports scale with capacity even for bounded windows | After the [port and window checks](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths), compare §3.2 query chunk sharing with independent KV tiling. Separate padding, live memory, reductions and per-block calls. |
+| E4B ports scale with capacity even for bounded windows | P3, after the [port and window checks](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths), compare §3.2 query chunk sharing with independent KV tiling. Separate padding, live memory, reductions and per-block calls. |
 | Padding or duplicated weights across lengths | Chunk-sharing graphs (§3.2). Share fixed-width linear and normalization graphs across chunks. Specialize attention by history length. Charge padding, graph residency and state migration. |
 | Idle NPU time while ready work exists | Out-of-order scheduling (§3.4). Compare dependency-aware ready-subgraph selection with the same graphs in order. Preserve causal KV and DeltaNet recurrence. |
-| Slow linear kernels at a fixed arithmetic workload | Equivalent tensor shapes (§4). Check outputs and time the complete consumer path including any layout conversion. |
+| Slow linear kernels at a fixed arithmetic workload | P2.2, equivalent tensor shapes (§4). Check outputs and time the complete consumer path including any layout conversion. |
 | Accuracy limits a worthwhile W8A8 path | Shadow outlier execution (§3.3), deferred until quantization is in scope. |
 
 Use the strongest validated SpecFerry path at that time. Match model,
