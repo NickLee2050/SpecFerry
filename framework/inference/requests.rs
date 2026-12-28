@@ -1,4 +1,6 @@
 //! Optional limits and exact duplicate screening within one independent greedy batch.
+pub mod channel;
+
 use super::generation::{GenerationPolicy, Mode};
 use super::Result;
 use std::collections::HashMap;

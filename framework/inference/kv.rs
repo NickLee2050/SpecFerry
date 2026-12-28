@@ -93,6 +93,23 @@ impl AttentionCache {
     self.occupied
   }
 
+  /// Keep an immutable prefix of this conversation. Previously committed rows
+  /// cannot be recovered after truncation. The caller must refresh device KV.
+  pub fn truncate(&mut self, rows: usize) -> Result<(), String> {
+    if rows > self.occupied || rows >= self.capacity {
+      return Err("Invalid KV prefix length".into());
+    }
+    let end = self.occupied.min(self.capacity - 1);
+    let stride = self.head_width * self.lanes;
+    self.keys[rows * stride..end * stride].fill(0);
+    self.values[rows * stride..end * stride].fill(0);
+    for position in rows..end {
+      self.mask[position * self.lanes] = MASKED;
+    }
+    self.occupied = rows;
+    Ok(())
+  }
+
   pub fn inputs(&self) -> Result<(&[u16], &[u16], &[u16]), String> {
     if self.occupied == self.capacity {
       return Err("Attention context capacity reached".into());
@@ -186,6 +203,21 @@ impl AttentionCache {
 #[cfg(test)]
 mod tests {
   use super::{AttentionCache, MASKED};
+
+  #[test]
+  fn truncation_restores_data_mask_and_padding_even_from_a_full_cache() {
+    let mut cache = AttentionCache::new(4, 2, 2, 4).unwrap();
+    for i in 1..=4 {
+      cache.append_row(&[i; 4], &[i + 10; 4]).unwrap();
+    }
+    cache.truncate(1).unwrap();
+    assert!(cache.truncate(2).is_err());
+    cache.append_row(&[7; 4], &[8; 4]).unwrap();
+    let mut original = AttentionCache::new(4, 2, 2, 4).unwrap();
+    original.append_row(&[1; 4], &[11; 4]).unwrap();
+    original.append_row(&[7; 4], &[8; 4]).unwrap();
+    assert_eq!(cache.inputs().unwrap(), original.inputs().unwrap());
+  }
 
   #[test]
   fn appends_scratch_to_next_slot_and_leaves_padding_clear() {
