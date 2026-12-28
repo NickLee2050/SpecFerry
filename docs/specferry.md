@@ -103,7 +103,7 @@ specferry analyze performance --target np101-ep --location tests/fixtures/specfe
 
 实测旁的 `result.json` 指向底层请求，仅有计数与速率的文件只作摘要。健康记录用 `manage jobs --status`，缺元数据保留未知。已处理位置可含历史。现行速率见[测量约定][measure]，部分 NP101 旧值用间隔之和。
 
-[measure]: rk1828/deployment/inference-roadmap.md#测量规则
+[measure]: rk1828/deployment/inference-roadmap.md#measurement-contract
 
 ## 对照
 
@@ -122,7 +122,7 @@ specferry analyze performance --view compare --location FILE --candidate OTHER
 
 `ttft_x` 为基线 TTFT/候选 TTFT。`decode_x`、`output_x` 为候选速率/基线速率。大于 1 表示候选更快。
 
-[ledger]: rk1828/performance/context-scaling.md#发布覆盖范围
+[ledger]: rk1828/performance/context-scaling.md#release-coverage
 
 ## 状态与日志
 
@@ -158,9 +158,13 @@ specferry analyze grouping --location RUN --prefix sess-u4-expanded- --max-group
 
 `impact` 按 RK1828 覆盖建议检查范围，未知执行变化须人工审阅。`grouping` 模拟已释放且同上限的 Gemma 两段 Session，仅扣重复加载，重置、释放和实际总时长须监护实测。
 
+<a id="schedule-bounded-rk1828-benchmarks"></a>
+
 ## 调度有限的 RK1828 请求组
 
-按[测试层次](rk1828/performance/benchmark-turnaround.md#选择测试层级)选任务，用 `specferry help profiles` 找精确匹配。组内独立请求共用进程与部署，每条先重置，换组重载。队列缩时不能证明 Prefill 或 Decode 提速。
+按[测试层次](rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)选任务，用 `specferry help profiles` 找精确匹配。组内独立请求共用进程与部署，每条先重置，换组重载。队列缩时不能证明 Prefill 或 Decode 提速。
+
+**执行器适用范围。** 当前仓库内置的 RK 执行器未提供 `--inspect-config`、`--request-channel`、`--verify-conversation` 等研究功能。三段或四段 Session、`qwen4-w8-dialogue`、`qwen35-9b-w4-c2048` 及其 `-m64` 配置需另备匹配的执行器、监护程序和模型包。打包或离线预览成功只说明相应检查通过，上板前须确认实际程序支持所需参数。
 
 | 入口 | 用途 |
 |---|---|
@@ -188,7 +192,7 @@ specferry manage jobs --status --location "$new_run"
 - `grouped` 按序合组，默认至多连续三行、预留 900 s。仅 `bench requests` 提供 `--max-group`、`--budget`。Gemma4-12B W4 Session 换上限也拆组。
 - `independent` 每行单独启动，`compare` 先独立再按标签核对合组。短测种子仅独立跑一次。
 - `request` 保留重复。仅 `grouped` 中连续 `screen` 的同 ID 同上限项可复用首项，遇 request 或种子终止。预览在 `skipped` 列别名，执行写 `control/skipped.json`，不增加计时样本。
-- 上限超过 8 时先放上限 2–8 的种子。[Decode 预算](rk1828/models/whole-model-coverage.md#decode-准入)仅采信本轮之前已释放且生成更短输出的完整运行。任一行不合格或缺对照会延后全组，队列耗尽仍可能含延后或无效项。
+- 上限超过 8 时先放上限 2–8 的种子。[Decode 预算](rk1828/models/whole-model-coverage.md#decode-admission)仅采信本轮之前已释放且生成更短输出的完整运行。任一行不合格或缺对照会延后全组，队列耗尽仍可能含延后或无效项。
 
 ### 板端监护接口
 
@@ -212,8 +216,8 @@ specferry manage jobs --status --location "$new_run"
 
 仅在监护下检查配置时，Rust 的 Gemma、Qwen 及分段 Qwen Session 可用 `--inspect-config` 代替输入、上限、索引，省略 `--progress`。逐段加载并报告编译时 Attention 配置、KV 长度组及页类型。数字枚举查已安装头文件，不能据此推断内核耗时或实际 KV 使用。
 
-[board]: rk1828/deployment/inference-roadmap.md#再次上板前
-[groups]: rk1828/performance/benchmark-turnaround.md#发布基线后的首版实现
+[board]: rk1828/deployment/inference-roadmap.md#before-any-future-board-work
+[groups]: rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication
 [monitor]: ../cli/platform/rk1828/release.rs
 
 ## 构建环境及离线测试
@@ -232,7 +236,7 @@ specferry compile program --name runtime --target rk1828 --implementation all --
 
 本机与 RK1828 构建可用 `rust_bin` 固定同时含 Cargo 和 rustc 的目录。否则先查 PATH，再从新到旧查 `/usr/lib/rust-*/bin`，两者均须满足版本。配置时刷新 CMake 缓存路径。更换 Cargo 缓存后先用 `specferry manage env --exec -- cargo fetch --locked` 再离线构建。
 
-RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#板端构建)。`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
+RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#board-build)。`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
 
 ## 远端模型包
 
@@ -251,6 +255,8 @@ specferry manage queues --location PARITY_RUN --stop-after gemma-rk
 传准确任务 ID。最近一次 `--next` 选择同阶段待执行组，其余顺序不变。不得越过种子或跨独立与合组阶段移动。
 
 `rust-parity` 选父目录，每对先 C++ 后 Rust。`--stop-after gemma-rk` 仅保留 Gemma 对照，要求两个 Qwen 任务都待执行且无优先请求。修改后查实际状态。`analyze parity` 报告保留项，历史人工停止保存在 `original_stop`。
+
+<a id="backend-parity-workflow"></a>
 
 ## 后端实现对照
 

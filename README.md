@@ -1,128 +1,61 @@
 # SpecFerry
 
-[中文](#中文概览) · [English](#overview) · [RK1828实验导航](docs/rk1828/README.md)
+[RK1828 实验导航](docs/rk1828/README.md) · [日常命令](docs/cli/workflows.md) · [命令参考](docs/cli/reference.md) · [待办](TODO.md)
 
-## 中文概览
+## 项目概览
 
-SpecFerry研究资源受限设备上的大模型推理，为后续推测执行提供草稿模型。
-当前实现支持单模型生成，尚未接入大模型验证与拒绝处理。
+SpecFerry 研究资源受限设备上的大模型推理，现支持单模型自回归。推测执行还需要草稿模型提出候选、大模型验证并处理拒绝。
 
-| 平台 | 支持范围 | 文档 |
+| 平台 | 已验证范围 | 运行方式 |
 |---|---|---|
-| NP101 | EP主机控制、SoC板端独立执行 | [构建](docs/getting-started.md) · [已验证配置](docs/np101-status.md) |
-| RK3588与RK1828 | 单卡和四卡推理、原厂Session对照 | [部署](docs/rk1828/deployment/inference-roadmap.md) · [模型覆盖](docs/rk1828/models/model-portfolio.md) |
+| [NP101](docs/np101-status.md) | OPT-350M、Qwen3.5-0.8B 的指定配置 | 板载 NPU 和可运行 Linux 的 RISC-V CPU。EP 由 x86 Linux 主机经 PCIe 控制，SoC 在板上独立执行 |
+| [RK3588 与 RK1828](docs/rk1828/models/model-portfolio.md#coverage) | 单卡和四卡，稠密及混合专家文本模型 | RK3588 主机调度预编译的 RKNN3 图，独立原厂 Session 作外部对照 |
+
+NP101 用 Python 备权重、分词、部署和检查 CPU 参考。设备通过厂商 OpenVX/ovxlib 创建图和张量，也执行预编译图。EP 与 SoC 共用模型及算子，构建时选择执行代码。衡量优化须对照同条件纯 SpecFerry，混合路径只供诊断。参见[请求选择](docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)与[实测结果](docs/rk1828/performance/context-scaling.md#measurements)。
 
 ### 快速开始
 
-离线查询只需Rust 1.85或更新版本。首次执行`cargo build --locked -p specferry`，
-也可使用VS Code的`SpecFerry: first build`任务。VS Code新终端自动加载项目PATH，
-Codex按需配置。用`specferry list`查看命令，用`specferry build --cli`重新编译。
-自定义工具链或SDK可复制[配置样例](.specferry/local.example.toml)到
-`.specferry/local.toml`，参见[终端、VS Code和Codex用法](docs/specferry.md#shells-editors-and-codex)。
+离线查询需要 Rust ≥1.85。从仓库根目录构建并查看命令。
 
-1. 先按平台确认SDK、模型包和设备状态。仓库不包含厂商SDK和模型权重。
-2. Python工具使用下方[环境命令](#np101)。RK1828板端运行器可独立执行，按[板端构建说明](docs/rk1828/deployment/qwen4.md#board-build)准备。
-3. 源码位于`framework/`，导出、验证和计时工具位于`tools/`。构建产物放在`build/`。实验原始数据和本地工作记录分开保存在`.cache/`下。
-4. 从[性能对照](docs/rk1828/performance/context-scaling.md)查看各输入长度的首词延迟和解码速度。按相同输入、实际输出和采样策略比较。
-5. 使用[specferry命令行工具](docs/specferry.md)离线汇总性能、规划输出预算、打包模型和比较张量。上述操作无需接入设备。
-
-## Overview
-
-SpecFerry runs small language models on an accelerator board. It is being developed for
-**speculative inference**: a small draft model proposes tokens (units of text), and a larger
-model checks them. This repository currently implements the draft-model inference path;
-coordination with the larger model and rejection handling are not implemented yet.
-
-The original hardware target is **NP101**, an accelerator board with a neural processing unit
-(**NPU**) and a RISC-V CPU capable of running Linux. SpecFerry supports two execution modes:
-
-- **EP** (PCIe endpoint): an x86 Linux host controls the accelerator through PCIe.
-- **SoC** (system on chip): the control program runs directly on the board's Linux system.
-
-OPT-350m and the Qwen3.5-0.8B text model are supported in the
-[validated configurations](docs/np101-status.md). Model computation runs on NP101; Python tools
-prepare weights, tokenize text, deploy packages and check results against a CPU reference.
-Device execution combines graphs built through the vendor's OpenVX/ovxlib API with graphs
-compiled ahead of time by the vendor tools. OpenVX/ovxlib provides the graph and tensor interfaces.
-
-See the [RK1828 documentation index](docs/rk1828/README.md) for results and deployment.
-The **RK1828** backend runs precompiled RKNN3 graphs on cards attached to an RK3588 host.
-The [Qwen4 guide](docs/rk1828/deployment/qwen4.md) covers the four-card runner and optional probes.
-The [inference roadmap](docs/rk1828/deployment/inference-roadmap.md) links measurements, open questions and safety limits.
-The [context study](docs/rk1828/performance/context-scaling.md) covers shared runners, C512 packages,
-natural stopping, matched inputs and the limits of the cross-model comparison.
-
-## Repository layout
-
-Use the [experiment CLI](docs/specferry.md) to inspect local records on either platform.
-Build once with `cargo build --locked -p specferry` or the **SpecFerry: first build**
-task in VS Code. New VS Code terminals inherit the project PATH. Codex configures
-it [on demand](docs/specferry.md#shells-editors-and-codex).
-Use `specferry list` and rebuild with `specferry build --cli`.
-Copy the [optional example](.specferry/local.example.toml) to `.specferry/local.toml`
-for nonstandard toolchains or SDK paths.
-
-```text
-cli/                   Experiment queries, scheduling, deployment and tensor validation
-framework/
-  cli/                 Runner entry points and length reports
-  inference/           Shared requests, generation loop and reports
-  supervision/         Independent process deadlines and termination
-  io/                  Binary file output
-  models/              Model composition and checkpoint policy
-  devices/np101/api/   NP101 graphs, tensors and SDK integration
-    ep/                Host execution policy
-    soc/               Board execution policy
-  devices/rk1828/      RKNN3 graph execution and legacy C++ bridge
-    runtime/           RKNN3 packages and shared inference exports
-    graph/             Direct SDK and bridge implementations
-    session/           Session lifecycle and callbacks
-    probes/            Optional graph and layer diagnostics
-tools/
-  deploy/              Export → package → execute
-  reference/           Independent CPU model implementations
-  validate/            Numerical and execution checks
-  benchmark/           Performance measurement
-  format/              Code formatting
-cmake/                 Build targets and cross-compilation settings
-tests/                 Unit, integration and explicit device tests
-docs/                  Usage, design and validation records
-  rk1828/              Deployment, models, performance and experiments
-  archive/             Superseded protocols and retired workloads
+```sh
+cargo build --locked -p specferry
+./build/specferry help commands
 ```
 
-EP and SoC share model and operator code; the build selects their execution-specific code.
-See [workspace layout](docs/workspace.md) for build outputs, model packages and experiment records.
+VS Code 可用 `SpecFerry: first build`，新终端自动加载项目 PATH。Codex [按需配置](docs/specferry.md#终端编辑器与-codex)。此后可直接用 `specferry`。非标准工具链或 SDK 见[配置样例](.specferry/local.example.toml)。NP101 先看[EP 与 SoC 构建、部署及监护](docs/getting-started.md)。[工作区约定](docs/workspace.md)说明程序位置和清理规则。
 
-## Getting started
+<a id="repository-layout"></a>
+
+## 仓库布局
+
+| 目录 | 职责 |
+|---|---|
+| `cli/` | 查询、调度、部署与张量校验 |
+| `framework/` | `cli/` 执行入口及长度报告，`inference/` 共享请求、生成循环与报告，`supervision/` 独立监护与超时终止，`io/` 二进制输出，`models/` 模型组装与检查点策略 |
+| `framework/devices/np101/api/` | 图、张量与 SDK，`ep/` 和 `soc/` 分管主机与板端执行策略 |
+| `framework/devices/rk1828/` | RKNN3 图和旧 C++ 桥接。`runtime/` 模型包和共享推理导出，`graph/` 直连 SDK 及桥接，`session/` 生命周期与回调，`probes/` 可选图与层诊断 |
+| `tools/` | `deploy/` 导出、打包、执行，`reference/` 独立 CPU 参考，`validate/` 数值及执行检查，`benchmark/` 性能测量，`format/` 格式化 |
+| `cmake/`、`tests/`、`docs/` | 构建与交叉编译、单元/集成/显式上板测试、使用设计与验证记录（含 `rk1828/` 和 `archive/`） |
+
+[产物与实验记录目录](docs/workspace.md)。厂商 SDK、驱动、权重与编译包需另备。
+
+## 上板准备
 
 ### RK1828
 
-Follow the [board build instructions](docs/rk1828/deployment/qwen4.md#board-build).
-The Qwen4 runner takes a compiled package and input token IDs. It runs without Python.
+先读[设备要求](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work)和[构建说明](docs/rk1828/deployment/qwen4.md#board-build)。Qwen4 执行器用编译包和 token ID，无需 Python。
 
 ### NP101
 
-You need Conda, CMake, Ninja, a C++17 compiler and the matching vendor SDK (software development
-kit). Vendor libraries, drivers, model weights and compiled model packages are not included.
-SoC builds additionally require the vendor RISC-V cross compiler and board libraries.
+需要 Conda、CMake、Ninja、C++17 和匹配的 SDK。SoC 另需厂商 RISC-V 交叉编译器及板端库。
 
 ```sh
 conda env create -f environment.yml
 conda activate SpecFerry
 ```
 
-Then follow [Build and run](docs/getting-started.md) for EP or SoC. It covers compilation,
-model preparation, deployment and execution. Only OPT download is enabled; Qwen requires an
-existing checkpoint, the original model weights and configuration.
+按[构建与运行](docs/getting-started.md)准备 EP 或 SoC 模型、部署和执行。下载配置仅启用 OPT，Qwen 使用已有检查点。
 
-## Further reading
+## 延伸阅读
 
-- [RK1828 OPT comparison](docs/archive/rk1828-opt-comparison.md) (archived).
-- [Qwen3.5 performance](docs/rk1828/performance/qwen35-performance.md) compares Prefill, Decode and Session.
-- [RK1828 Qwen3.5](docs/rk1828/performance/qwen.md) covers single-card, dual-card and vendor Session runs.
-- [Development guide](docs/development.md): code boundaries and contribution workflow.
-- [Tests and exporters](tests/README.md): local checks and model-package generation.
-- [Status and performance](docs/np101-status.md): validated configurations and measurement scope.
-- [Device recovery](docs/np101-recovery.md): required checks before board execution.
-- [TODO](TODO.md): remaining work and dependencies.
+[CLI 用法](docs/specferry.md) · [开发](docs/development.md) · [测试](tests/README.md) · [NP101 恢复](docs/np101-recovery.md) · [历史研究](docs/archive/README.md)
