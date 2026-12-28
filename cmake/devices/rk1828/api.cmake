@@ -1,5 +1,22 @@
 find_path(RKNN3_INCLUDE_DIR rknn3_api.h REQUIRED)
 find_library(RKNN3_LIBRARY rknn3_api REQUIRED)
+
+if(SPECFERRY_CHECK_SDK)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_INCLUDES "${RKNN3_INCLUDE_DIR}")
+  set(CMAKE_REQUIRED_LIBRARIES "${RKNN3_LIBRARY}")
+  specferry_check_sdk("
+#include <rknn3_api.h>
+int main() {
+  rknn3_context context{};
+  rknn3_init_extend options{};
+  if (rknn3_init(&context, &options)) return 1;
+  return rknn3_destroy(context);
+}")
+  cmake_pop_check_state()
+endif()
+
 add_library(rk1828_graph framework/devices/rk1828/graph/graph.cpp)
 target_compile_features(rk1828_graph PUBLIC cxx_std_17)
 target_include_directories(rk1828_graph PUBLIC framework)

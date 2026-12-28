@@ -35,7 +35,7 @@ pub struct Environment {
   /// Read configured values and previous observations offline (default).
   #[arg(long)]
   show: bool,
-  /// Probe now without saving observations.
+  /// Probe now. Local SDK targets compile and link a test without running it.
   #[arg(long)]
   check: bool,
   /// Replace successful observations, flag stale ones.
@@ -62,12 +62,23 @@ pub struct Environment {
   dry_run: bool,
 }
 
-fn observe(root: &Path, host: &str, adapter: &str) -> Query<Value> {
+fn observe(root: &Path, host: &str, adapter: &str, check: bool) -> Query<Value> {
   let mut record = json!({"checked":time::OffsetDateTime::now_utc().unix_timestamp()});
   let report = if host != "local" {
     crate::remote::Action::Inspect.run(root)?
   } else {
-    crate::config::TargetArgs::new(adapter, vec![])?.check(root)?
+    let target = crate::config::TargetArgs::new(adapter, vec![])?;
+    if check && target.target != crate::config::Target::Host {
+      let env = target.resolve(root)?;
+      if !env.missing.is_empty() {
+        return Err(env.missing.join(", "));
+      }
+      crate::build::check_sdk(root, &env, target.target)?;
+      record["sdk_link"] = json!("passed");
+      env.report(target.target)
+    } else {
+      target.check(root)?
+    }
   };
   if !report.errors.is_empty() {
     return Err(report.errors.join(", "));
@@ -230,12 +241,19 @@ impl Environment {
       let mut detail = data[&t].clone();
       if probe && self.dry_run {
         status = "preview";
-        impact = format!("Would check {}", self.host)
+        impact = if self.check && self.host == "local" && adapter != "host" {
+          "Would compile and link an SDK test without running it".into()
+        } else {
+          format!("Would check {}", self.host)
+        }
       } else if probe {
         source = "live";
-        match observe(root, &self.host, adapter) {
+        match observe(root, &self.host, adapter, self.check) {
           Ok(result) => {
             status = "checked";
+            if result["sdk_link"] == "passed" {
+              impact = "SDK compile and link passed (not executed)".into();
+            }
             detail = result;
             if save {
               data[&t] = detail.clone()
@@ -244,6 +262,9 @@ impl Environment {
           Err(e) => {
             r.errors.push(format!("{t}: {e}"));
             status = "unconfirmed";
+            if self.check {
+              detail = Value::Null;
+            }
             impact = format!("Cannot confirm build readiness: {e}");
             if save && !detail.is_null() {
               data[&t]["stale"] = json!(true)

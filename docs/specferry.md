@@ -234,6 +234,10 @@ specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
 specferry compile program --name runtime --target rk1828 --implementation all --dry-run
 ```
 
+在可信仓库中，`manage env --check` 对本地 `np101-ep`、`np101-soc`、`rk1828` 先查依赖，再用正式构建的 CMake 配置编译、链接一个最小程序。NP101 检查 SDK 和 OpenSSL，SoC 用目标交叉编译器，RK1828 检查 RKNN3 的初始化和释放符号。测试目录位于 `.cache/build/`，完成后清理，不执行生成的程序，不打开设备。可用逗号分隔多个目标，任一失败则命令返回非零。`--dry-run` 只预览。
+
+若出现 `undefined reference` 且含 `GLIBC_2.29` 等版本号，检查 SDK 所需的目标库与链接器实际选择的库是否匹配。不要替换系统库。通过仅说明所测符号能够链接，不保证完整模型或设备可用。`--show`、`--init`、`--refresh` 不执行链接测试。
+
 本机与 RK1828 构建可用 `rust_bin` 固定同时含 Cargo 和 rustc 的目录。否则先查 PATH，再从新到旧查 `/usr/lib/rust-*/bin`，两者均须满足版本。配置时刷新 CMake 缓存路径。更换 Cargo 缓存后先用 `specferry manage env --exec -- cargo fetch --locked` 再离线构建。
 
 RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#board-build)。`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。

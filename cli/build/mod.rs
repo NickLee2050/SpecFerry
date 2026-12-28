@@ -1,5 +1,7 @@
 mod formatting;
+mod sdk;
 pub use formatting::format;
+pub(crate) use sdk::check_sdk;
 
 use crate::common::{Query, Report};
 use crate::config::Environment;
@@ -78,6 +80,39 @@ struct Plan<'a> {
   report: Report,
 }
 
+fn configure(env: &Environment, target: Target, dir: &Path, mode: &str) -> Command {
+  use Target::*;
+  let platform = match target {
+    Host => "host",
+    Rk1828 => "rk1828",
+    Np101Ep => "ep",
+    Np101Soc => "soc",
+  };
+  let mut configure = Command::new("cmake");
+  configure
+    .args(["-S", ".", "-B"])
+    .arg(dir)
+    .args(["-G", "Ninja"])
+    .arg(format!("-DSPECFERRY_TARGET={platform}"))
+    .arg(format!("-DCMAKE_BUILD_TYPE={mode}"));
+  if target == Np101Soc {
+    configure.arg("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/np101-riscv64.cmake");
+    for (key, var) in [
+      ("CMAKE_FIND_ROOT_PATH", "NP101_BOARD_ROOT"),
+      ("OPENSSL_INCLUDE_DIR", "NP101_OPENSSL_INCLUDE"),
+      ("OPENSSL_CRYPTO_LIBRARY", "NP101_OPENSSL_CRYPTO"),
+    ] {
+      // A reused Ninja tree must not retain paths from a previous board snapshot.
+      if let Some(path) = env.vars.get(var) {
+        configure.arg(format!("-D{key}={}", path.display()));
+      } else {
+        configure.arg(format!("-U{key}"));
+      }
+    }
+  }
+  configure
+}
+
 impl<'a> Plan<'a> {
   fn new(config: &TargetArgs, root: &'a Path, preview: bool, native: bool) -> Query<Self> {
     let mut env = config.resolve(root)?;
@@ -139,34 +174,7 @@ impl<'a> Plan<'a> {
       .join(mode.to_ascii_lowercase());
     let dir = Path::new("build/intermediate/cmake").join(&config);
     let runtime = Path::new("build/runtime").join(&config);
-    let platform = match target {
-      Host => "host",
-      Rk1828 => "rk1828",
-      Np101Ep => "ep",
-      Np101Soc => "soc",
-    };
-    let mut configure = Command::new("cmake");
-    configure
-      .args(["-S", ".", "-B"])
-      .arg(&dir)
-      .args(["-G", "Ninja"])
-      .arg(format!("-DSPECFERRY_TARGET={platform}"))
-      .arg(format!("-DCMAKE_BUILD_TYPE={mode}"));
-    if target == Np101Soc {
-      configure.arg("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/np101-riscv64.cmake");
-      for (key, var) in [
-        ("CMAKE_FIND_ROOT_PATH", "NP101_BOARD_ROOT"),
-        ("OPENSSL_INCLUDE_DIR", "NP101_OPENSSL_INCLUDE"),
-        ("OPENSSL_CRYPTO_LIBRARY", "NP101_OPENSSL_CRYPTO"),
-      ] {
-        // A reused Ninja tree must not retain paths from a previous board snapshot.
-        if let Some(path) = self.env.vars.get(var) {
-          configure.arg(format!("-D{key}={}", path.display()));
-        } else {
-          configure.arg(format!("-U{key}"));
-        }
-      }
-    }
+    let mut configure = configure(&self.env, target, &dir, mode);
     let mut build = Command::new("cmake");
     build.arg("--build").arg(&dir);
     if target == Rk1828 {

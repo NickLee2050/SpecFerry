@@ -292,14 +292,19 @@ impl TargetArgs {
   }
 
   pub fn env(&self, root: &Path) -> Query<Report> {
-    let env = self.resolve(root)?;
+    Ok(self.resolve(root)?.report(self.target))
+  }
+}
+
+impl Environment {
+  pub(crate) fn report(&self, target: Target) -> Report {
     let mut report = Report::new(&["variable", "value"]);
-    report.summary = json!({"target":self.target.to_string()});
-    for (key, path) in env.vars {
+    report.summary = json!({"target":target.to_string()});
+    for (key, path) in &self.vars {
       report.rows.push(json!({"variable":key,"value":path}));
     }
-    report.warnings = env.missing;
-    Ok(report)
+    report.warnings = self.missing.clone();
+    report
   }
 }
 
