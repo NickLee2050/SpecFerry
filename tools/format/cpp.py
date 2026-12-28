@@ -20,8 +20,19 @@ def main():
     parser.add_argument(
         "--clang-format", default="clang-format", help="clang-format executable name or path"
     )
+    parser.add_argument("paths", nargs="*", help="project paths to format")
     args = parser.parse_args()
     formatter = shutil.which(args.clang_format)
+    if formatter is None and args.clang_format == "clang-format":
+        versions = {
+            int(path.name.removeprefix("clang-format-"))
+            for directory in os.get_exec_path()
+            if os.path.isabs(directory)
+            for path in Path(directory).glob("clang-format-*")
+            if path.name.removeprefix("clang-format-").isdecimal() and os.access(path, os.X_OK)
+        }
+        if versions:
+            formatter = shutil.which(f"clang-format-{max(versions)}")
     if formatter is None:
         parser.error(
             "clang-format was not found; activate SpecFerry and install dependencies "
@@ -30,7 +41,17 @@ def main():
 
     try:
         result = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            [
+                "git",
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                *args.paths,
+            ],
             cwd=ROOT,
             capture_output=True,
             check=True,

@@ -1,3 +1,6 @@
+mod formatting;
+pub use formatting::format;
+
 use crate::common::{Query, Report};
 use crate::config::Environment;
 use crate::config::{Target, TargetArgs};
@@ -5,6 +8,32 @@ use clap::ValueEnum;
 use serde_json::json;
 use std::path::Path;
 use std::{fs, process::Command};
+
+#[test]
+fn soc_preview_uses_only_explicit_target_paths() {
+  let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+  let config = TargetArgs::new(
+    "np101-soc",
+    vec![
+      "board_root=snapshot".into(),
+      "openssl_include=snapshot/usr/include".into(),
+      "openssl_crypto=snapshot/usr/lib/libcrypto.so.1.1".into(),
+    ],
+  )
+  .unwrap();
+  let report = test(root, &config, true, None).unwrap();
+  let command = report.rows[0]["command"].as_str().unwrap();
+  for (key, path) in [
+    ("CMAKE_FIND_ROOT_PATH", "snapshot"),
+    ("OPENSSL_INCLUDE_DIR", "snapshot/usr/include"),
+    (
+      "OPENSSL_CRYPTO_LIBRARY",
+      "snapshot/usr/lib/libcrypto.so.1.1",
+    ),
+  ] {
+    assert!(command.contains(&format!("-D{key}={}", root.join(path).display())));
+  }
+}
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum Backend {
@@ -72,6 +101,10 @@ impl<'a> Plan<'a> {
   }
 
   fn step(&mut self, job: &mut Command) -> Query<()> {
+    self.run(job).map(drop)
+  }
+
+  fn run(&mut self, job: &mut Command) -> Query<Vec<u8>> {
     let args = std::iter::once(job.get_program()).chain(job.get_args());
     let args = args.map(|arg| arg.to_str().ok_or("Non-UTF-8 build argument"));
     let command =
@@ -88,8 +121,9 @@ impl<'a> Plan<'a> {
         let stdout = String::from_utf8_lossy(&result.stdout);
         return Err(format!("{command}: {}\n{stdout}{stderr}", result.status));
       }
+      return Ok(result.stdout);
     }
-    Ok(())
+    Ok(vec![])
   }
 
   fn native(&mut self, target: Target, backend: Backend, debug: bool, test: bool) -> Query<()> {
@@ -211,8 +245,18 @@ impl Build {
   }
 }
 
-pub fn test(root: &Path, config: &TargetArgs, dry_run: bool) -> Query<Report> {
+pub fn test(
+  root: &Path,
+  config: &TargetArgs,
+  dry_run: bool,
+  filter: Option<&str>,
+) -> Query<Report> {
   let target = config.target;
+  if let Some(name) = filter {
+    if target != Target::Host || name.trim().is_empty() || name.starts_with('-') {
+      return Err("Supply a native test name substring (not a flag) for --filter".into());
+    }
+  }
   if target == Target::Np101Soc && !dry_run {
     return Err("Cross-built tests require supervised execution. Use --dry-run to inspect.".into());
   }
@@ -228,7 +272,38 @@ pub fn test(root: &Path, config: &TargetArgs, dry_run: bool) -> Query<Report> {
         "native-sdk,native-delta",
       ]);
     }
-    plan.step(&mut cargo)?;
+    if let Some(name) = filter {
+      cargo.arg(name);
+    }
+    let output = plan.run(&mut cargo)?;
+    if !dry_run {
+      let count: u64 = String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(|line| {
+          line
+            .strip_prefix("test result: ok. ")?
+            .split_once(" passed;")?
+            .0
+            .parse::<u64>()
+            .ok()
+        })
+        .sum();
+      // RK1828 also runs CTest. Do not present Rust-only counts as the combined total.
+      let key = if target == Target::Host {
+        "passed"
+      } else {
+        "rust_passed"
+      };
+      plan.report.summary[key] = json!(count);
+      if count == 0 {
+        if let Some(name) = filter {
+          plan
+            .report
+            .errors
+            .push(format!("No tests ran for filter {name}"));
+        }
+      }
+    }
   }
   if target != Target::Host {
     plan.native(target, Backend::Rust, false, true)?;

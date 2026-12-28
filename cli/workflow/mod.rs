@@ -6,6 +6,7 @@ pub(crate) mod history;
 mod manage;
 pub(crate) mod plan;
 pub(crate) mod registry;
+mod reports;
 
 pub use analysis::Analyze;
 pub use manage::Manage;

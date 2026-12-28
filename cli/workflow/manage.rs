@@ -32,16 +32,33 @@ pub enum Manage {
   Queues(Queues),
   /// Inspect job evidence or change pending order.
   Jobs(Jobs),
-  /// Inspect workspace layout or the files of one attempt.
+  /// Publish a portable experiment report without changing a queue or its release markers.
+  Reports(super::reports::Reports),
+  /// Inspect workspace layout, run tests or format sources.
+  #[command(group(
+    clap::ArgGroup::new("workspace_action").args(["test", "check_format", "format"])
+  ))]
   Workspace {
     #[arg(long = "of-job", visible_alias = "job")]
     job: Option<String>,
     /// Run offline workspace tests. Defaults to the local CPU.
     #[arg(long, conflicts_with = "job")]
     test: bool,
+    /// Run native Rust tests whose names contain this string. Fail if no test runs.
+    #[arg(long, requires = "test")]
+    filter: Option<String>,
+    /// Check Rust, C++, Python and source width without modifying sources.
+    #[arg(long, conflicts_with_all = ["job", "test"])]
+    check_format: bool,
+    /// Format selected source files or directories relative to the repository.
+    #[arg(long, num_args = 1.., value_name = "PATH", conflicts_with = "job")]
+    format: Vec<PathBuf>,
+    /// Check selected sources without writing changes.
+    #[arg(long, requires = "format")]
+    check: bool,
     #[arg(long, requires = "test")]
     target: Option<String>,
-    #[arg(long, requires = "test")]
+    #[arg(long, requires = "workspace_action")]
     dry_run: bool,
   },
 }
@@ -79,14 +96,25 @@ impl Manage {
       Self::Env(e) => e.run(root),
       Self::Queues(q) => q.run(root),
       Self::Jobs(j) => j.run(root, opts),
+      Self::Reports(reports) => reports.run(),
+      Self::Workspace {
+        check_format,
+        format,
+        check,
+        dry_run,
+        ..
+      } if *check_format || !format.is_empty() => {
+        crate::build::format(root, format, *check_format || *check, *dry_run)
+      }
       Self::Workspace {
         test: true,
         target,
+        filter,
         dry_run,
         ..
       } => {
         let config = super::local_target(root, target.as_slice(), vec![])?;
-        crate::build::test(root, &config, *dry_run)
+        crate::build::test(root, &config, *dry_run, filter.as_deref())
       }
       Self::Workspace { job: None, .. } => crate::config::inspect(root),
       Self::Workspace { job: Some(id), .. } => {
