@@ -98,7 +98,10 @@ fn shell_settings_are_optional_and_quote_local_paths() {
   let status = Command::new("sh")
     .arg("-c")
     .arg(format!(
-      r#"{script}test "$CARGO_HOME" = "$1" && test "${{PATH%%:*}}" = "$2""#
+      r#"{script}test "$CARGO_HOME" = "$1" && case "$PATH" in
+        "$2/build:$2:"*) exit 0 ;;
+        *) exit 1 ;;
+      esac"#
     ))
     .arg("sh")
     .arg(tree.0.join(value))
@@ -116,12 +119,21 @@ fn layout_reports_loose_files_without_scanning_evidence() {
   tree.write("tools/benchmark/fixture", "");
   tree.write(".cache/rk1828/check/halt", "keep");
   tree.write(".cache/work/loose.md", "");
-  tree.write("build/host/bin/test", "");
+  tree.write("build/runtime/host/default/release/test", "");
+  tree.write("build/intermediate/cargo/debug/specferry", "");
+  std::os::unix::fs::symlink(
+    "intermediate/cargo/debug/specferry",
+    tree.0.join("build/specferry"),
+  )
+  .unwrap();
+  tree.write(".cache/build/workflow/job/specferry", "");
+  tree.write("build/experiment/test", "");
   tree.write("build/tmp.log", "");
   let result = query(&tree.0, &["manage", "workspace"], 0);
-  assert_eq!(result["summary"]["review"], 2);
+  assert_eq!(result["summary"]["review"], 3);
   assert_eq!(result["rows"][0]["path"], ".cache/work/loose.md");
-  assert_eq!(result["rows"][1]["path"], "build/tmp.log");
+  assert_eq!(result["rows"][1]["path"], "build/experiment");
+  assert_eq!(result["rows"][2]["path"], "build/tmp.log");
   assert!(tree.0.join("build/tmp.log").exists());
   std::os::unix::fs::symlink("rk1828", tree.0.join(".cache/reports")).unwrap();
   let linked = query(&tree.0, &["manage", "workspace"], 0);

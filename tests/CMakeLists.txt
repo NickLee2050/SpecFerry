@@ -6,8 +6,17 @@ function(specferry_test_executable name source)
   set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 endfunction()
 
+function(specferry_device_check name source)
+  specferry_test_executable(${name} ${source} ${ARGN})
+  # Standalone builds keep tests/ beside bin/. Published checks use the runtime's supervisor.
+  if(NOT SPECFERRY_RUNTIME_DIR STREQUAL "${CMAKE_BINARY_DIR}/bin")
+    set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
+  endif()
+  add_dependencies(${name} specferry_supervise)
+endfunction()
+
 function(specferry_native_test name source)
-  specferry_test_executable(${name} ${source} np101_test_support ${ARGN})
+  specferry_device_check(${name} ${source} np101_test_support ${ARGN})
 endfunction()
 
 # Device diagnostics remain explicit commands; ordinary CTest must not open NP101.
@@ -40,7 +49,7 @@ if(SPECFERRY_BUILD_DEVICE_TESTS)
   specferry_native_test(np101_generation_check device/np101/models/opt/generation_check.cpp np101_opt_decoder)
   specferry_native_test(np101_compiled_model_check device/np101/models/opt/compiled_model_check.cpp np101_opt_decoder)
   specferry_native_test(np101_compiled_graph_check device/np101/operators/compiled_graph_check.cpp np101_ops)
-  specferry_test_executable(np101_memory_check device/np101/operators/memory_check.cpp np101_context)
+  specferry_device_check(np101_memory_check device/np101/operators/memory_check.cpp np101_context)
 endif()
 
 if(TARGET np101_context)

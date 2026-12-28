@@ -12,7 +12,7 @@ add_executable(specferry_rk1828_qwen_generate framework/cli/rk1828_qwen_generate
 target_link_libraries(specferry_rk1828_qwen_generate PRIVATE rk1828_graph specferry_generation)
 target_compile_options(specferry_rk1828_qwen_generate PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_rk1828_qwen_generate PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
 
 option(SPECFERRY_BUILD_RK1828_RUST "Build the Rust RK1828 runners" OFF)
 option(SPECFERRY_NATIVE_RKNN3 "Use direct Rust RKNN3 graphs and sessions" OFF)
@@ -31,7 +31,7 @@ else()
     target_link_libraries(${session_cli} PRIVATE rk1828_session)
     target_compile_options(${session_cli} PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(${session_cli} PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+      RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
   endforeach()
   target_sources(specferry_rk1828_gemma_session PRIVATE framework/models/gemma4/rk1828/session.cpp)
 endif()
@@ -48,7 +48,7 @@ add_executable(specferry_rk1828_qwen_mixed framework/cli/rk1828_qwen_mixed.cpp)
 target_link_libraries(specferry_rk1828_qwen_mixed PRIVATE rk1828_qwen_mixed)
 target_compile_options(specferry_rk1828_qwen_mixed PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_rk1828_qwen_mixed PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
 
 add_library(rk1828_qwen4_delta framework/models/qwen4/rk1828/delta_m1.cpp)
 target_link_libraries(rk1828_qwen4_delta PRIVATE Threads::Threads)
@@ -60,7 +60,7 @@ add_executable(specferry_rk1828_qwen4_state tools/validate/rk1828/qwen4_state.cp
 target_link_libraries(specferry_rk1828_qwen4_state PRIVATE rk1828_graph)
 target_compile_options(specferry_rk1828_qwen4_state PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_rk1828_qwen4_state PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
 
 if(SPECFERRY_BUILD_RK1828_RUST)
   find_program(SPECFERRY_CARGO cargo REQUIRED)
@@ -73,7 +73,7 @@ if(SPECFERRY_BUILD_RK1828_RUST)
     target_link_libraries(specferry_rk1828_bridge PRIVATE rk1828_graph rk1828_qwen4_delta)
     target_compile_options(specferry_rk1828_bridge PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(specferry_rk1828_bridge PROPERTIES
-                          LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+                          LIBRARY_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
     set(bridge_target specferry_rk1828_bridge)
   endif()
 
@@ -85,14 +85,14 @@ if(SPECFERRY_BUILD_RK1828_RUST)
               "RUSTC=${SPECFERRY_RUSTC}"
               "BINDGEN=${SPECFERRY_BINDGEN}" "RKNN3_INCLUDE_DIR=${RKNN3_INCLUDE_DIR}"
               "RKNN3_LIBRARY=${RKNN3_LIBRARY}"
-              "SPECFERRY_RK1828_BRIDGE_DIR=${CMAKE_BINARY_DIR}/bin"
+              "SPECFERRY_RK1828_BRIDGE_DIR=${SPECFERRY_RUNTIME_DIR}"
               "${SPECFERRY_CARGO}" build --offline --locked --release --bin "${runner}"
               ${rk1828_features}
               --manifest-path "${rk1828_rust_manifest}" --target-dir "${rk1828_cargo_target}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPECFERRY_RUNTIME_DIR}"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-              "${rk1828_cargo_target}/release/${runner}" "${CMAKE_BINARY_DIR}/bin"
-      BYPRODUCTS "${CMAKE_BINARY_DIR}/bin/${runner}"
+              "${rk1828_cargo_target}/release/${runner}" "${SPECFERRY_RUNTIME_DIR}"
+      BYPRODUCTS "${SPECFERRY_RUNTIME_DIR}/${runner}"
       DEPENDS ${bridge_target}
       USES_TERMINAL VERBATIM)
   endfunction()

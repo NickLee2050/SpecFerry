@@ -260,15 +260,8 @@ impl Environment {
       }
       if self.host == "local" {
         if let Some(table) = manual.get(adapter).and_then(|v| v.as_table()) {
-          for key in [
-            "rust_bin",
-            "cargo_home",
-            "sdk_include",
-            "sdk_lib",
-            "bindgen",
-            "toolchain",
-            "libclang",
-          ] {
+          let target = crate::config::TargetArgs::new(adapter, vec![])?.target;
+          for key in target.path_keys() {
             if let Some(v) = table.get(key) {
               detail["manual"][key] = json!(v);
               source = "local.toml"

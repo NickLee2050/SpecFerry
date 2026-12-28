@@ -6,6 +6,10 @@
 # rust_bin = "/opt/rust/bin"
 # cargo_home = ".cache/specferry/cargo"
 
+# Optional standalone executable matching the version in environment.yml.
+[format]
+# ruff = ".cache/specferry/toolchain/ruff"
+
 [rk1828]
 # sdk_include = "/opt/rknn3/include"
 # sdk_lib = "/usr/lib/librknn3_api.so"
@@ -20,6 +24,10 @@
 # toolchain = "/opt/riscv"
 # sdk_include = "/opt/snapshot/inc"
 # sdk_lib = "/opt/snapshot/lib"
+# Optional board snapshot and explicit target OpenSSL pair if missing from the sysroot.
+# board_root = "/opt/snapshot"
+# openssl_include = "/opt/snapshot/usr/include"
+# openssl_crypto = "/opt/snapshot/usr/lib/libcrypto.so.1.1"
 
 # Only configure trusted supervisors after reading docs/specferry.md.
 [benchmark]

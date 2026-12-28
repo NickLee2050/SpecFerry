@@ -4,13 +4,11 @@ use serde_json::json;
 use std::{fs, io::ErrorKind, path::Path};
 
 fn recognized(parent: &str, name: &str, kind: fs::FileType) -> bool {
-  if name == "README.md" && kind.is_file() {
+  if parent != "build" && name == "README.md" && kind.is_file() {
     return true;
   }
   match parent {
-    "build" => {
-      kind.is_dir() || name == "compile_commands.json" && (kind.is_file() || kind.is_symlink())
-    }
+    "build" => kind.is_dir() && matches!(name, "intermediate" | "runtime"),
     ".cache/work" => kind.is_dir() && matches!(name, "plans" | "handoffs" | "archive"),
     ".cache/specferry/scheduler" => match name {
       "events" => kind.is_dir(),
@@ -22,6 +20,7 @@ fn recognized(parent: &str, name: &str, kind: fs::FileType) -> bool {
         && matches!(
           name,
           "work"
+            | "build"
             | "reports"
             | "recovery"
             | "rk1828"
@@ -65,6 +64,14 @@ pub(crate) fn inspect(root: &Path) -> Query<Report> {
       let name = entry.file_name();
       let name = name.to_string_lossy();
       let kind = entry.file_type().map_err(|e| e.to_string())?;
+      if parent == "build"
+        && name == "specferry"
+        && kind.is_symlink()
+        && fs::read_link(entry.path())
+          .is_ok_and(|link| link == Path::new("intermediate/cargo/debug/specferry"))
+      {
+        continue;
+      }
       if !recognized(parent, &name, kind) {
         report.rows.push(json!({
           "path":format!("{parent}/{name}"),

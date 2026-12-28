@@ -100,10 +100,11 @@ impl<'a> Plan<'a> {
       (Rk1828, _) => "cpp",
       _ => "default",
     };
-    let dir = Path::new("build")
-      .join(target.to_string())
+    let config = Path::new(&target.to_string())
       .join(variant)
       .join(mode.to_ascii_lowercase());
+    let dir = Path::new("build/intermediate/cmake").join(&config);
+    let runtime = Path::new("build/runtime").join(&config);
     let platform = match target {
       Host => "host",
       Rk1828 => "rk1828",
@@ -119,6 +120,18 @@ impl<'a> Plan<'a> {
       .arg(format!("-DCMAKE_BUILD_TYPE={mode}"));
     if target == Np101Soc {
       configure.arg("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/np101-riscv64.cmake");
+      for (key, var) in [
+        ("CMAKE_FIND_ROOT_PATH", "NP101_BOARD_ROOT"),
+        ("OPENSSL_INCLUDE_DIR", "NP101_OPENSSL_INCLUDE"),
+        ("OPENSSL_CRYPTO_LIBRARY", "NP101_OPENSSL_CRYPTO"),
+      ] {
+        // A reused Ninja tree must not retain paths from a previous board snapshot.
+        if let Some(path) = self.env.vars.get(var) {
+          configure.arg(format!("-D{key}={}", path.display()));
+        } else {
+          configure.arg(format!("-U{key}"));
+        }
+      }
     }
     let mut build = Command::new("cmake");
     build.arg("--build").arg(&dir);
@@ -131,6 +144,7 @@ impl<'a> Plan<'a> {
         build.args([
           "--target",
           "specferry_rk1828_gemma_session",
+          "specferry_rk1828_dense_generate",
           "specferry_rk1828_qwen4_generate",
         ]);
       }
@@ -144,7 +158,7 @@ impl<'a> Plan<'a> {
       let record = serde_json::to_vec_pretty(&json!({
         "target":target.to_string(),"backend":variant,"mode":mode,
         "cache":"CMakeCache.txt","commands":&self.report.rows[first_command..],
-        "artifacts":dir.join("bin")
+        "artifacts":runtime
       }))
       .map_err(|e| e.to_string())?;
       fs::write(self.root.join(&dir).join("build.json"), record).map_err(|e| e.to_string())?;
@@ -173,7 +187,12 @@ impl Build {
       cargo.args(["build", "--offline", "--locked"]);
       if self.cli {
         plan.report.summary["target"] = json!("cli");
-        cargo.args(["-p", env!("CARGO_PKG_NAME"), "--target-dir", "build/cargo"]);
+        cargo.args([
+          "-p",
+          env!("CARGO_PKG_NAME"),
+          "--target-dir",
+          "build/intermediate/cargo",
+        ]);
         plan.step(&mut cargo)?;
         return Ok(plan.report);
       }
