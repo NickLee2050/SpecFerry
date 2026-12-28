@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.deploy.execute.np101 import device
+from tools.deploy.programs import HOST_SUPERVISOR
 
 
 class DeviceRecoveryTests(unittest.TestCase):
@@ -104,9 +105,7 @@ class DeviceRecoveryTests(unittest.TestCase):
             # Use an executable script so the guard can be staged beside it.
             binary.write_text(f"#!{sys.executable}\n{source}\n")
             binary.chmod(0o755)
-            supervisor = Path(
-                os.environ.get("SPECFERRY_TEST_SUPERVISOR", "build/host/bin/specferry_supervise")
-            ).resolve()
+            supervisor = Path(os.getenv("SPECFERRY_TEST_SUPERVISOR", HOST_SUPERVISOR)).resolve()
             shutil.copy2(supervisor, root / "specferry_supervise")
             with patch.object(device, "RECOVERY_ROOT", root / "recovery"):
                 result = device.run_device(binary, [], root / "result", root, timeout, **options)
