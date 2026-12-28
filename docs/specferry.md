@@ -1,315 +1,174 @@
-# Compile, benchmark and analyze with specferry
+# 用 specferry 编译、测试和分析
 
-> 在仓库根目录构建后，用 `specferry help examples` 查看示例，`manage jobs` 查看任务，
-> `analyze performance` 查询性能。读取指定目录用 `--location`。用`manage workspace --test`运行离线测试。
-> 历史记录不能证明设备当前健康，缺少对照依据时不计算倍率。
+[提交与队列管理](cli/workflows.md) · [请求合组](#调度有限的-rk1828-请求组) · [监护约定](#板端监护接口) · [命令参考](cli/reference.md)。用 `manage queues` 查执行方、`manage jobs --in-queue NAME` 查任务。登记外部队列仅供观察。
 
-Start with the [workflow guide](cli/workflows.md) and the
-[generated command reference](cli/reference.md). Use `compile` and `bench` with
-`--dry-run` for an offline preview. Submitting without a preview can execute work.
-Queries are offline unless you explicitly request a live or remote check.
-Each hardware benchmark needs a registered supervisor or an existing supervised workflow.
-Select a run directory to read existing records without resubmitting work.
+## 构建与试用
 
-## Build and try
-
-From the repository root, build the CLI first with Rust 1.85 or newer.
-Only the initial build needs registry access if the locked dependencies are missing.
-Local settings, device SDKs and model files are optional for offline queries.
+仓库根目录用 Rust ≥1.85。只有缺少锁定依赖才需访问软件源，离线查询无需厂商 SDK。
 
 ```sh
 cargo build --locked -p specferry
 ```
 
-If your distribution provides a versioned Cargo command, use it for this first build.
-Cargo reads the target directory from `.cargo/config.toml`. If you override it, pass
-`--target-dir build/cargo` so the CLI lands in the directory on the project PATH.
-For an existing checkout with a custom `[host].cargo_home`, use that cache as
-`CARGO_HOME` for the first build too. Subsequent builds use the
-[project settings](#build-environments-and-offline-tests) offline.
+可指定带版本号的 Cargo。默认构建在 `build/` 下自动创建入口。仓库根目录可直接运行 `./build/specferry`，无需设置 PATH。已设 `[host].cargo_home` 时首次构建的 `CARGO_HOME` 也用该缓存。
 
-### Shells, editors and Codex
+### 终端、编辑器与 Codex
 
-Use these settings only in a trusted checkout. They put the debug binary directory
-and project root on PATH. No shell startup files or global configuration are needed.
+仅在可信仓库把构建目录和仓库根加入 PATH，不改用户启动文件或全局设置。
 
-- **VS Code on Linux**. Open a new integrated terminal in the workspace.
-  The checked-in settings and tasks use the same PATH. The **first build** task
-  accepts a Cargo executable. Subsequent tasks invoke `specferry` by name.
-  **Build CLI** submits a local compile job. Check `specferry manage queues`
-  first. Dispatch may also start pending work in other unpaused queues.
-  For an isolated CLI rebuild use **first build**.
-- **Bash or Zsh**. For an ordinary terminal outside VS Code, run
-  `source <(build/cargo/debug/specferry manage env --shell)` once per shell.
-- **Codex**. [AGENTS.md](../AGENTS.md) requests setup on demand. In a trusted
-  checkout, the first development task that needs a missing or misdirected CLI
-  can prepare the local PATH. No per-session check or marker file is needed.
+- **Linux VS Code** 在工作区打开新终端，版本库配置与任务共用 PATH。**first build** 可传入 Cargo 路径，后续任务直接用 `specferry`。**Build CLI** 提交本地编译，先查 `specferry manage queues`，调度也可能启动其他未暂停队列。独立重建用 **first build**。
+- **Bash/Zsh** 在普通外部终端每个 Shell 执行一次 `source <(build/specferry manage env --shell)`。
+- **Codex** 按 [AGENTS.md](../AGENTS.md) 仅在获准的开发任务需要且 CLI 缺失或指错仓库时配置，不加会话检查或标记文件。
 
-#### Codex setup on demand
+#### Codex 按需配置
 
-1. Work from the checkout root. If `build/cargo/debug/specferry` is missing, build it
-   as described above. If it already works, skip compilation.
-2. Inspect the checkout's ignored `.codex/config.toml`. If access is restricted,
-   do not assume the file is missing. Never follow a configuration link outside
-   the checkout or replace unrelated settings.
-3. Set only `PATH` under `[shell_environment_policy.set]` when missing or stale.
-   Use a TOML string with literal absolute paths, starting with this checkout's
-   `build/cargo/debug` and root. Preserve the remaining absolute directories in
-   order, dropping duplicates and temporary `codex-path` and `codex-arg0*` entries.
-   Codex does not expand `$PATH` or workspace variables here. Keep custom settings
-   intact if a safe merge is unclear.
-4. Check the actual command environment in a fresh Codex session. Run
-   `command -v specferry` and `specferry --version` as two independent commands.
-   The first must resolve to this checkout's debug binary. A successful build,
-   a VS Code terminal or an isolated app-server check cannot verify an existing
-   conversation. If it retained the old environment, reopen the trusted project
-   in a fresh app-server session. Avoid repeated exports and interactive shells
-   kept open to hold PATH. Refresh stale paths after moving the checkout.
+1. 根目录缺 `build/specferry` 时按上文构建，可用则跳过。
+2. 读仓库忽略的 `.codex/config.toml`，无权限不能推断不存在。不跟随指向仓库外的链接，不覆盖无关设置。
+3. 仅缺失或过期时设置 `[shell_environment_policy.set]` 的 `PATH`。TOML 字符串用绝对路径，先写本仓库 `build` 和根目录，再按序保留其他绝对目录，去重并去掉临时 `codex-path` 与 `codex-arg0*`。此处不展开 `$PATH` 或工作区变量。无法安全合并就保留自定义项。
+4. 在新 Codex 会话分别执行 `command -v specferry` 和 `specferry --version`。首条须指向本仓库的 `build/specferry`。构建成功、VS Code 终端或独立 app-server 检查不能验证当前对话。旧环境可用新 app-server 会话重开可信项目。不反复导出或靠常开交互 Shell 维持 PATH。迁移仓库后刷新过期路径。
 
-#### Try the CLI
-
-After activation, try the following commands.
+#### 试用 CLI
 
 ```sh
-specferry help commands
-specferry manage env --check --compact
+specferry help commands --compact
+specferry help profiles
+specferry manage env --show --compact
+specferry manage artifacts --deployed
+specferry manage workspace --format cli/build --check
 specferry manage workspace --test
-specferry analyze performance --model qwen3.5-0.8b --precision w6 --compact
-specferry analyze performance --view compare --model qwen3.5-0.8b \
-  --backend specferry,llm-session --precision w6 --input 64
-specferry analyze performance --view compare --model qwen3.5-9b --precision w4,w6 --compact
-specferry analyze performance --target np101-soc --location tests/fixtures/specferry/soc --json
-specferry analyze performance --target np101-ep --location tests/fixtures/specferry/ep --json
+specferry manage queues --compact
+specferry manage jobs --all-queues --failed --summary --compact
+specferry analyze coverage --features --compact
 ```
 
-The workspace member in [cli/](../cli/) builds a single executable. The existing
-[framework entry points](../framework/cli/) still run inference.
+[CLI](../cli/) 管理工作，[执行器](../framework/cli/)运行推理。用 `specferry manage workspace` 查[输出目录](workspace.md)。
 
-Use `specferry manage workspace` to inspect the [output directories](workspace.md)
-without SDK discovery or cleanup. Review the reported paths before moving files.
+## 发现命令
 
-## Discover commands
-
-Run `specferry` without arguments for a short offline guide, including outside a checkout.
-Browse `specferry help commands --compact` and `specferry help bench`.
-Inspect options with `specferry help bench model`. Use `help targets`,
-`help profiles --target rk1828` and `help experiments` for built-in choices.
-Use `manage env --check` for local prerequisites and `analyze runs` for historical evidence.
-Scripts can request `--json`.
-
-The [command reference](cli/reference.md) and Linux manual use the same command tree.
-After building the current CLI, update the reference and install the local manual with
+直接执行 `specferry` 看离线指南，`specferry help examples` 查示例，`specferry help bench model` 查指定参数。命令或参数说明变化时同步更新[中文说明](../cli/discovery/manual/zh.rs)，重建后刷新 Markdown 和 man 手册。终端交互帮助沿用英文。用 `man -l .cache/build/man/specferry.1` 预览手册。
 
 ```sh
 specferry help --format markdown > docs/cli/reference.md
-mkdir -p build/man "$HOME/.local/share/man/man1"
-specferry help --format man > build/man/specferry.1
-install -m 644 build/man/specferry.1 "$HOME/.local/share/man/man1/"
-man specferry
+mkdir -p .cache/build/man
+specferry help --format man > .cache/build/man/specferry.1
 ```
 
-## Offline workflow
+## 离线工作流
 
-The root Cargo workspace shares one lockfile. `cargo test --locked` runs the CLI,
-shared inference and Linux process guard tests without a vendor SDK. See the
-[RKNN3 build](rk1828/deployment/qwen4.md#board-build) for the optional device crate.
+用[分析命令](cli/workflows.md#读取既有测量)读编译报告、比较张量和实测。工作量估计及本地打包示例：
 
 ```sh
 specferry analyze measurements --location measured.0.json --json
 specferry analyze budget --location observations.json --deployment exact-key --cap 64
-specferry analyze output --reference ref.f16 --actual result.f16 --dtype f16 --elements 4096 --atol 0.001
 specferry manage artifacts --verify package
 specferry manage artifacts --stage package --output new-copy
 ```
 
-- `analyze measurements` accepts measured JSON or a directory of `measured.*.json` records.
-  Use `post_first_tokens_per_second` for Decode across requests. The legacy
-  interval rate excludes gaps between recorded steps.
-- `analyze budget` takes an array of reviewed, untraced observations with `deployment`,
-  `source`, `generated`, `first_seconds` and `total_seconds`. It estimates
-  (cap − 1) / (1.25 × fastest shorter Decode rate) for the exact deployment.
-  The default 60 s screen cannot authorize a run. Use `analyze ledger` for
-  [released queues](rk1828/performance/context-scaling.md).
-- `analyze output` compares flat little-endian tensors in bounded blocks. Use
-  `--bitwise` for exact encodings or set tolerances relative to the first file.
-  With no tolerance use `--check` to require equal values. Size errors and nonfinite data always fail.
-  The caller must supply the correct layout.
-- `manage artifacts pack-session --tables TABLES --model MODEL --output OUTPUT [--tail SECOND_MODEL]` stages local
-  C2048 M128 Session exports. Use the embedding directory and the E4B model
-  or both Qwen3.5-9B segments in order. Keep each model beside its matching
-  `.weight` and `.safetensors`. The command splits weights, extracts the
-  blocked rotary tables and writes a manifest. Check the compiler reports
-  for width, precision and memory before use. Keep deployment records and
-  use the supervised runners with `--local-e4b` or `--local-9b`.
-- `manage artifacts pack-gemma --embedding EMBEDDING --front FRONT --tail TAIL --output OUTPUT [--capacity 2048]` builds a local
-  Gemma4-12B package (default C1024). For ranked Gemma4-14B W6 use
-  `manage artifacts pack-gemma --embedding EMBEDDING --front SEG0 --tail SEG3 --output OUTPUT --middle SEG1 SEG2 --capacity 2048`.
-  Use ordered `*_segN.rknn` files with matching weight and rotary files.
-  Packaging does not authorize device execution. `--stage` copies a complete directory to
-  a new location, verifies the copy and publishes it without replacement.
-  Both require free space for a full copy. Use a trusted, immutable source tree
-  and a private destination parent. `--verify` checks file inventory and hashes
-  against SHA256SUMS or an NP101 SoC bundle.json using Linux sha256sum.
-  This checks package contents only. SDK identity, deployment records, executable
-  policy, memory admission and board recovery remain the platform adapter's job.
-  Run before adding deployment metadata. Explicit file operands use the working directory.
+- `analyze measurements` 接收实测 JSON 或含 `measured.*.json` 的目录。跨请求 Decode 用 `post_first_tokens_per_second`，旧间隔速率漏掉记录步骤之间的停顿。
+- `analyze budget` 接收经核对、未开跟踪的观察数组，字段为 `deployment`、`source`、`generated`、`first_seconds`、`total_seconds`。同一部署用（上限−1）/（1.25 × 最快短答 Decode 速率）估算。默认 60 s 筛选不授权执行。[已释放队列](rk1828/performance/context-scaling.md)用 `analyze ledger`。
+- `manage artifacts pack-session` 打包 C2048 M128 的 Gemma4-E4B 或两段有序 Qwen3.5-9B。匹配的 `.weight` 与 `.safetensors` 紧邻模型，程序分割权重并提取分块旋转表。
+- `manage artifacts pack-gemma` 接收有序 `*_segN.rknn` 及权重、旋转文件。Gemma4-12B 默认容量 1024，用两段 W4 或加 `--middle SEG1 --precision PRECISION` 用三段。确定性排名的 Gemma4-14B-A4B W6 用 `--middle SEG1 SEG2 --capacity 2048`。
+- `--stage` 复制完整目录到新私有位置，验证后发布且不覆盖，预留一整份副本。`--verify` 先按 `SHA256SUMS` 或 NP101 SoC `bundle.json` 验清单及哈希，再写部署元数据。监护仍须查 SDK、部署、程序、内存及设备状态。
 
-## Linux process supervision
+## Linux 进程监护
 
-Build with `-DSPECFERRY_RUST_SUPERVISOR=ON` to select the Rust process guard
-for a native host build. It retains the readiness pipe, independent deadlines,
-stop channel, process group cleanup and child evidence. The platform policy owner
-must supply those channels and check release. Keep the C++ guard for SoC bundles.
-The RK1828 `bench requests --supervisor` argument still requires the complete
-board policy adapter. Never pass this lower-level process guard there.
+主机原生构建加 `-DSPECFERRY_RUST_SUPERVISOR=ON` 选 Rust 监护，保留就绪管道、独立时限、停止通道、进程组清理及子进程记录。平台负责提供通道并查释放。SoC 包保留 C++ 监护。RK1828 的 `bench requests --supervisor` 必须是完整板端策略适配器，不能传底层进程监护。
 
-## Locations and output
+## 路径与输出
 
-- Without `--location`, discovery walks up to a checkout containing CMakeLists.txt and
-  tools/benchmark. Results default to the published RK1828 ledger. Supply a run path
-  for NP101 measurements. For status and logs, discovery checks immediate RK1828
-  queue directories and the NP101 recovery marker in .cache/runs. Multiple sources
-  require a choice. It never selects the newest directory by timestamp.
-- `--location` selects a repository, supported run directory or file. A missing explicit
-  path is an error. Use `--target` with `analyze performance` to filter by execution target.
-- Use one of `--compact` (tab-separated, ten rows by default), `--verbose` (all fields)
-  or `--json` (one document). `--limit N` sets a positive row limit after aggregation.
-  In JSON, `total` counts filtered rows before truncation, `omitted` counts hidden rows,
-  and `incomplete` flags parse errors. Missing values appear as a dash or JSON null.
-- Exit 0 means the query completed, even for an empty selection or a recorded fault.
-  Exit 1 indicates an input or output error. Valid rows survive row-level failures.
-  Exit 2 indicates incorrect usage. Read warnings and diagnostics on stderr.
+- `--location` 选仓库、受支持的运行或文件，默认向上查仓库。性能和覆盖默认读经核对的 RK1828 台账，NP101 显式选记录。
+- `--compact` 输出短 TSV（通常 10 行），`--verbose` 展开字段，`--limit N` 在筛选汇总后限制展示行数，嵌套值仍可能很长。`analyze performance` 和 `analyze coverage` 支持 `--format markdown`。
+- [队列、任务、产物列表](cli/workflows.md#提交查询与控制)和分析可以用 `--fields` 固定列名及顺序。
+  紧凑表保留空尾列，普通表和 Markdown 都标明省略数。无记录、字段未知和数值 0 含义不同。
+- 脚本先查退出码。`--json` 报告含 `summary`、`rows`、`total`、`omitted`、`incomplete` 和 `messages`。退出 0 也可能有历史故障或无匹配，1 可能只有部分报告或标准错误，参数非法可在输出前返回 2。完整比较须查 JSON 和测量来源。
 
-## Generation results
+### 解读状态字段
 
-The RK1828 reader accepts the [published TSV](rk1828/performance/generation-coverage.tsv)
-or a file with the same named columns. It preserves schedules, sample counts, ranges,
-setup, reset, and the source alias. Use `--model`, `--backend`, `--precision` or
-`--input` to filter. W4, W6 and W8 abbreviate W4A16, W6A16 and W8A16.
-Published medians are read directly. Diagnostic and capacity-excluded rows stay visible.
+| 字段 | 含义与限制 |
+|---|---|
+| `owner` | 有控制权的执行方。外部任务仍由原控制器管理，后台启动不代表合组 |
+| `progress` | 已结束，含失败及跳过。用 `manage jobs --in-queue NAME --json` 查单项，另查延迟释放 |
+| `executed` | 台账有执行记录，含 `diagnostic`。查请求范围、状态差异及回答评分 |
+| `matched` | 通过本报告所用检查。混合生成可能只比 ID，仍查后端及内部状态 |
+| `setup_s` | 所在进程初始化用时，即使逐条重复也只计一次 |
 
-For NP101, point to one measured JSON file, or a run with measured.N.json files directly
-in it or under board/native (SoC), native (SoC) or device (EP). Select one directory
-if multiple groups exist. The reader uses platform.json and initialization.json where
-available. A result.json with adjacent measurements resolves to those records. A
-performance-only result.json with request counts is a summary. Health-only reports
-belong to `manage jobs --status`. Missing metadata stays unknown, including model, precision or input
-length. Consumed positions can include prior state.
+## 生成结果
 
-For raw requests, output throughput is N / total_seconds and post-first-token Decode is
-(N − 1) / (total_seconds − first_token_seconds) for N > 1. Rates are in tok/s.
-The retained [EP and SoC timing fixtures](../tests/fixtures/specferry/) come from
-OPT generation and Qwen3.5-0.8B generation respectively. They retain timing fields
-and token counts without token IDs or machine identifiers. Earlier NP101 reports used
-the sum of token intervals for Decode, so the last decimals can differ.
-
-## Comparisons
-
-Supply one axis in baseline,candidate order. A fixed filter on the other axis is allowed.
-To compare two explicit files, use `specferry analyze performance --view compare --location FILE --candidate OTHER`.
-For cross-platform comparisons both records need compatible model, request_id, input length,
-context capacity, output limit, decoder precision, timing scope, output count and stop reason.
-NP101 JSON uses input_tokens, max_new_tokens and stop_reason for those request fields.
-A raw generation with unknown metadata can be shown without a ratio.
-
-Only the repository ledger uses the [reviewed family fixture contract](rk1828/performance/context-scaling.md#release-coverage)
-for request identity. That contract requires exact prompt IDs before publication.
-External TSVs must add a request_id column identifying the exact request. Do not use
-input length alone as an ID. Missing, ambiguous and incompatible pairs show a reason.
-Only single and repeated generation rows qualify. A single observation is descriptive.
-Check placement, head and KV precision separately before interpreting a backend gap.
-
-- ttft_x divides baseline time to first token by candidate time.
-- decode_x and output_x divide candidate rates by baseline rates.
-- A ratio above one favors the candidate. JSON includes both source rows.
-
-## Recorded status and logs
-
-These examples need a local queue archive. Substitute the path to your run.
+[RK1828 台账](rk1828/performance/generation-coverage.tsv)列出请求、中位数、范围、调度、准备和重置，保留诊断与容量排除项。NP101 用实测 JSON 或含 `measured.N.json` 的目录，可在根下、SoC 的 `board/native` 或 `native`、EP 的 `device`。可用[样例](../tests/fixtures/specferry/)试读。
 
 ```sh
-queue=.cache/rk1828/queue-1220-1255
-specferry manage jobs --status --location "$queue" --compact --limit 1
-specferry manage jobs --log --location "$queue" --errors --limit 5
-specferry manage jobs --log --location "$queue" --name n4-seed --tail 5
+specferry analyze performance --target np101-soc --location tests/fixtures/specferry/soc --json
+specferry analyze performance --target np101-ep --location tests/fixtures/specferry/ep --json
 ```
 
-RK1828 queues use control/jobs and evidence/tasks.tsv. The last complete event per
-job wins. An unfinished final line generates a warning. Controller holds take precedence.
-Job completion does not establish that every subcase passed. The optional estimate
-is remaining seconds at the last event, assuming serial work of one kind, at least three
-completed durations and a full remaining duration for a running job. Unknown estimates
-are null. Recorded running events do not confirm a live process.
+实测旁的 `result.json` 指向底层请求，仅有计数与速率的文件只作摘要。健康记录用 `manage jobs --status`，缺元数据保留未知。已处理位置可含历史。现行速率见[测量约定][measure]，部分 NP101 旧值用间隔之和。
 
-NP101 status reads preflight.json, health.json, result.json, board/result.json,
-incident.json and np101-recovery-required.json at the selected location. Select the
-directory containing the marker to inspect it. A positive run cannot clear it. Missing
-markers leave recovery unknown. The CLI cannot authorize a device run.
+[measure]: rk1828/deployment/inference-roadmap.md#测量规则
 
-Logs accept a .log file, RK1828 queue, or NP101 run with native, supervisor, monitor,
-postflight or kernel stream logs. Queue queries read archived `evidence/<job>.log` files
-and scheduler logs under `results/<job>/`, including failure and deferral diagnostics.
-They include the controller log when present
-and up to 64 files in total. Use --name to narrow the search. Each file contributes at
-most 64 KiB of complete-line starts and 100 trailing lines by default. JSON ranges give
-byte offsets. --errors uses keyword matching after tail selection, groups identical
-messages per file, and retains first and last offsets and timestamps. A timestamp can
-come from a preceding event. Read the original log for exact attribution. Empty output
-does not rule out faults outside the selected range.
+## 对照
 
-## Find evidence and identify gaps
+一次选一个变量，参数顺序为基线、候选。W4/W6/W8 简写均配 A16。
+
+```sh
+specferry analyze performance --view compare --model qwen3.5-0.8b \
+  --backend specferry,llm-session --precision w6 --input 64
+specferry analyze performance --view compare --model qwen3.5-9b --precision w4,w6 --compact
+specferry analyze performance --view compare --location FILE --candidate OTHER
+```
+
+收益对照限纯 SpecFerry，纯 Session 可独立参照。混合路径即使显示 `llm-session` 也仅诊断，如 `qwen4-hybrid-w8` 先用 SpecFerry 再用 Session。忽略这类旧倍率。引用前按[测量约定][measure]查执行、放置及精度。
+
+固定模型、输入、容量、输出上限、计时范围、实际生成数、停止原因及非研究变量。仅[审核台账][ledger]可用家族样本确定输入，外部 TSV 需 `request_id`。NP101 JSON 看 `input_tokens`、`max_new_tokens` 和 `stop_reason`。缺配对或歧义会说明原因。单次结果仅描述观察，JSON 含双方原记录。
+
+`ttft_x` 为基线 TTFT/候选 TTFT。`decode_x`、`output_x` 为候选速率/基线速率。大于 1 表示候选更快。
+
+[ledger]: rk1828/performance/context-scaling.md#发布覆盖范围
+
+## 状态与日志
+
+实时调度见[队列指南](cli/workflows.md)。检查单次历史运行无需登记。
+
+```sh
+specferry manage jobs --status --location RUN --compact
+specferry manage jobs --log --location RUN --errors --limit 5
+specferry manage jobs --log --location RUN --name JOB --tail 5
+```
+
+- RK1828 有限队列存 `control/jobs` 和 `evidence/tasks.tsv`。停机优先，否则看最后完整事件，末行不完整会告警。同类完成至少三次才估串行时长。以最后事件为准，进行中任务计完整时长。
+- NP101 指向含健康、结果或恢复记录的目录。通过不解禁，缺标记也不能确认恢复。
+- 可查文件或运行目录。一次最多 64 个文件，每个默认读末尾 64 KiB 内的 100 行。`--errors` 按关键词搜尾部，按文件合并重复消息。用 JSON 字节范围查原文，搜不到不排除故障。
+
+## 查记录及缺项
 
 ```sh
 specferry analyze context --compact
-specferry analyze runs --compact
 specferry analyze runs --search q6-combined --compact
-specferry analyze runs --name rk1828:.cache/rk1828/grouped-recovery-1221 --compact
 specferry analyze coverage --features --compact
-specferry analyze coverage --location "$np101_run" --json
+specferry analyze coverage --location RUN --json
 ```
 
-Use the same location for discovery and lookup. IDs refer to the selected tree.
-The example archive needs local data. The context view reports recorded events and
-holds, without querying live processes. Search keeps repetitions and schedules.
-Symbolic aliases do not add observations. A coverage count includes diagnostic
-executions and separates capacity exclusions. The feature view describes selected
-paths only. NP101 observations have no assumed matrix size. Neither view certifies
-output quality or clears a recovery hold.
+发现和查询用相同位置。覆盖含诊断，容量排除单列，特性视图仅描述已记录路径。NP101 不预设组合总数。质量与释放另查。
 
-## Estimate benchmark work
+## 估计测试工作量
 
 ```sh
 specferry analyze impact --change framework/devices/rk1828/graph/graph.cpp --compact
-specferry analyze grouping --location .cache/rk1828/grouped-recovery-1221 \
-  --prefix sess-u4-expanded- --max-group 3 --budget 900 --compact
+specferry analyze grouping --location RUN --prefix sess-u4-expanded- --max-group 3 --budget 900
 ```
 
-Impact suggests regression scope from the RK1828 coverage table. Unrecognized
-execution changes trigger broad review. The table alone cannot authorize reuse.
-Plan simulates independent, released Gemma two-stage Session launches with the
-same output cap per group. The budget is in seconds. The estimate removes repeated
-setup only. Reset, release, correctness and net savings require a supervised run.
+`impact` 按 RK1828 覆盖建议检查范围，未知执行变化须人工审阅。`grouping` 模拟已释放且同上限的 Gemma 两段 Session，仅扣重复加载，重置、释放和实际总时长须监护实测。
 
-The separate Gemma Session executable accepts a trailing `--progress FILE` for
-a new, exclusive file. A flushed block ends with `provisional_request=N`.
-Keep partial output on failure. Publish a group only after checking every request
-against its independent control, normal exit, kernel health and delayed release.
+## 调度有限的 RK1828 请求组
 
-For a supervised device query, the native Rust Gemma, Qwen and segmented Qwen
-Session runners accept `--inspect-config` in place of the prompt file, token
-limit and optional request index. Omit `--progress`. For example, the supervisor
-can pass `specferry_rk1828_gemma_session DEVICE E4B_DIRECTORY --inspect-config`.
-This loads one stage at a time, queries its compiled attention settings, KV length
-groups and page types per core, and closes it without generation. Keep the usual
-deployment, memory and delayed release checks. Numeric enum values follow
-the installed RKNN3 header. The queries do not show active kernels or execution
-times. An empty page list does not imply the absence of KV storage.
+按[测试层次](rk1828/performance/benchmark-turnaround.md#选择测试层级)选任务，用 `specferry help profiles` 找精确匹配。组内独立请求共用进程与部署，每条先重置，换组重载。队列缩时不能证明 Prefill 或 Decode 提速。
 
-## Schedule bounded RK1828 benchmarks
+| 入口 | 用途 |
+|---|---|
+| `bench model` | 已验证部署和负载入队，支持 `--background` |
+| `bench requests` | 预览 TSV 或在受信任监护下同步执行 |
+| `bench parity` | [指定 C++ 与 Rust 路径对照](#后端实现对照) |
 
-Use a fresh tab-separated request table with this header. Each ID field holds one
-full prompt as space-separated unsigned token IDs. The short IDs below only
-illustrate the format. Use real prompts for a supervised run.
+TSV 标签唯一，给完整无符号 token ID 和正上限，两者长度合计不超编译容量。整次启动预算含观察和延迟释放。以下 ID 仅示格式，A/B/A 验证重置隔离。
 
 ```tsv
 tag	kind	cap	seconds	ids
@@ -326,169 +185,77 @@ specferry bench requests --location requests.tsv --profile qwen4-w6 --mode compa
 specferry manage jobs --status --location "$new_run"
 ```
 
-- Default `grouped` preserves order and duplicates, up to three requests and
-  900 reserved seconds per process. Set `--max-group` and `--budget` to change
-  those limits. Reserve the entire launch including observation and release.
-  The sum of reservations is fixed before launch.
-- `independent` starts a process per row. `compare` runs independent controls
-  first and checks each grouped output against its unique tag. Include the
-  same prompt under distinct tags for A/B/A. Seeds run once in isolation.
-- Use `screen` instead of `request` only for disposable screening rows.
-  In grouped mode, within a contiguous run of screens, the first matching
-  token sequence and cap wins. A seed or ordinary request breaks the run.
-  Preview reports aliases under `skipped`. The queue saves them in
-  `control/skipped.json` without inventing new timings. Independent and
-  comparison modes keep every row.
-- Use one verified deployment per queue. `gemma12-w4` covers Gemma4-12B
-  W4A16 C2048 two-stage Session and splits on cap changes. `qwen4-w6` covers
-  Qwen4-9B-A3B W6A16 C512 with the combined layout and independent prompts.
-  Additional native profiles awaiting hardware comparison are listed below.
-  All require input length plus cap within capacity.
-- For caps above eight, put a two-to-eight-token seed before the first group.
-  Only shorter completed outputs from earlier released jobs in this run count
-  toward [Decode admission](rk1828/models/whole-model-coverage.md#decode-admission).
-  One missing control or inadmissible row defers the whole group. A drained queue
-  may contain deferrals. No ratio is reported for incomplete comparisons.
+- `grouped` 按序合组，默认至多连续三行、预留 900 s。仅 `bench requests` 提供 `--max-group`、`--budget`。Gemma4-12B W4 Session 换上限也拆组。
+- `independent` 每行单独启动，`compare` 先独立再按标签核对合组。短测种子仅独立跑一次。
+- `request` 保留重复。仅 `grouped` 中连续 `screen` 的同 ID 同上限项可复用首项，遇 request 或种子终止。预览在 `skipped` 列别名，执行写 `control/skipped.json`，不增加计时样本。
+- 上限超过 8 时先放上限 2–8 的种子。[Decode 预算](rk1828/models/whole-model-coverage.md#decode-准入)仅采信本轮之前已释放且生成更短输出的完整运行。任一行不合格或缺对照会延后全组，队列耗尽仍可能含延后或无效项。
 
-### Board supervisor interface
+### 板端监护接口
 
-Supply a trusted, synchronous local executable from the fresh board controller.
-The scheduler passes the job directory, total seconds, profile and runner arguments
-as separate arguments without a shell. No supervisor means preview only.
-Keep the controller and monitoring independent of the terminal for long runs.
+直接用 `bench requests` 时同时省略 `--supervisor`、`--output` 即预览。执行需受信任同步监护和新目录，CLI 不经 Shell，先传 `DIR SECONDS PROFILE` 再传下表参数。
 
-| Profile | Arguments following the profile |
+| 可合组配置 | 监护参数 |
 |---|---|
-| gemma12-w4 | `PROMPTS CAP --progress FILE` |
-| qwen4-w6 | `PROMPTS MAX_CAP 1 --independent-prompts` followed for grouped jobs by `--request-caps CAP,...` |
-| qwen35-9b-w4 | `PROMPTS MAX_CAP 1 --greedy --pipeline-delta --requests` for Qwen3.5-9B grouped C512 |
-| gemma4-14b-w6 | `PROMPTS MAX_CAP 1 --greedy --ranged-kv --requests` for Gemma4-14B-A4B grouped C512 |
-| gemma4-e4b-w4 | `PROMPTS MAX_CAP 1 --greedy --requests` for Gemma4-E4B packed C1024 M128 |
+| `gemma12-w4` | `PROMPTS CAP --progress FILE` |
+| `qwen4-w6` | `PROMPTS MAX_CAP 1 --independent-prompts` |
+| `qwen35-9b-w4` | `PROMPTS MAX_CAP 1 --greedy --pipeline-delta --requests` |
+| `gemma4-14b-w6` | `PROMPTS MAX_CAP 1 --greedy --ranged-kv --requests` |
+| `gemma4-e4b-w4` | `PROMPTS MAX_CAP 1 --greedy --requests` |
 
-For the three additional profiles, grouped jobs append `--request-caps CAP,...`.
-Pass the two C512 argument lists to the dense runner after the package.
-For E4B, bind both banks, check IDs and forced ID in the supervisor, followed by
-`MAX_CAP 1 AUDIT_DIR --greedy --requests PROMPTS` and optional caps. Keep the
-arithmetic and forced audits out of measured trials. Do not mix M1 tails into
-this wide-only comparison.
+- Gemma4-12B Session 刷新 `provisional_request=N` 到新进度文件，失败也保留。其余四种合组时末尾加 `--request-caps CAP,...`，Qwen 布局选项置于此前。Qwen3.5-9B 与 Gemma4-14B-A4B 参数跟在稠密执行器包路径后。
+- E4B 绑定两组图，检查 ID 与强制 ID，再用 `MAX_CAP 1 AUDIT_DIR --greedy --requests PROMPTS` 加可选上限。算术与强制检查放计时外，仅用宽图。
+- 两种[独立 Qwen4 配置](cli/workflows.md#qwen4-独立测试配置)必须通过登记的 `bench model` 执行。绑定数量与[已测请求组][groups]数量不同。
 
-The supervisor binds the allowlisted runner, package, libraries, placement and
-policy. Insert Qwen layout flags **before** the trailing request caps. Validate
-the inputs, enforce the fixed deadline and [board safeguards](rk1828/deployment/inference-roadmap.md#before-any-future-board-work),
-and wait for delayed release. The CLI checks elapsed time on return and cannot
-terminate a stalled board worker. The supervisor must enforce that limit.
+监护绑定执行器、部署、库、放置及策略，执行[安全检查][board]、时限及延迟释放。CLI 返回时才查耗时，无法终止卡住的板测进程。直接调用需外部独占设备，登记任务由工作流调度器锁板。
 
-Write runner output to `stdout.log`, exit code to `status`, and a stable,
-nonempty deployment identity to `deployment` in the job directory. Record
-`pass` and `released` only after successful supervision. Any hold, supervisor
-error, malformed generation, identity change or comparison mismatch stops
-the queue. Preserve partial logs. Only `accepted.json` paired with a final
-`done` event qualifies a group. See `evidence/summary.json` for supervisor
-wall times by arm and the independent/grouped ratio excluding seeds.
+`DIR` 下存 `stdout.log`、`status` 和稳定非空 `deployment`。监护成功才写 `pass`、`released`。登记任务与实现对照还需[监护记录][monitor]。停机、监护失败、输出格式错误、身份变化或合组隔离不一致均停队列。独立数值错误见[工作流规则](cli/workflows.md#编译与设备执行的条件)。保留部分日志，各组须有 `accepted.json` 和最终 `done` 事件。`evidence/summary.json` 排除种子后比较监护时长，无效或延迟组不算倍率。
 
-## Build environments and offline tests
+仅在监护下检查配置时，Rust 的 Gemma、Qwen 及分段 Qwen Session 可用 `--inspect-config` 代替输入、上限、索引，省略 `--progress`。逐段加载并报告编译时 Attention 配置、KV 长度组及页类型。数字枚举查已安装头文件，不能据此推断内核耗时或实际 KV 使用。
 
-Run `specferry manage env --target rk1828 --check` to check local paths and architecture, then
-`specferry manage env --target rk1828 --paths` to see the child settings. Neither probes hardware.
-`specferry manage env --exec -- cargo --version` runs a trusted local utility in the
-checkout with these settings. Device commands still require supervision.
+[board]: rk1828/deployment/inference-roadmap.md#再次上板前
+[groups]: rk1828/performance/benchmark-turnaround.md#发布基线后的首版实现
+[monitor]: ../cli/platform/rk1828/release.rs
 
-For nonstandard installations, copy the tracked
-[example](../.specferry/local.example.toml) once and uncomment the paths you need.
-Git ignores the private copy and all other files in that directory.
+## 构建环境及离线测试
+
+缺配置时才复制[示例](../.specferry/local.example.toml)到忽略的 `.specferry/local.toml`。相对路径从仓库起算，只有 `cargo_home`、`rust_bin` 继承 `[host]`。`manage env --paths`、`--exec`、`--shell` 可用 `--set key=path` 临时覆盖一项。
+
+NP101 的 EP、SoC 分开指定 SDK。SoC 可用 `board_root` 指向板端文件系统快照。若交叉工具链未提供 OpenSSL，还需成对指定目标机的 `openssl_include`、`openssl_crypto`。用 `specferry manage workspace --test --target np101-soc --dry-run` 检查 CMake 参数。路径检查通过后仍需在编译机验证链接，不能据此判断设备可用。
 
 ```sh
-test -e .specferry/local.toml || cp .specferry/local.example.toml .specferry/local.toml
+specferry manage env --target rk1828 --check
+specferry manage env --target rk1828 --paths
+specferry manage env --exec -- rustc --version
+specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
+specferry compile program --name runtime --target rk1828 --implementation all --dry-run
 ```
 
-Relative paths resolve from the checkout. Only `cargo_home` and `rust_bin` inherit from host.
-Use `--set key=path` with `manage env --paths`, `--exec` or `--shell` to override one setting. Omit optional paths
-to use tool discovery or system defaults. If you change Cargo's cache directory,
-run `specferry manage env --exec -- cargo fetch --locked` once before
-offline builds. Check each target separately with `specferry manage env --target TARGET --check`.
+本机与 RK1828 构建可用 `rust_bin` 固定同时含 Cargo 和 rustc 的目录。否则先查 PATH，再从新到旧查 `/usr/lib/rust-*/bin`，两者均须满足版本。配置时刷新 CMake 缓存路径。更换 Cargo 缓存后先用 `specferry manage env --exec -- cargo fetch --locked` 再离线构建。
 
-For host and RK1828 commands, an explicit `rust_bin` pins a directory containing
-both Cargo and rustc. Without a pin the CLI checks paired tools on PATH in order,
-then checks `/usr/lib/rust-*/bin` from the highest numeric version down. Both
-tools must report at least the CLI's minimum Rust version for automatic selection.
-To see which compiler a build will use, run `specferry manage env --exec -- rustc --version`.
-The CLI refreshes cached CMake tool paths when configuring host and RK1828 builds.
+RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#板端构建)。`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
 
-`specferry compile program --name runtime --target rk1828 --implementation all` isolates the two validated Release targets
-in `build/rk1828/{cpp,rust}/release`. The default selects Rust. A C++ control
-keeps the Rust Qwen4 generator linked to the old bridge. Build records use checkout-relative paths.
-CMake reads the selected SDK paths from the child environment.
-Preview both NP101 builds with
-`specferry compile program --name runtime --target np101-ep,np101-soc --dry-run`.
-Use `specferry manage workspace --test` for host tests or add `--target TARGET`.
-Cross-built SoC tests require a supervised device. Only preview them on the host.
+## 远端模型包
 
-## Remote model packages
+用 `specferry manage env --compile-host fpga03 --check` 查存储及传输工具。按[编译工作流](cli/workflows.md#编译与设备执行的条件)用授权导出器并明确峰值预算。长任务支持 `--background`。包内写完整清单，SDK 报告和临时文件放同级其他目录。未列文件和链接拒绝发布。失败查 `~/models/SpecFerry/jobs`。用 `specferry manage artifacts --fetch PACKAGE --output NEW_DIR` 从 `~/models/SpecFerry/packages` 取包。失败重试复用 `.cache/transfers/<name>`，预留缓存和最终核验副本空间。取包不授权上板。
 
-`specferry manage env --compile-host fpga03 --check` inspects storage and transport tools.
-Use the [compiler workflow](cli/workflows.md#compiler-and-device-boundaries)
-with an authorized exporter and explicit peak budgets. Long jobs support
-`--background`. The exporter must write a complete manifest in the package,
-keeping SDK reports and temporary files in a sibling directory. Publication
-rejects unlisted files and links. Inspect logs under `~/models/SpecFerry/jobs`
-on failure. Retrieve a completed package from `~/models/SpecFerry/packages` with
-`specferry manage artifacts --fetch PACKAGE --output NEW_DIR`. Repeat a failed fetch
-to reuse `.cache/transfers/<name>`. Reserve capacity for this cache and a verified
-final copy. Fetch does not authorize device use.
+## 调整运行中的队列
 
-## Change a running queue
-
-Use the printed run directory and an exact job ID from `specferry manage jobs --status --location RUN`.
-Only controllers started with support for queue edits accept these commands.
+待执行的工作流任务用 [`manage jobs`](cli/workflows.md#提交查询与控制)。下列操作仅限支持按目录调整的控制器。
 
 ```sh
-specferry manage jobs --status --location "$run"
-specferry manage queues --location "$run" --next grouped-0004
-specferry manage queues --location "$parity_run" --stop-after gemma-rk
+specferry manage jobs --status --location RUN
+specferry manage queues --location RUN --next grouped-0004
+specferry manage queues --location PARITY_RUN --stop-after gemma-rk
 ```
 
-`--next` selects the next pending job. Later requests replace that choice
-until the controller takes the job. All other jobs keep their order. A
-scheduled group stays intact. Jobs cannot cross a seed or move between
-independent and grouped phases. For `rust-parity`, use the parent directory
-and profile job IDs such as `qwen-control`. Each C++ arm precedes its Rust arm.
-The supervisor still enforces the original budgets and release requirements.
+传准确任务 ID。最近一次 `--next` 选择同阶段待执行组，其余顺序不变。不得越过种子或跨独立与合组阶段移动。
 
-`--stop-after gemma-rk` currently retains both Gemma arms and skips both Qwen arms. Both Qwen
-jobs must still be pending with no priority request for either. It leaves
-the original plan and all files intact. An accepted edit is a request.
-Check `manage jobs --status` for execution and `analyze parity` for results. A trimmed report
-compares only the retained pair. The original pause-based controller recorded
-an operator stop as a hold. Its raw reason remains visible in `original_stop`.
+`rust-parity` 选父目录，每对先 C++ 后 Rust。`--stop-after gemma-rk` 仅保留 Gemma 对照，要求两个 Qwen 任务都待执行且无优先请求。修改后查实际状态。`analyze parity` 报告保留项，历史人工停止保存在 `original_stop`。
 
-## Backend parity workflow
+## 后端实现对照
 
-`specferry bench parity --name rust-parity` previews four serial arms. Use `--dry-run` to
-make preview explicit. A blank missing column means local supervisor and input
-files exist. It cannot establish device health. Build the release pair first
-with `specferry compile program --name runtime --target rk1828 --implementation all`. The default RK build selects Rust
-for these entries. Gemma compares two Session adapters. Qwen compares the
-C++ bridge and Rust SDK calls in the same Rust generator.
+`specferry bench parity --name rust-parity` 预览四项串行任务，不打开设备。先构建两种 RK1828 实现。Gemma 比较两种 Session 适配器，Qwen 以同一 Rust 生成器比较 C++ 桥接与 Rust 直调 SDK。在 `.specferry/local.toml` 的 `[benchmark]` 设置可信监护，`gemma12-w4.ids`、`qwen4-w6.ids` 各一行 64 个 ID。
 
-Configure the `[benchmark]` section from the [example](../.specferry/local.example.toml)
-in a trusted checkout's private `.specferry/local.toml`. Device supervisors and
-recovery policies are machine-specific and excluded from version control.
+父进程全程锁板。适配器须遵守锁，实现[监护接口](#板端监护接口)，在 `monitor/results/{nodes,measured}` 留节点检查和实测释放日志。缺记录、同一项内更换部署或对照不符即停。
 
-Supply one 64-ID line per profile in `gemma12-w4.ids` and `qwen4-w6.ids`.
-Each adapter implements the [board supervisor interface](#board-supervisor-interface).
-The parent owns the board lock across all jobs. Adapters must honor that lock,
-verify the actual runner and deployment, enforce the job deadline, and retain
-the node check and measured release logs in `monitor/results/{nodes,measured}`
-under each job. See [release checks](../cli/platform/rk1828/release.rs).
-A missing record, a changed deployment within an arm or a mismatch stops the run.
-
-After admission, `specferry bench parity --name rust-parity --background` submits an independent
-user systemd unit. New runs live under `.cache/rk1828/parity-<id>/`.
-Use the printed directory with `manage jobs --status`, `manage jobs --log` and
-`analyze parity` via `--location`. The total reservation is a ceiling, not an ETA.
-Each arm measures a six-token seed in isolation before grouping two 16-token
-caps with a reset. Seed costs remain in the child queue evidence. The report
-covers only the repeated requests. It compares IDs and stop conditions and
-reports sampled host RSS separately from device release. A successful service
-launch or missing terminal event cannot certify completion. Preserve partial
-runs for investigation. Never restart a prior controller.
+获准后 `specferry bench parity --name rust-parity --background` 启动独立用户 systemd 服务。将打印的 `.cache/rk1828/parity-<id>/` 通过 `--location` 传给 `manage jobs --status`、`manage jobs --log` 和 `analyze parity`。每项先独立生成 6 个 token，再合组跑两条上限 16 且重置的请求。报告排除种子，比较 ID 及停止条件，分开主机 RSS 采样和设备释放。保留未完记录，不重启旧控制器。

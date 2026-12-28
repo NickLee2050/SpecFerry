@@ -1,117 +1,122 @@
-# Tests and exporters
+# 测试与导出器
 
-Start with the [build instructions](../docs/getting-started.md) and [architecture](../docs/development.md).
-The build guide also defines graph, cache and batch terminology. Accepted hardware scopes and measurements live in [status](../docs/np101-status.md), not this guide.
+本指南涵盖两平台的离线测试与 NP101 工具。代码分工见[架构](../docs/development.md)，
+SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
+[RK1828 测试选择](../docs/rk1828/performance/benchmark-turnaround.md#选择测试层级)
+选最小有效硬件测试。
 
-## Layout
+## 目录
 
-`unit/` contains local contracts; `integration/` covers command and mocked deployment flows.
-`device/np101/` contains explicit board checks, `support/` holds test-only helpers and
-`fixtures/` contains small inputs. Tests are grouped by scope and responsibility, not language.
+按范围与职责组织测试。`unit/` 检查本地约定，`integration/` 测命令和模拟部署流程，
+`device/np101/` 放显式板测，`support/` 放测试专用辅助工具，`fixtures/` 存小型输入。
 
-## CPU checks
+## CPU 检查
 
-For offline checks, build the shared libraries and native process guard without a vendor SDK:
+按改动选测试。默认工作区测试只离线运行 Cargo，CTest 和 Python 须另跑。
 
 ```sh
-cmake -G Ninja -S . -B build/host -DSPECFERRY_TARGET=host -DCMAKE_BUILD_TYPE=Release
-cmake --build build/host
+specferry manage workspace --test --dry-run
+specferry manage workspace --test
+```
+
+C++ 或 Python 检查前，用 `specferry compile program --name runtime --target native --dry-run`
+预览不依赖 SDK 的构建。程序位于 `build/runtime/host/default/release/`。
+构建完成后运行 `ctest --test-dir build/intermediate/cmake/host/default/release -L cpu --output-on-failure`。
+Python 套件默认使用上述运行目录中的 `specferry_supervise`，用 `SPECFERRY_TEST_SUPERVISOR` 可另选。
+也可在[项目环境](../README.md#np101)中按 Python 套件默认路径独立构建。
+
+```sh
+cmake -G Ninja -S . -B build/intermediate/cmake/host/default/release -DSPECFERRY_TARGET=host -DCMAKE_BUILD_TYPE=Release
+cmake --build build/intermediate/cmake/host/default/release
 python -m unittest discover -s tests -t .
-ctest --test-dir build/host -L cpu --output-on-failure
+ctest --test-dir build/intermediate/cmake/host/default/release -L cpu --output-on-failure
 python tools/format/python.py --check
 python tools/format/cpp.py --check
 ```
 
-Python tests cover package/source/port integrity, generation policy and token counts, numerical
-acceptance, memory budgets and recovery policy. Supervision tests run the built
-`build/host/bin/specferry_supervise` against fake children: blocked sampling/publication, independent
-deadlines, invalid/repeated readiness, exec failure, stopped children, descendants and owner-channel
-closure. They do not access the board. The host build runs three native CTest cases for
-generation/request parsing, public SDK timing and memory budgets. EP/SoC builds retain two additional SDK-dependent data/model-request tests. Set
-`SPECFERRY_TEST_SUPERVISOR` to use a different host-built guard in Python tests. No CPU test opens NP101.
-Cross-builds produce CPU test binaries but do not register them for execution on the host.
+Python 测试覆盖包、来源及端口完整性，生成策略与 token 数、数值验收、内存预算及恢复规则。
+监督测试用已构建的 `build/runtime/host/default/release/specferry_supervise` 运行模拟子进程，
+检查采样/发布阻塞、独立时限、无效/重复就绪、exec 失败、暂停的子进程、后代进程及控制方通道关闭。
+[CTest 定义](CMakeLists.txt)覆盖主机上的生成和请求解析、两端修正约定、SDK 计时及内存预算。
+启用 `BUILD_TESTING` 后 EP、SoC 另有依赖 SDK 的数据和请求检查。
+交叉编译的测试不注册为主机执行。CPU 测试均不打开 NP101。
 
-## Explicit device checks
+## 显式设备检查
 
-Device checks are excluded from the default build and never registered with CTest:
+NP101 设备检查须显式启用，CTest 不运行这些程序。按下方配置构建时，
+检查程序与监护程序同在 `build/runtime/np101-ep/default/release/`，只构建一个检查目标也会构建监护程序。
+独立构建树仍使用同一树下的 `tests/` 和 `bin/`。Python 的[默认程序路径](../tools/deploy/programs.py)
+只指向正式构建。仅支持显式指定程序的入口可直接使用独立构建。
 
 ```sh
-cmake -G Ninja -S . -B build/ep -DSPECFERRY_TARGET=ep -DSPECFERRY_BUILD_DEVICE_TESTS=ON
-cmake --build build/ep
+cmake -G Ninja -S . -B build/intermediate/cmake/np101-ep/default/release \
+  -DSPECFERRY_TARGET=ep -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=ON -DSPECFERRY_BUILD_DEVICE_TESTS=ON
+cmake --build build/intermediate/cmake/np101-ep/default/release
 ```
 
-Use the same option with an existing SoC cross-build if a specific device control is required.
-Before every run follow the [recovery guide](../docs/np101-recovery.md). Bare native
-checks have no watchdog; use the existing bounded runner and full resource/kernel checks.
-Do not run a historical diagnostic merely because its executable is available.
+现有 SoC 交叉构建还须 `-DBUILD_TESTING=ON` 才构建设备检查。
+每次运行前遵守[恢复指南](../docs/np101-recovery.md)。CLI 暂无 NP101 真机适配器，
+使用下列相应受监督 Python 入口。直接运行原生检查没有看门狗。历史诊断须专项授权。
 
-| Command | Maintained purpose |
+| 命令 | 维护范围 |
 |---|---|
-| `tools/deploy/execute/np101/ep/opt.py` | Complete OPT inference, component baseline or graph backend, request, numerical and release acceptance |
-| `tools/deploy/execute/np101/ep/qwen.py` | Complete Qwen request preparation/CPU reference and local EP inference |
-| `tools/deploy/execute/np101/soc/cli.py` | Offline prepare, deploy, bounded remote run and evidence collection |
-| `tools/validate/np101/compiled.py --plan PLAN --case CASE` | Source-bound compiled model acceptance |
-| `tools/validate/np101/model.py` | OPT decoder, selection and IO contract checks |
-| `tools/validate/np101/operators.py` | Lookup, projections, sampling, KV append and FP16 preservation contracts |
-| `tools/benchmark/opt_conversation.py` | Existing OPT reuse/reset conversation comparison, separate processes |
+| `tools/deploy/execute/np101/ep/opt.py` | OPT 完整推理、组件基线或图后端、请求、数值及释放验收 |
+| `tools/deploy/execute/np101/ep/qwen.py` | 完整 Qwen 请求准备、CPU 参考和本地 EP 推理 |
+| `tools/deploy/execute/np101/soc/cli.py` | 离线准备、部署、限时远程执行及取证 |
+| `tools/validate/np101/compiled.py --plan PLAN --case CASE` | 核验编译模型及对应来源 |
+| `tools/validate/np101/model.py` | OPT 解码器、选择及 IO 约定 |
+| `tools/validate/np101/operators.py` | 查表、投影、采样、KV 追加及 FP16 保真 |
+| `tools/benchmark/opt_conversation.py` | 既有 OPT 多轮复用与重置对比，分进程 |
 
-EP commands hold the device lock through preflight, runtime kernel monitoring, numerical/release
-checks and a 45-second post-exit observation. Use `--sudo-read-only` when journal access requires
-permission. The legacy `--lifecycle-check` is unavailable: its private compilation guard was
-retired; the option is rejected before loading a model or opening NP101.
+EP 命令从预检到运行中内核监视、数值/释放检查和延迟观察全程持设备锁。
+有相应权限才用 `--sudo-read-only`。已停用的 `--lifecycle-check` 在设备使用前即被拒绝。
 
-Use `--help` for supported inputs and `--prepare-only` where available. Diagnostics are not supported
-model configurations. Raw native checks require frozen fixtures and agreed recovery controls.
-The memory control allocates 1/4/16 MiB per const/nonconst segment and checks retained contents;
-it does not run a graph or establish whole-pool integrity. The compiled-graph control uses a small
-NBG and existing one-to-three input references; it does not establish complete-model performance.
+用 `--help` 查支持的输入，支持时可用 `--prepare-only`。诊断不代表支持该模型配置。
+原生检查须用固定样例和约定的恢复对照。内存对照为每个 const/nonconst 段分配
+1/4/16 MiB 并检查内容保留，不运行图，不能证明整池完整。
+编译图对照用小型 NBG 和已有 1–3 输入参考，不能衡量整模性能。
 
-## Model acceptance
+## 模型验收
 
-- Match binary, SDK, model source, package ports, request, precision and memory layout.
-- Reuse the same CPU oracle when inputs and contracts are unchanged. Check actual generated tokens,
-  coarse hidden/state/KV, unused slots, release and full kernel/delayed health results.
-- For batched prefill, cover a partial block and reset. A divisible prompt alone cannot accept tails.
-  Padding FFN rows must not advance DeltaNet or KV state.
-- Keep original tolerances and record strict single-layer differences separately. Never silently
-  discard a failed array or replace actual output with reference text.
-- Report generated outputs / generation wall separately from post-first-token decode. Setup/Verify,
-  initialization, reference evaluation and diagnostic snapshots are not inference performance.
-- New timing instrumentation needs the same workload off/on/off. Public `--sdk-summary` aggregates
-  in memory; `--sdk-timing` records individual calls and is unsuitable for normal throughput claims.
-- Timeout, pending state, failed release or new kernel faults are not numerical passes. A recovered
-  signal or correct text does not clear a recovery marker.
+- 核对二进制、SDK、模型来源、包端口、请求、精度及内存布局。
+- 输入和约定未变时复用 CPU 参考。查实际 token、隐藏及递归状态、有效 KV、掩码槽和释放。
+  逻辑重置后，写过的掩码槽对比上次快照，未写过的对比零。
+- 分块 Prefill 须测不满块和重置，仅测整除提示无法验收尾块。FFN 填充行不得推进 DeltaNet 或 KV。
+- 保留原容差，严格单层差异另记。禁悄悄丢弃失败数组或用参考文本替代实际输出。
+- 分报生成输出数 / 生成墙钟时间及首 token 后 Decode。Setup/Verify、初始化、参考求值及诊断快照不计推理性能。
+- 新计时工具用同负载按关、开、关检查。公开 `--sdk-summary` 在内存汇总，
+  `--sdk-timing` 逐次记录调用，不宜用于常规吞吐结论。
+- 超时、状态未定、释放失败或新增内核故障不得判数值通过。信号恢复或文本正确不能清除恢复标记。
 
-## Exporters
+## 导出器
 
-Python exporters run on the host. Offline NBG compilation requires the vendor's device-free
-compiler rootfs. The resulting runtime package contains NBGs and source/SDK/port/budget manifests;
-compiler ONNX, generated C and logs remain outside the runtime package.
+Python 导出器在主机运行。离线 NBG 编译须使用厂商提供的编译器根文件系统，无需连接设备。
+运行包只含 NBG 与来源、SDK、端口、预算清单，编译用 ONNX、生成的 C 文件及日志留在包外。
 
-| Script | Output |
+| 脚本 | 输出 |
 |---|---|
-| `tools/deploy/export/opt/cli.py` | OPT packed weights and native index |
-| `tools/deploy/export/qwen3_5/cli.py` | Cached Qwen text weights, native index and capacity estimate |
-| `tools/deploy/export/opt/ffn.py` | Fused M1 FFN/final-normalization graphs and optional head/projections |
-| `tools/deploy/export/opt/projections.py` | QKV/output/head graphs with explicit public port permutations |
-| `tools/deploy/export/opt/model.py` | Decoder/full-model NBGs, fixed capacity and KV precision/update contracts |
-| `tools/deploy/export/qwen3_5/blocks.py` | DeltaNet or FFN blocks and combined source-bound packages |
+| `tools/deploy/export/opt/cli.py` | OPT 打包权重和原生索引 |
+| `tools/deploy/export/qwen3_5/cli.py` | Qwen 文本权重缓存、原生索引及容量估算 |
+| `tools/deploy/export/opt/ffn.py` | 融合的 M1 FFN/最终归一化图，可选头及投影 |
+| `tools/deploy/export/opt/projections.py` | 显式指定公开端口排列的 QKV、输出及头图 |
+| `tools/deploy/export/opt/model.py` | 解码器/整模 NBG、固定容量及 KV 精度和更新约定 |
+| `tools/deploy/export/qwen3_5/blocks.py` | DeltaNet 或 FFN 块与绑定来源的组合包 |
 
-For Qwen, export normalized DeltaNet mixers with `--outer-product multiply --fuse-input-norm`;
-`--joint-state-reads` selects the accepted combined FP32 state-read formulation. Export all FFNs
-with `--part feed-forward --all-layers --batch-tokens 1|8|16`, then combine with the matching mixer
-package using `--mixers-package` and `--package-output`. Width4 is available for isolated export
-contracts, not the formal SoC model entry. SoC batched FFN requires all24 layers at one common width.
-Each script validates its prerequisites; source weights, public ports and SDK identities must agree.
+Qwen 用 `blocks.py` 配
+`--part mixer --outer-product multiply --fuse-input-norm --joint-state-reads --all-layers`
+导出带归一化、联合读取 FP32 状态的 DeltaNet。保留 M1 包，另加 `--batch-tokens 8`
+生成独立的 18 层完整 M8 Prefill 包。24 个 FFN 用 `--part feed-forward --all-layers`，
+统一选 `--batch-tokens` 为 1、8 或 16。用 `--mixers-package` 及 `--package-output`
+与匹配的 M1 混合器合并。M4 仅支持独立导出。
+见[支持组合](../docs/getting-started.md#用-json-保存准备参数)。
 
-OPT's compiled prefill package shares M1 KV inputs and scratch outputs, committing each layer
-before reuse. `select`/`narrow-select` and FP16 KV have different port contracts; do not interchange
-packages or infer support from an exporter accepting an option. See status for accepted combinations.
+OPT 编译 Prefill 包复用 M1 KV 输入及临时输出，每层须先提交再复用。
+`select`/`narrow-select` 和 FP16 KV 的端口约定不同，禁止互换包或仅因导出器接受参数就判定支持。
+已验组合见状态文档。
 
-## Retired diagnostics
+## 已停用诊断
 
-Private-offset EP Verify interposition and the unhelpful shared-residual/publish-suppression layout
-are removed. Existing packages selecting that layout must use their original frozen runner/binary;
-current preparation rejects them. Shared FCL, norm fusion, batched FFN and FFN state commit remain.
-Experimental probes belong in ignored storage. Preserve their source identities, measurements and
-fault evidence, but do not add temporary modes to production commands.
+基于私有偏移的 EP Verify 拦截和独立 `shared-residual` 布局已停用。
+采用该布局的固定包须配原运行器及二进制。完整 M8 仍在内部共享残差缓冲，仅发布必要输出。
+见 [NP101 结论](../docs/np101-status.md#已停路径与接口限制)。
