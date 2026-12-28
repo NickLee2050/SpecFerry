@@ -219,6 +219,7 @@ fn published_ledger() {
   );
   let rows = report["rows"].as_array().unwrap();
   let short = rows.iter().find(|r| r["input"] == 64).unwrap();
+  assert_eq!(short["use"], "external-reference");
   assert!((short["ttft_x"].as_f64().unwrap() - 53.732).abs() < 0.001);
   assert!((short["decode_x"].as_f64().unwrap() - 7.784).abs() < 0.001);
   let long = rows.iter().find(|r| r["input"] == 896).unwrap();
@@ -301,7 +302,7 @@ const RESULTS_HEADER: &str = concat!(
 fn no_implicit_request_identity() {
   let d = Scratch::new("paired");
   let head = RESULTS_HEADER;
-  let row = "M\tB\tw4\t3\t64\t2\t2\teos\t1\tsingle\t1\t2\t1\t1\tS\t";
+  let row = "M\tSpecFerry\tw4\t3\t64\t2\t2\teos\t1\tsingle\t1\t2\t1\t1\tS\t";
   let args = [
     "analyze",
     "performance",
@@ -326,11 +327,24 @@ fn no_implicit_request_identity() {
     "ambiguous candidate"
   );
   d.write("pair.tsv", &format!("{head}{row}A\n{candidate}A\n"));
+  let missing = query(&file, &args, 0);
+  assert!(missing["rows"][0]["ttft_x"].is_null());
+  assert_eq!(missing["summary"]["matched"], 0);
+  let extra = concat!(
+    "compile_backend\texecution_backend\tquality\tnumerics\trelease\ttiming_valid\t",
+    "deployment\tpath\tplacement\tpolicy\twidth",
+  );
+  let proof = "specferry\tspecferry\tpassed\tpassed\tverified\ttrue\tbuild\tnative\t0\tgreedy\t1";
+  let head = format!("{}\t{extra}\n", head.trim_end());
+  d.write(
+    "pair.tsv",
+    &format!("{head}{row}A\t{proof}\n{candidate}A\t{proof}\n"),
+  );
   assert_eq!(query(&file, &args, 0)["rows"][0]["ttft_x"], 1.0);
   d.write(
     "pair.tsv",
     &format!(
-      "{head}{row}A\n{}A\n",
+      "{head}{row}A\t{proof}\n{}A\t{proof}\n",
       candidate.replace("single", "diagnostic")
     ),
   );
@@ -479,7 +493,14 @@ fn cross_platform_requires_same_request_and_timing() {
   ];
   d.write("device/measured.0.json", &np.to_string());
   let report = query(&d.0.join("runs.tsv"), &args, 0);
-  assert_eq!(report["rows"][0]["decode_x"], 0.5);
+  let same_request = &report["rows"][0];
+  assert_eq!(same_request["base_decode"], 1.);
+  assert_eq!(same_request["new_decode"], 0.5);
+  assert!(same_request["decode_x"].is_null());
+  assert!(same_request["reason"]
+    .as_str()
+    .unwrap()
+    .starts_with("unverified"));
   let mut changed = np;
   changed["timing"] = json!("replay");
   d.write("device/measured.0.json", &changed.to_string());

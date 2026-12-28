@@ -60,6 +60,26 @@ fn reason(a: &Value, b: &Value, axis: &str) -> Option<String> {
       return Some(format!("different {k}"));
     }
   }
+  for row in [a, b] {
+    if row["backend"] == "mixed" {
+      return Some("mixed backend: diagnostic only".into());
+    }
+    if row["qualified"] != true && row["external_reference"] != true {
+      return Some("unverified backend, timing, quality or release".into());
+    }
+  }
+  if a["qualified"] == true && b["qualified"] == true {
+    for key in ["policy", "placement", "width", "path"] {
+      if a[key].is_null() || b[key].is_null() {
+        return Some(format!("missing {key}"));
+      }
+      if a[key] != b[key] {
+        return Some(format!("different {key}"));
+      }
+    }
+  } else if a["source_type"] != "published" || b["source_type"] != "published" {
+    return Some("external reference requires reviewed independent measurements".into());
+  }
   None
 }
 
@@ -71,7 +91,13 @@ fn ratio(a: &Value, b: &Value, k: &str) -> Option<f64> {
 
 fn pair(a: &Value, b: &Value, issue: Option<String>) -> Value {
   let x = if a.is_null() { b } else { a };
+  let reference = a["external_reference"] == true || b["external_reference"] == true;
   let mut row = json!({
+    "source_type":x["source_type"],
+    "base_target": a["target"],
+    "new_target": b["target"],
+    "use":if issue.is_some() {"excluded"} else if reference {"external-reference"}
+      else {"comparison"},
     "model": x["model"],
     "input": x["input"],
     "baseline": a,
@@ -93,6 +119,9 @@ fn pair(a: &Value, b: &Value, issue: Option<String>) -> Value {
     "decode_x": null,
     "output_x": null
   });
+  if a.is_null() || b.is_null() || a["target"] == b["target"] {
+    row["target"] = x["target"].clone();
+  }
   if issue.is_none() {
     row["ttft_x"] = json!(ratio(a, b, "ttft_s"));
     row["decode_x"] = json!(ratio(b, a, "decode_tok_s"));
@@ -119,6 +148,10 @@ pub fn compare(location: &Path, args: &Comparison) -> Query<Report> {
       .partition(|r| accept(r, axis, Some(base)))
   };
   let mut report = Report::new(&[
+    "source_type",
+    "base_target",
+    "new_target",
+    "use",
     "model",
     "input",
     "base_backend",
@@ -135,6 +168,7 @@ pub fn compare(location: &Path, args: &Comparison) -> Query<Report> {
     "base_decode",
     "new_decode",
     "decode_x",
+    "output_x",
     "reason",
   ]);
   report.errors = data.errors;
@@ -199,6 +233,10 @@ pub fn compare(location: &Path, args: &Comparison) -> Query<Report> {
     }
   }
   report.rows.sort_by_key(|row| !row["reason"].is_null());
-  report.summary = json!({"axis":axis,"baseline":base,"candidate":candidate,"matched":matched});
+  report.summary = json!({"axis":axis,"baseline":base,"candidate":candidate,"matched":matched,
+    "comparisons":report.rows.iter().filter(|row|row["use"]=="comparison").count(),
+    "external_references":report.rows.iter().filter(|row|row["use"]=="external-reference").count(),
+    "ttft_x":"baseline / candidate (s)", "decode_x":"candidate / baseline (tok/s)",
+    "output_x":"candidate / baseline (tok/s)"});
   Ok(report)
 }
