@@ -1,4 +1,4 @@
-use super::{environment::Environment, error, identifier, registry::Catalog};
+use super::{environment::Environment, error, identifier, registry::Catalog, requests::Workloads};
 use crate::{
   common::{Query, Report},
   scheduler::{self, Jobs, Queues},
@@ -26,8 +26,8 @@ pub enum Manage {
   },
   /// List, fetch, stage or verify a package without opening devices.
   Artifacts(Artifacts),
-  /// Show registered inputs and request policies.
-  Workloads(Selection),
+  /// Show registered workloads or check a batch of token IDs before starting a device.
+  Workloads(Workloads),
   /// Inspect, pause or resume queues and dispatch eligible work.
   Queues(Queues),
   /// Inspect job evidence or change pending order.
@@ -147,10 +147,7 @@ impl Manage {
         }
         db.list("models", selection.name.as_deref(), &targets)
       }
-      Self::Workloads(s) => {
-        let db = Catalog::load(root)?;
-        db.list("workloads", s.name.as_deref(), &db.targets(&s.targets)?)
-      }
+      Self::Workloads(s) => s.run(root),
       Self::Artifacts(a) => a.run(root),
     }
   }
