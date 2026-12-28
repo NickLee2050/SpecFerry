@@ -9,7 +9,7 @@ target_include_directories(np101_data PUBLIC framework)
 target_link_libraries(np101_data PUBLIC OpenSSL::Crypto Threads::Threads)
 target_compile_options(np101_data PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(specferry_diagnostics framework/devices/np101/api/diagnostics.cpp)
+add_library(specferry_diagnostics framework/inference/sdk_timing.cpp)
 target_compile_features(specferry_diagnostics PUBLIC cxx_std_17)
 target_include_directories(specferry_diagnostics PUBLIC framework)
 target_compile_options(specferry_diagnostics PRIVATE -Wall -Wextra -Wpedantic)

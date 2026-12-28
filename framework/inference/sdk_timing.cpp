@@ -1,4 +1,4 @@
-#include "devices/np101/api/diagnostics.hpp"
+#include "inference/sdk_timing.hpp"
 
 #include <cstdlib>
 #include <exception>
@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace specferry::np101 {
+namespace specferry::inference {
 namespace {
 double unix_seconds() {
   return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -181,4 +181,4 @@ SdkTimer::~SdkTimer() noexcept {
     owner_->output_.setstate(std::ios::badbit);
   }
 }
-} // namespace specferry::np101
+} // namespace specferry::inference
