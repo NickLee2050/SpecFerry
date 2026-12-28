@@ -1,16 +1,12 @@
 //! Offline measurements use the same records as the NP101 validators. Input observations
 //! for planning must already have passed deployment, correctness and tracing checks.
-use crate::common::{child, is_measurement_file, Platform, Query, Report};
+use crate::common::{child, is_measurement_file, Query, Report};
 use clap::Args;
 use serde_json::{json, Value};
 use specferry_inference::metrics::{decode_rate, forecast};
 use std::path::Path;
 
-pub(super) fn records(location: &Path, platform: Option<Platform>) -> Query<Vec<Value>> {
-  let tag = platform.map(|p| match p {
-    Platform::Rk1828 => "rk1828",
-    Platform::Np101 => "np101",
-  });
+pub(super) fn records(location: &Path) -> Query<Vec<Value>> {
   let mut paths = vec![];
   if location.is_dir() {
     for entry in location.read_dir().map_err(|e| e.to_string())? {
@@ -49,10 +45,7 @@ pub(super) fn records(location: &Path, platform: Option<Platform>) -> Query<Vec<
       if !item.is_object() {
         return Err(format!("Expected a measurement in {}", path.display()));
       }
-      if tag
-        .zip(item["platform"].as_str())
-        .is_some_and(|(a, b)| a != b)
-        || item["passed"] == false
+      if item["passed"] == false
         || item["warmup"] == true
         || item["kind"] == "warmup"
         || item["traced"] == true
@@ -137,7 +130,7 @@ pub(super) fn summarize(runs: &[Value]) -> Query<Report> {
 }
 
 #[derive(Args)]
-pub(super) struct Budget {
+pub struct Budget {
   /// Exact deployment key, including backend, model, precision, capacity and settings.
   #[arg(long)]
   deployment: String,

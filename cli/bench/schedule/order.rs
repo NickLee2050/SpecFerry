@@ -6,18 +6,12 @@ use specferry_inference::Result;
 use std::{
   fs::{File, OpenOptions},
   io::{ErrorKind, Seek},
-  os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+  os::unix::fs::OpenOptionsExt,
   path::Path,
 };
 
 // Keep the lifetime lock separate from the short request/dispatch critical section.
-fn lock(file: &File, flags: i32) -> std::io::Result<()> {
-  if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } == 0 {
-    Ok(())
-  } else {
-    Err(std::io::Error::last_os_error())
-  }
-}
+use crate::common::storage::exclusive as lock;
 
 fn state(root: &Path, writable: bool) -> Result<File> {
   let file = OpenOptions::new()

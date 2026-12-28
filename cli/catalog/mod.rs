@@ -1,29 +1,21 @@
 //! Read-only archive discovery. Directory names identify sources, never measurements.
 pub(crate) mod records;
-use crate::common::{child, repository, Options, Platform, Query, Report, NP_RUNS, RK_RUNS};
+use crate::common::{child, repository, Platform, Query, Report, NP_RUNS, RK_RUNS};
 use crate::platform::{np101, rk1828, LEDGER};
-use clap::{Args, Subcommand};
+use clap::Args;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
 pub struct Experiments {
-  #[command(subcommand)]
-  action: Action,
-}
-#[derive(Subcommand)]
-enum Action {
-  /// Inspect known layouts without opening measurement payloads.
-  List,
-  /// Show evidence for a listed source, relative to the same location.
-  Show { id: String },
+  /// Exact source ID or relative directory within --location.
+  #[arg(long, conflicts_with = "search")]
+  name: Option<String>,
   /// Match a source ID or recorded task name.
-  Search { term: String },
+  #[arg(long)]
+  search: Option<String>,
 }
-
-#[derive(Args)]
-pub struct Context {}
 
 struct Entry {
   id: String,
@@ -65,7 +57,7 @@ fn layout(dir: &Path) -> Option<&'static str> {
   None
 }
 
-fn scan(root: &Path, opts: &Options) -> Query<Vec<Entry>> {
+fn scan(root: &Path) -> Query<Vec<Entry>> {
   let mut entries = vec![];
   if !root.is_dir() {
     return Err("Select an archive or experiment directory".into());
@@ -109,12 +101,9 @@ fn scan(root: &Path, opts: &Options) -> Query<Vec<Entry>> {
       let platform = match kind {
         "np101" => Some(Platform::Np101),
         "unparsed" if base.ends_with("runs") => Some(Platform::Np101),
-        "unparsed" if !base.ends_with("rk1828") => opts.platform,
+        "unparsed" if !base.ends_with("rk1828") => None,
         _ => Some(Platform::Rk1828),
       };
-      if opts.platform.is_some() && opts.platform != platform {
-        continue;
-      }
       let prefix = match platform {
         Some(Platform::Np101) => "np101",
         Some(Platform::Rk1828) => "rk1828",
@@ -158,37 +147,35 @@ fn list_row(e: &Entry) -> Value {
   })
 }
 
-pub fn experiments(location: &Path, opts: &Options, args: &Experiments) -> Query<Report> {
-  let mut entries = scan(location, opts)?;
-  let mut report = Report::new(match args.action {
-    Action::List => &["id", "layout", "hold"],
-    _ => &[
+pub fn experiments(location: &Path, args: &Experiments) -> Query<Report> {
+  let mut entries = scan(location)?;
+  let list = args.name.is_none() && args.search.is_none();
+  let mut report = Report::new(if list {
+    &["id", "layout", "hold"]
+  } else {
+    &[
       "id", "tag", "state", "index", "repeat", "variant", "input", "output", "ttft_s",
-    ],
+    ]
   });
-  let term = match &args.action {
-    Action::List => None,
-    Action::Show { id } => {
-      entries.retain(|e| {
-        e.id == *id
-          || e
-            .dir
-            .strip_prefix(location)
-            .is_ok_and(|p| p == Path::new(id))
-      });
-      if entries.len() != 1 {
-        return Err("Use a unique ID from experiments list at this location".into());
-      }
-      None
+  if let Some(id) = &args.name {
+    entries.retain(|e| {
+      e.id == *id
+        || e
+          .dir
+          .strip_prefix(location)
+          .is_ok_and(|p| p == Path::new(id))
+    });
+    if entries.len() != 1 {
+      return Err("Use a unique ID from analyze runs at this location".into());
     }
-    Action::Search { term } => Some(term.to_lowercase()),
-  };
+  }
+  let term = args.search.as_ref().map(|t| t.to_lowercase());
   let mut aliases = 0;
   for entry in &entries {
     let matches = term
       .as_ref()
       .is_none_or(|t| entry.id.to_lowercase().contains(t));
-    if matches!(&args.action, Action::List) || entry.kind == "unparsed" {
+    if list || entry.kind == "unparsed" {
       if matches {
         report.rows.push(list_row(entry));
       }
@@ -224,21 +211,19 @@ pub fn experiments(location: &Path, opts: &Options, args: &Experiments) -> Query
   Ok(report)
 }
 
-pub fn context(location: &Path, opts: &Options, _args: &Context) -> Query<Report> {
-  let entries = scan(location, opts)?;
+pub fn context(location: &Path) -> Query<Report> {
+  let entries = scan(location)?;
   let mut report = Report::new(&["id", "layout", "hold", "last_event", "state"]);
   let mut scopes = BTreeMap::new();
   let branch = if repository(location) {
-    if opts.platform != Some(Platform::Np101) {
-      let mut ledger = Report::new(&[]);
-      if let Ok(file) = child(location, LEDGER) {
-        rk1828::ledger::load(&file, &mut ledger)?;
-        report.errors.extend(ledger.errors);
-        for row in ledger.rows {
-          *scopes
-            .entry(row["scope"].as_str().unwrap_or("unknown").to_owned())
-            .or_insert(0) += 1;
-        }
+    let mut ledger = Report::new(&[]);
+    if let Ok(file) = child(location, LEDGER) {
+      rk1828::ledger::load(&file, &mut ledger)?;
+      report.errors.extend(ledger.errors);
+      for row in ledger.rows {
+        *scopes
+          .entry(row["scope"].as_str().unwrap_or("unknown").to_owned())
+          .or_insert(0) += 1;
       }
     }
     child(location, ".git/HEAD")
@@ -287,7 +272,7 @@ pub fn context(location: &Path, opts: &Options, _args: &Context) -> Query<Report
     "sources": entries.len(),
     "unparsed": entries.len() - report.rows.len(),
     "published_scopes": scopes,
-    "next": "specferry experiments show <id> --location <same-location>"
+    "next": "specferry analyze runs --name <id> --location <same-location>"
   });
   Ok(report)
 }
@@ -301,14 +286,11 @@ mod tests {
       .parent()
       .unwrap()
       .join("tests/fixtures/specferry");
-    let opts = Options::default();
     let report = experiments(
       &path,
-      &opts,
       &Experiments {
-        action: Action::Search {
-          term: "np101:".into(),
-        },
+        name: None,
+        search: Some("np101:".into()),
       },
     )
     .unwrap();
@@ -342,9 +324,9 @@ mod tests {
     let search = |path: &Path| {
       experiments(
         path,
-        &Options::default(),
         &Experiments {
-          action: Action::Search { term: "x".into() },
+          name: None,
+          search: Some("x".into()),
         },
       )
       .unwrap()
@@ -378,11 +360,9 @@ mod tests {
     let query = || {
       experiments(
         &root,
-        &Options::default(),
         &Experiments {
-          action: Action::Show {
-            id: "rk1828:job".into(),
-          },
+          search: None,
+          name: Some("rk1828:job".into()),
         },
       )
       .unwrap()

@@ -1,5 +1,4 @@
 use crate::common::{Query, Report};
-use clap::{Args, Subcommand};
 use serde_json::json;
 use std::{
   fs,
@@ -7,33 +6,30 @@ use std::{
   process::Command,
 };
 
-#[derive(Args)]
-pub struct Remote {
-  #[command(subcommand)]
-  action: Action,
-  /// Show transport arguments without contacting a host.
-  #[arg(long, global = true)]
-  dry_run: bool,
-}
-
-#[derive(Subcommand)]
-enum Action {
-  /// Inspect compiler host free space and tools.
-  Doctor,
-  /// Execute a trusted model export script on the compiler host.
+pub(crate) enum Action {
+  Inspect,
   Compile {
     name: String,
     script: PathBuf,
-    #[arg(long)]
-    scratch_mib: std::num::NonZeroU64,
-    #[arg(long)]
-    package_mib: std::num::NonZeroU64,
+    scratch_mib: u64,
+    package_mib: u64,
+    memory_mib: u64,
   },
-  /// Download a persistent package and verify before publication.
-  Fetch { name: String, output: PathBuf },
+  Fetch {
+    name: String,
+    output: PathBuf,
+  },
 }
 
-const HOST: &str = "fpga03";
+pub(crate) fn fetch(root: &Path, name: &str, output: &Path) -> Query<Report> {
+  Action::Fetch {
+    name: name.to_owned(),
+    output: output.to_owned(),
+  }
+  .run(root)
+}
+
+pub(crate) const HOST: &str = "fpga03";
 
 // sha256sum -c alone silently accepts compiler scratch files absent from the manifest.
 const VERIFY: &str = r#"
@@ -61,24 +57,56 @@ base="$HOME/models/SpecFerry"
 mkdir -p "$base/packages" "$base/jobs"
 dest="$base/packages/$1"
 test ! -e "$dest" && test ! -L "$dest" || exit 1
-scratch=$(mktemp -d /tmp/specferry-export-XXXXXXXX)
+root=/tmp
+if [[ ${4:-} == home ]]; then root="$base/work"; mkdir -p "$root"; fi
+scratch=$(mktemp -d "$root/specferry-export-XXXXXXXX")
 evidence=$(mktemp -d "$base/jobs/$1-XXXXXXXX")
 echo "Evidence $evidence"
 echo "$scratch" >"$evidence/scratch"
 exec 2>"$evidence/error.log"
-trap 'echo $? >"$evidence/status"' EXIT
+reserve="$base/jobs/reservations"
+mkdir -p "$reserve"
+exec 9>"$reserve/lock"
+flock 9
+claim="$reserve/${evidence##*/}.claim"
+finish() {
+  code=$?
+  echo "$code" >"$evidence/status"
+  if [[ -f $claim ]]; then flock 9; unlink "$claim"; fi
+}
+trap finish EXIT
+tmp_need=$2
+home_need=$3
+if [[ $4 == home ]]; then home_need=$(($2+$3)); tmp_need=0; fi
+mem_need=$6
+slots=1
+defer() { echo "SpecFerry admission deferred: $1"; exit 75; }
+for other in "$reserve"/*.claim; do
+  [[ -f $other ]] || continue
+  read -r t h m <"$other"
+  slots=$((slots+1))
+  tmp_need=$((tmp_need+t))
+  home_need=$((home_need+h))
+  mem_need=$((mem_need+m))
+done
+processors=$(getconf _NPROCESSORS_ONLN)
+(( slots <= processors )) || defer cpu
+awk -v need="$mem_need" '/MemAvailable:/ {found=1; ok=$2 >= need*1024} END{exit !(found&&ok)}' \
+  /proc/meminfo || defer memory
 df -Pm "$scratch" "$base" >"$evidence/space"
-check(){ df -Pm "$1" | awk -v need="$2" 'NR==2 { exit $4 < need }'; }
+check(){ df -Pm "$1" | awk -v need="$2" 'NR==2 { exit $4 < need }' || defer storage; }
 if [[ $(stat -c %d "$scratch") == $(stat -c %d "$base") ]]; then
-  check "$base" "$(($2+$3))"
+  check "$base" "$((tmp_need+home_need))"
 else
-  check "$scratch" "$2"
-  check "$base" "$3"
+  check /tmp "$tmp_need"
+  check "$base" "$home_need"
 fi
+if [[ $4 == home ]]; then echo "0 $(($2+$3)) $6"; else echo "$2 $3 $6"; fi >"$claim"
+flock -u 9
 cat >"$evidence/job.sh"
 cd "$scratch"
 export SPECFERRY_MODELS="$base/sources"
-bash -eu -o pipefail "$evidence/job.sh" >"$evidence/build.log"
+bash -eu -o pipefail "$evidence/job.sh" 9>&- >"$evidence/build.log"
 test -s package/SHA256SUMS
 test ! -L package
 staged=$(mktemp -d "$base/packages/.$1-XXXXXXXX")
@@ -88,6 +116,17 @@ verify_package "$staged"
 mv -Tn "$staged" "$dest"
 test ! -e "$staged"
 echo "$dest"
+if [[ $5 == disposable ]]; then
+  cd "$evidence"
+  test -d "$scratch" && test ! -L "$scratch"
+  [[ $scratch == "$root"/specferry-export-???????? ]]
+  if find -P "$scratch" -xdev -depth -delete; then
+    echo "Scratch released"
+  else
+    echo "Scratch cleanup failed: $scratch" > cleanup-error
+    exit 1
+  fi
+fi
 "#;
 
 fn check_name(name: &str) -> Query<()> {
@@ -108,15 +147,53 @@ fn ssh() -> Command {
   cmd
 }
 
-impl Remote {
+/// An exit record belongs to the remote shell and does not prove local publication.
+pub(crate) fn inspect_attempt(key: &str) -> Query<Report> {
+  check_name(key)?;
+  let script = r#"set -eu
+cd "$HOME/models/SpecFerry/jobs"
+for dir in "$1"-????????; do
+  [[ -d "$dir" && ! -L "$dir" ]] || continue
+  status=unknown
+  if [[ -s "$dir/status" ]]; then read -r status <"$dir/status"; fi
+  bytes=0
+  if [[ -f "$dir/build.log" ]]; then bytes=$(stat -c %s "$dir/build.log"); fi
+  printf '%s\t%s\t%s\n' "$dir" "$status" "$bytes"
+done"#;
+  let quoted = shlex::try_quote(script).map_err(|e| e.to_string())?;
+  let out = ssh()
+    .arg(format!("bash -c {quoted} -- {key}"))
+    .output()
+    .map_err(|e| e.to_string())?;
+  if !out.status.success() {
+    return Err(format!(
+      "Remote lookup failed: {}",
+      String::from_utf8_lossy(&out.stderr)
+    ));
+  }
+  let mut report = Report::new(&["evidence", "exit", "log_bytes"]);
+  report.summary = json!({"host":HOST,"key":key,"scope":"remote evidence only"});
+  for line in String::from_utf8_lossy(&out.stdout).lines() {
+    let fields: Vec<_> = line.split('\t').collect();
+    let [dir, status, bytes] = fields.as_slice() else {
+      return Err("Invalid remote status".into());
+    };
+    report.rows.push(json!({"evidence":dir,"exit":status,
+      "log_bytes":bytes.parse::<u64>().map_err(|e|e.to_string())?}));
+  }
+  if report.rows.is_empty() {
+    report
+      .warnings
+      .push("No attempt record. Verify the remote host before retrying".into());
+  }
+  Ok(report)
+}
+
+impl Action {
   pub fn run(&self, root: &Path) -> Query<Report> {
     let mut report = Report::new(&["command", "output"]);
-    report.summary = json!({"host":HOST,"preview":self.dry_run});
+    report.summary = json!({"host":HOST,"preview":false});
     let run = |cmd: &mut Command| -> Query<String> {
-      let command = format!("{cmd:?}");
-      if self.dry_run {
-        return Ok(command);
-      }
       let output = cmd.output().map_err(|e| e.to_string())?;
       let text = String::from_utf8_lossy(&output.stdout);
       if !output.status.success() {
@@ -129,28 +206,55 @@ impl Remote {
       }
       Ok(text.trim().to_owned())
     };
-    let (action, output) = match &self.action {
-      Action::Doctor => (
+    let (action, output) = match self {
+      Action::Inspect => (
         "doctor",
-        run(ssh().arg("df -Ph /tmp \"$HOME\" && command -v rsync && command -v sha256sum"))?,
+        run(ssh().arg(concat!(
+          "df -Ph /tmp \"$HOME\" && getconf _NPROCESSORS_ONLN && ",
+          "grep ^MemAvailable: /proc/meminfo && command -v rsync && command -v sha256sum"
+        )))?,
       ),
       Action::Compile {
         name,
         script,
         scratch_mib,
         package_mib,
+        memory_mib,
       } => {
         check_name(name)?;
+        if [scratch_mib, package_mib, memory_mib]
+          .iter()
+          .any(|v| **v == 0 || **v > u32::MAX as u64)
+        {
+          return Err("Resource values must be positive 32-bit MiB counts".into());
+        }
         let script = fs::File::open(script).map_err(|e| e.to_string())?;
         let mut cmd = ssh();
         let script_body = format!("{VERIFY}{COMPILE}");
         let command = shlex::try_quote(&script_body).map_err(|e| e.to_string())?;
         cmd
           .arg(format!(
-            "bash -c {command} -- {name} {scratch_mib} {package_mib}"
+            "bash -c {command} -- {name} {scratch_mib} {package_mib} tmp \
+             disposable {memory_mib}"
           ))
           .stdin(script);
-        ("compile", run(&mut cmd)?)
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if output.status.code() == Some(75)
+          && text
+            .lines()
+            .any(|s| s.starts_with("SpecFerry admission deferred: "))
+        {
+          report.summary["deferred"] = json!(true);
+          report.errors.push(text.trim().to_owned());
+        } else if !output.status.success() {
+          return Err(format!(
+            "ssh: {}\n{text}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+          ));
+        }
+        ("compile", text.trim().to_owned())
       }
       Action::Fetch { name, output } => {
         check_name(name)?;
@@ -173,9 +277,7 @@ impl Remote {
           ])
           .arg(&source)
           .arg(&staging);
-        let mut verify = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-        verify.args(["deploy", "stage"]).arg(&staging).arg(output);
-        if !self.dry_run {
+        {
           let (parent, cache) = (
             output
               .parent()
@@ -217,10 +319,9 @@ impl Remote {
             }
           }
         }
-        (
-          "fetch",
-          format!("{}\n{}", run(&mut sync)?, run(&mut verify)?),
-        )
+        let result = run(&mut sync)?;
+        crate::deploy::stage(&staging, output).map_err(|e| e.to_string())?;
+        ("fetch", result)
       }
     };
     report.rows.push(json!({"command":action,"output":output}));
@@ -256,5 +357,35 @@ fn remote_publication_rejects_unlisted_compiler_output() -> std::io::Result<()> 
   assert!(clean.status.success(), "{clean:?}");
   assert!(!extra.status.success());
   assert!(String::from_utf8_lossy(&extra.stderr).contains("differ from SHA256SUMS"));
+  Ok(())
+}
+
+#[test]
+fn resource_rejection_does_not_enter_the_compiler() -> std::io::Result<()> {
+  let dir = std::env::temp_dir().join(format!("sf-reservation-{}", std::process::id()));
+  fs::create_dir(&dir)?;
+  // Use the temporary test home for both filesystems and request more memory than available.
+  let result = Command::new("bash")
+    .env("HOME", &dir)
+    .args([
+      "-c",
+      &format!("{VERIFY}{COMPILE}"),
+      "--",
+      "mock",
+      "2",
+      "1",
+      "home",
+      "disposable",
+      "4294967295",
+    ])
+    .output()?;
+  let jobs = dir.join("models/SpecFerry/jobs");
+  let compiled = fs::read_dir(jobs)?
+    .flatten()
+    .any(|e| e.path().join("job.sh").exists());
+  fs::remove_dir_all(&dir)?;
+  assert_eq!(result.status.code(), Some(75), "{result:?}");
+  assert!(String::from_utf8_lossy(&result.stdout).contains("admission deferred: memory"));
+  assert!(!compiled);
   Ok(())
 }

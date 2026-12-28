@@ -17,7 +17,7 @@
       "label": "SpecFerry: build CLI",
       "type": "process",
       "command": "specferry",
-      "args": ["build", "--cli"],
+      "args": ["compile", "program", "--name", "cli", "--target", "native"],
       "group": "build",
       "problemMatcher": []
     },
@@ -25,7 +25,7 @@
       "label": "SpecFerry: test host",
       "type": "process",
       "command": "specferry",
-      "args": ["test"],
+      "args": ["manage", "workspace", "--test"],
       "group": "test",
       "problemMatcher": []
     }

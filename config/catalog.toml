@@ -1,0 +1,88 @@
+# Portable definitions. Site-specific paths, supervisors and deployed artifacts stay local.
+[targets.native]
+adapter = "host"
+description = "Local host tools and CPU controls"
+[targets.rk1828]
+adapter = "rk1828"
+description = "RK1828 PCIe accelerators"
+backends = ["specferry", "llm-session"]
+[targets.np101-ep]
+adapter = "np101-ep"
+description = "NP101 PCIe endpoint"
+backends = ["specferry"]
+[targets.np101-soc]
+adapter = "np101-soc"
+description = "NP101 RISC-V SoC"
+backends = ["specferry"]
+
+[models.qwen4-9b-a3b]
+family = "qwen4"
+variant = "moe"
+layers = 40
+components = ["attention", "deltanet", "moe", "ple"]
+aliases = ["qwen4-9b"]
+
+[models."qwen3.5-0.8b"]
+family = "qwen3.5"
+variant = "dense"
+layers = 24
+components = ["attention", "deltanet", "ffn"]
+aliases = ["qwen35-0.8b"]
+
+[models."qwen3.5-9b"]
+family = "qwen3.5"
+variant = "dense"
+layers = 32
+components = ["attention", "deltanet", "ffn"]
+aliases = ["qwen35-9b"]
+
+[models.gemma4-e4b]
+family = "gemma4"
+variant = "dense"
+layers = 42
+components = ["attention", "ffn", "ple"]
+
+[models.gemma4-12b]
+family = "gemma4"
+variant = "dense"
+layers = 48
+components = ["attention", "ffn"]
+
+[models.gemma4-14b-a4b]
+family = "gemma4"
+variant = "moe"
+layers = 30
+components = ["attention", "moe", "ffn"]
+
+[models.opt-350m]
+family = "opt"
+variant = "dense"
+retired-targets = ["rk1828"]
+[models.gemma4-8b-a4b]
+family = "gemma4"
+variant = "moe"
+status = "retired"
+[models.qwen4-5b-dense]
+family = "qwen4"
+variant = "dense"
+status = "retired"
+[models."qwen3.5-9b-a2.6b"]
+family = "qwen3.5"
+variant = "moe"
+status = "retired"
+
+[operators.gemm]
+description = "General matrix multiplication"
+[operators.softmax]
+description = "Normalize values along a tensor axis"
+[operators.gather]
+description = "Select tensor slices by index"
+[operators.topk]
+description = "Select the highest scoring values and their indices"
+[programs.runtime]
+[programs.cli]
+[programs.compiler-smoke]
+
+[workloads.dinner-96]
+tokens = 96
+description = "Dinner invitation. Supply tokenizer-specific request IDs locally."

@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Args)]
-pub(super) struct Merge {
+pub struct Merge {
   #[arg(long)]
   ledger: Option<PathBuf>,
   /// Reviewed alias and queue directory. Repeat in selection order.

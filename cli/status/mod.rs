@@ -1,8 +1,8 @@
-use crate::common::{Options, Platform, Query, Report};
+use crate::common::{Platform, Query, Report};
 use crate::platform::{np101, rk1828, source};
 use std::path::Path;
-pub fn status(location: &Path, opts: &Options) -> Query<Report> {
-  let (kind, path) = source(location, opts, false)?;
+pub fn status(location: &Path) -> Query<Report> {
+  let (kind, path) = source(location, false)?;
   let mut report = Report::new(match kind {
     Platform::Rk1828 => &["record", "kind", "state", "time", "exit"],
     Platform::Np101 => &["record", "state", "time", "reason"],

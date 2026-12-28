@@ -1,4 +1,5 @@
 use clap::{CommandFactory, Parser};
+use specferry::workflow::Manage;
 use specferry::{Cli, Command};
 use std::process::ExitCode;
 
@@ -7,27 +8,32 @@ fn main() -> ExitCode {
     return specferry::discovery::print_page(specferry::discovery::homepage());
   }
   let mut cli = Cli::parse();
-  if let Command::Env(args) = &cli.command {
-    if args.shell {
-      let root = specferry::common::locate(cli.options.location.as_deref());
-      return match root.and_then(|root| args.exports(&root)) {
-        Ok(exports) => specferry::discovery::print_page(exports),
-        Err(e) => {
-          eprintln!("error: {e}");
-          ExitCode::FAILURE
-        }
-      };
+  let page = |result: Result<String, String>| match result {
+    Ok(text) => specferry::discovery::print_page(text),
+    Err(e) => {
+      eprintln!("error: {e}");
+      ExitCode::FAILURE
     }
-  }
-  if let Command::List(args) = &cli.command {
-    // Compact discovery must not hide commands beyond the default ten-row query limit.
+  };
+  if let Command::Help(help) = &cli.command {
+    if let Some(text) = help.manual() {
+      return page(Ok(text));
+    }
+    if !cli.options.json && !cli.options.compact {
+      return page(help.text(cli.options.location.as_deref()));
+    }
     cli.options.limit.get_or_insert(std::num::NonZeroUsize::MAX);
-    if let Some(text) = args.manual() {
-      return specferry::discovery::print_page(text);
+  }
+  if let Command::Manage(Manage::Env(env)) = &cli.command {
+    if env.shell {
+      return page(
+        specferry::common::locate(cli.options.location.as_deref())
+          .and_then(|root| env.exports(&root)),
+      );
     }
   }
-  if let Command::Compare(args) = &cli.command {
-    if let Err(msg) = args.axis() {
+  if let Command::Analyze(args) = &cli.command {
+    if let Err(msg) = args.validate_arguments() {
       Cli::command()
         .error(clap::error::ErrorKind::InvalidValue, msg)
         .exit();
@@ -47,22 +53,16 @@ fn main() -> ExitCode {
     eprintln!("error: {msg}");
   }
   let opts = &cli.options;
-  let brief = !opts.json && !opts.verbose && !opts.compact && opts.limit.is_none();
-  if brief && report.errors.is_empty() {
-    let target = report.summary["target"].as_str().unwrap_or_default();
-    let completed = report.summary["preview"] == false;
-    match &cli.command {
-      Command::Exec(_) => return ExitCode::SUCCESS,
-      Command::Build(_) if completed => {
-        return specferry::discovery::print_page(format!("Built {target}.\n"));
-      }
-      Command::Test(_) if completed => {
-        return specferry::discovery::print_page(format!("Tests passed for {target}.\n"));
-      }
-      _ => {}
-    }
+  if matches!(&cli.command, Command::Manage(Manage::Env(e)) if e.exec) && report.errors.is_empty() {
+    return ExitCode::SUCCESS;
   }
-  if let Err(e) = report.write(&cli.options, std::io::stdout().lock()) {
+  let output = std::io::stdout().lock();
+  let written = if matches!(&cli.command,Command::Analyze(a) if a.markdown() && !opts.json) {
+    report.markdown(opts, output)
+  } else {
+    report.write(opts, output)
+  };
+  if let Err(e) = written {
     if e.kind() != std::io::ErrorKind::BrokenPipe {
       eprintln!("error: {e}");
       return ExitCode::FAILURE;

@@ -33,6 +33,37 @@ fn field(value: &Value) -> String {
 }
 
 impl Report {
+  pub fn markdown(&self, opts: &Options, mut out: impl Write) -> io::Result<()> {
+    let line = |cells: Vec<String>| format!("| {} |", cells.join(" | "));
+    if self.columns.is_empty() || self.rows.is_empty() {
+      return writeln!(out, "`{}`", self.summary);
+    }
+    writeln!(
+      out,
+      "{}",
+      line(self.columns.iter().map(|s| s.to_string()).collect())
+    )?;
+    writeln!(out, "{}", line(vec!["---".into(); self.columns.len()]))?;
+    for row in self
+      .rows
+      .iter()
+      .take(opts.limit.map_or(usize::MAX, |v| v.get()))
+    {
+      writeln!(
+        out,
+        "{}",
+        line(
+          self
+            .columns
+            .iter()
+            .map(|k| field(&row[k]).replace('|', "\\|"))
+            .collect()
+        )
+      )?;
+    }
+    Ok(())
+  }
+
   pub fn new(columns: &'static [&'static str]) -> Self {
     Self {
       summary: json!({}),

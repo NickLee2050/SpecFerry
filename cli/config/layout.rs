@@ -12,6 +12,11 @@ fn recognized(parent: &str, name: &str, kind: fs::FileType) -> bool {
       kind.is_dir() || name == "compile_commands.json" && (kind.is_file() || kind.is_symlink())
     }
     ".cache/work" => kind.is_dir() && matches!(name, "plans" | "handoffs" | "archive"),
+    ".cache/specferry/scheduler" => match name {
+      "events" => kind.is_dir(),
+      "state.json" | "writer.lock" | "controller.lock" | "build.lock" => kind.is_file(),
+      _ => false,
+    },
     ".cache" => {
       kind.is_dir()
         && matches!(
@@ -34,12 +39,20 @@ fn recognized(parent: &str, name: &str, kind: fs::FileType) -> bool {
   }
 }
 
-pub(super) fn inspect(root: &Path) -> Query<Report> {
+pub(crate) fn inspect(root: &Path) -> Query<Report> {
   if !repository(root) {
     return Err("Select a SpecFerry checkout with --location".into());
   }
   let mut report = Report::new(&["path", "reason"]);
-  for parent in ["build", ".cache", ".cache/work"] {
+  for parent in [
+    "build",
+    ".cache",
+    ".cache/work",
+    ".cache/specferry/scheduler",
+  ] {
+    if parent == ".cache/specferry/scheduler" && root.join(".cache/specferry").is_symlink() {
+      return Err("Refusing to inspect a linked scheduler parent".into());
+    }
     let dir = root.join(parent);
     match dir.symlink_metadata() {
       Err(e) if e.kind() == ErrorKind::NotFound => continue,
