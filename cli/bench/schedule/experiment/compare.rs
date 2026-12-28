@@ -50,6 +50,7 @@ pub(super) fn read_arm(root: &Path, arm: Arm, legacy: bool) -> Result<Value> {
     return Err("Expected two identical 64-token inputs".into());
   }
   let rows = [(1, "A"), (2, "B")].map(|(ordinal, tag)| Request {
+    replay_case: None,
     ordinal,
     screen: false,
     tag: tag.into(),

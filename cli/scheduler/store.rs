@@ -4,7 +4,7 @@ use crate::common::storage::{atomic, lock};
 use crate::common::{output_dir, repository, Query};
 use crate::workflow::error;
 use std::{
-  fs::File,
+  fs,
   path::{Path, PathBuf},
 };
 
@@ -13,9 +13,17 @@ pub const DIR: &str = ".cache/specferry/scheduler";
 fn event(base: &Path, revision: u64) -> PathBuf {
   base.join(format!("events/{revision:020}.jsonl"))
 }
+pub(super) fn updated(root: &Path, previous: u64) -> Query<bool> {
+  event(&root.join(DIR), previous + 1)
+    .try_exists()
+    .map_err(error)
+}
+
 fn load(path: &Path) -> Query<State> {
-  let file = File::open(path).map_err(error)?;
-  let state: State = serde_json::from_reader(file).map_err(error)?;
+  // Queue snapshots embed the submitted compiler scripts. Parsing an
+  // unbuffered File performs a system call per byte on the board.
+  let bytes = fs::read(path).map_err(error)?;
+  let state: State = serde_json::from_slice(&bytes).map_err(error)?;
   if state.schema != 1 {
     return Err("Unsupported scheduler schema".into());
   }

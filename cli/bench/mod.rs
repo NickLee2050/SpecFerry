@@ -1,4 +1,5 @@
 //! Offline analysis and bounded scheduling through an explicit board supervisor.
+pub(crate) mod decision;
 mod impact;
 mod merge;
 mod metrics;
@@ -7,7 +8,8 @@ mod schedule;
 pub(crate) use schedule::experiment::legacy_trim;
 pub use schedule::experiment::work;
 pub(crate) use schedule::order::{edit, next_job};
-pub(crate) use schedule::{binding, preview, supervised};
+pub(crate) use schedule::prefill::expert as measure_expert;
+pub(crate) use schedule::{binding, input_files, preview, supervised};
 
 use crate::common::{Query, Report};
 use clap::Subcommand;
@@ -22,7 +24,7 @@ pub enum Bench {
   Operator(crate::workflow::Request),
   /// Benchmark a registered program.
   Program(crate::workflow::Request),
-  /// Group requests from a TSV for a synchronous board supervisor.
+  /// Group requests from a TSV or a bounded TOML plan for a synchronous board supervisor.
   Requests(schedule::Schedule),
   /// Preview or run a supervised implementation comparison.
   Parity(schedule::experiment::Run),

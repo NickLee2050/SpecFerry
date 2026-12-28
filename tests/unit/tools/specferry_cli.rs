@@ -71,6 +71,82 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn jobs_across_queues_are_read_only_and_count_matches_before_limits() {
+  let tree = Scratch::new("job-sources");
+  tree.write("CMakeLists.txt", "");
+  tree.write("tools/benchmark/fixture", "");
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  run(
+    &[
+      "bench",
+      "operator",
+      "--name",
+      "gemm",
+      "--target",
+      "native",
+      "--enqueue",
+      "--job-name",
+      "trial",
+    ],
+    0,
+  );
+  let plan = ".cache/rk1828/test";
+  tree.write(&format!("{plan}/evidence/plan"), "trial\nother\n");
+  tree.write(&format!("{plan}/evidence/trial.failed"), "invalid input");
+  let version = run(
+    &["manage", "queues", "--name", "live", "--observe", plan],
+    0,
+  )["summary"]["version"]
+    .clone();
+  let jobs = |args: &[&str], code| run(&[&["manage", "jobs"][..], args].concat(), code);
+  let result = jobs(&["--in-queue", "live,bench,live", "--name", "trial"], 0);
+  assert_eq!(result["summary"]["counts"], json!({"pending":1,"failed":1}));
+  assert_eq!(result["rows"][0]["queue"], "live");
+  assert_eq!(result["rows"][0]["queue_owner"], "external");
+  assert_eq!(result["rows"][1]["queue_owner"], "workflow");
+  assert_eq!(result["rows"][0]["release_confirmed"], false);
+  assert!(result["rows"][1]["release_confirmed"].is_null());
+  let totals = jobs(
+    &[
+      "--all-queues",
+      "--state",
+      "pending",
+      "--summary",
+      "--limit",
+      "1",
+    ],
+    0,
+  );
+  assert_eq!(totals["summary"]["matched"], 2);
+  assert_eq!(totals["omitted"], 1);
+  assert_eq!(totals["rows"][0]["pending"], 1);
+  for key in ["live", "bench", "live,bench"] {
+    let empty = jobs(
+      &[
+        "--in-queue",
+        key,
+        "--running",
+        "--fields",
+        "queue,job,state,release_confirmed",
+      ],
+      0,
+    );
+    assert_eq!(empty["total"], 0);
+  }
+  let partial = jobs(&["--in-queue", "missing,live", "--failed"], 1);
+  assert_eq!(partial["incomplete"], true);
+  assert_eq!(partial["total"], 1);
+  jobs(
+    &["--in-queue", "live,bench", "--name", "trial", "--cancel"],
+    1,
+  );
+  jobs(&["--all-queues", "--name", "trial", "--cancel"], 1);
+  let pending = jobs(&["--name", "trial"], 0);
+  assert_eq!(pending["summary"]["version"], version);
+  assert_eq!(pending["rows"][0]["state"], "pending");
+}
+
+#[test]
 fn shell_settings_are_optional_and_quote_local_paths() {
   let tree = Scratch::new("shell");
   tree.write("CMakeLists.txt", "");
@@ -184,13 +260,17 @@ fn cli_usage_and_discovery() {
   assert!(output.status.success());
   let value: Value = serde_json::from_slice(&output.stdout).unwrap();
   assert_eq!(value["total"], 0);
-  assert!(query(
+  let unknown_model = query(
     &root(),
     &["analyze", "performance", "--model", "missing"],
-    1
-  )
-  .is_null());
-  assert!(query(&root().join("unknown"), &["analyze", "performance"], 1).is_null());
+    1,
+  );
+  let unknown_path = query(&root().join("unknown"), &["analyze", "performance"], 1);
+  for error in [unknown_model, unknown_path] {
+    assert_eq!(error["incomplete"], true);
+    assert_eq!(error["summary"]["exit_code"], 1);
+    assert!(error["messages"]["errors"][0].is_string());
+  }
 }
 
 #[test]
@@ -517,7 +597,12 @@ fn repository_requires_explicit_queue_when_ambiguous() {
     d.write(&format!(".cache/rk1828/{q}/control/jobs"), "a build\n");
     d.write(&format!(".cache/rk1828/{q}/evidence/tasks.tsv"), "");
   }
-  assert!(query(&d.0, &["manage", "jobs", "--status"], 1).is_null());
+  let error = query(&d.0, &["manage", "jobs", "--status"], 1);
+  assert_eq!(error["incomplete"], true);
+  assert!(error["messages"]["errors"][0]
+    .as_str()
+    .unwrap()
+    .contains("Select one source"));
   assert_eq!(
     query(
       &d.0.join(".cache/rk1828/one"),
@@ -679,6 +764,18 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
     .is_file());
   assert!(dir.join("bad/control/halt").is_file());
   assert!(!dir.join("bad/results/grouped-0005/accepted.json").exists());
+  let stats = query(&dir.join("good"), &["analyze", "performance"], 0);
+  let totals = &stats["summary"];
+  assert_eq!(totals["loads"], 5);
+  assert_eq!(totals["requests"], 7);
+  assert_eq!(totals["by_arm"]["independent"]["loads"], 3);
+  assert_eq!(totals["by_arm"]["grouped"]["loads"], 1);
+  assert_eq!(totals["by_arm"]["seed"]["loads"], 1);
+  assert_eq!(totals["by_arm"]["grouped"]["setup_s"], 1.);
+  assert!(totals["elapsed_s"].as_f64().unwrap() > 0.);
+  assert!(totals["turnaround_ratio"].as_f64().unwrap() > 0.);
+  let partial = query(&dir.join("bad"), &["analyze", "performance"], 0);
+  assert!(partial["summary"]["turnaround_ratio"].is_null());
   let logs = query(
     &dir.join("bad"),
     &["manage", "jobs", "--log", "--name", "grouped-0005"],
@@ -742,6 +839,47 @@ fn deployment_is_complete_and_never_overwrites() {
   query(&dir.0, &verify, 0);
   std::os::unix::fs::symlink(&src, soc.join("alias")).unwrap();
   query(&dir.0, &verify, 1);
+}
+
+#[test]
+fn tensor_snapshots_check_names_signed_zero_and_late_failures() {
+  let dir = Scratch::new("snapshots");
+  let left = dir.0.join("left");
+  let right = dir.0.join("right");
+  for path in [&left, &right] {
+    fs::create_dir(path).unwrap();
+    fs::write(path.join("kv.f16"), vec![0u8; 65536]).unwrap();
+    fs::write(path.join("state.f32"), 1f32.to_le_bytes()).unwrap();
+  }
+  let compare = |options: &[&str], code| {
+    let mut args = vec![
+      "analyze",
+      "output",
+      "--snapshots",
+      "--reference",
+      left.to_str().unwrap(),
+      "--actual",
+      right.to_str().unwrap(),
+    ];
+    args.extend_from_slice(options);
+    query(&dir.0, &args, code)
+  };
+  assert_eq!(
+    compare(&["--bitwise"], 0)["summary"]["identical_tensors"],
+    2
+  );
+  let mut zeros = vec![0u8; 65536];
+  zeros[1] = 128;
+  fs::write(right.join("kv.f16"), zeros).unwrap();
+  fs::write(right.join("state.f32"), 2f32.to_le_bytes()).unwrap();
+  let diff = compare(&["--atol", "0.01", "--limit", "1"], 1);
+  assert_eq!(diff["summary"]["first_difference"], "kv.f16");
+  assert_eq!(diff["summary"]["first_failed_tensor"], "state.f32");
+  assert_eq!(diff["summary"]["failed_elements"], 1);
+  assert_eq!(diff["omitted"], 1);
+  assert_eq!(compare(&["--bitwise"], 1)["summary"]["failed_elements"], 2);
+  fs::write(right.join("extra.f16"), [0, 0]).unwrap();
+  compare(&["--check"], 1);
 }
 
 #[test]
@@ -823,3 +961,6 @@ fn discover_offline_without_checkout() {
 
 #[path = "specferry_workflow.rs"]
 mod workflow;
+
+#[path = "specferry_evidence.rs"]
+mod evidence;

@@ -19,7 +19,8 @@ pub struct Merge {
   #[arg(long)]
   ledger: Option<PathBuf>,
   /// Reviewed alias and queue directory. Repeat in selection order.
-  #[arg(long, num_args = 2, action = clap::ArgAction::Append, value_names = ["ALIAS", "DIR"])]
+  #[arg(long="in-queue",visible_alias="queue",num_args=2,
+    action=clap::ArgAction::Append,value_names=["ALIAS","DIR"])]
   queue: Vec<String>,
   #[arg(long, num_args = 1.., required = true)]
   fixtures: Vec<PathBuf>,

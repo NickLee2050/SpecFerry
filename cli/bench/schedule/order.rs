@@ -42,9 +42,18 @@ fn write(mut file: File, data: Value) -> Result<()> {
 }
 
 pub(super) struct Dispatch<'a> {
-  _live: File,
+  live: File,
   root: &'a Path,
   pending: Vec<(usize, &'a str, &'a str)>,
+}
+
+impl Drop for Dispatch<'_> {
+  fn drop(&mut self) {
+    use std::os::fd::AsRawFd;
+    // A child between fork and exec can keep a copy of the descriptor alive.
+    // Release the controller lock immediately even if that child has not exec'd yet.
+    unsafe { libc::flock(self.live.as_raw_fd(), libc::LOCK_UN) };
+  }
 }
 
 impl<'a> Dispatch<'a> {
@@ -56,7 +65,7 @@ impl<'a> Dispatch<'a> {
       .map(|(i, (name, kind))| (i, name, kind))
       .collect();
     let dispatch = Self {
-      _live: live,
+      live,
       root,
       pending,
     };
@@ -171,8 +180,10 @@ fn only_pending_peers_can_move() -> Result<()> {
   assert_eq!(next_job(&root)?.as_deref(), Some("last"));
   assert_eq!(dispatch.claim()?, 2);
   assert_eq!(dispatch.claim()?, 1);
+  let inherited = dispatch.live.try_clone()?;
   drop(dispatch);
   assert!(edit(&root, Some("repeat")).is_err());
+  drop(inherited);
   std::fs::remove_dir_all(root)?;
   Ok(())
 }

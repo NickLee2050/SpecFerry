@@ -47,7 +47,10 @@ pub enum Command {
   /// Browse topics, commands, examples or a command path offline.
   Help(discovery::Help),
   #[command(name = "__dispatch", hide = true)]
-  Dispatch,
+  Dispatch {
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    compile_slots: Option<u8>,
+  },
   #[command(name = "__parity-worker", hide = true)]
   ParityWorker {
     #[arg(num_args = 5)]
@@ -58,18 +61,31 @@ pub enum Command {
 impl Cli {
   pub fn query(&self) -> Query<Report> {
     let opts = &self.options;
+    if !opts.fields.is_empty() {
+      let allowed = match &self.command {
+        Command::Analyze(_) => true,
+        Command::Manage(workflow::Manage::Queues(q)) => q.read_only(),
+        Command::Manage(workflow::Manage::Jobs(j)) => j.read_only(),
+        Command::Manage(workflow::Manage::Artifacts(a)) => a.is_listing(),
+        _ => false,
+      };
+      if !allowed {
+        return Err("--fields requires analyze or a read-only queues/jobs/artifacts query".into());
+      }
+    }
     let path = || locate(opts.location.as_deref());
     match &self.command {
       Command::Compile(a) => a.run(&path()?),
       Command::Analyze(a) => a.run(&path()?),
       Command::Manage(a) => a.run(&path()?, opts),
       Command::Help(a) => a.report(opts.location.as_deref()),
-      Command::Dispatch => scheduler::dispatch(&path()?),
+      Command::Dispatch { compile_slots } => scheduler::dispatch(&path()?, *compile_slots),
       Command::ParityWorker { paths } => {
         bench::work(paths.clone()).map_err(|e| e.to_string())?;
         Ok(Report::new(&[]))
       }
       Command::Bench(a) => a.run(&path()?),
-    }
+    }?
+    .select(&opts.fields)
   }
 }

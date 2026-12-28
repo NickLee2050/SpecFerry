@@ -21,7 +21,19 @@ pub enum Compile {
   /// Compile an isolated operator with a trusted exporter.
   Operator(Request),
   /// Build the runtime, CLI or a compiler smoke test.
+  #[command(mut_args = program_help)]
   Program(Request),
+}
+
+fn program_help(arg: clap::Arg) -> clap::Arg {
+  match arg.get_id().as_str() {
+    "name" => arg.help("Program name from the catalog"),
+    "devices" | "backend" | "precision" | "layers" | "component" | "tokens_per_pass"
+    | "shape_mode" | "context_capacity" | "cores" | "workload" | "mode" | "enable_profiling"
+    | "artifact" | "build_tag" | "from_job" | "output_name" | "script" | "memory_mib"
+    | "scratch_mib" | "package_mib" => arg.hide(true),
+    _ => arg,
+  }
 }
 impl Compile {
   pub fn run(&self, root: &Path) -> Query<Report> {
@@ -72,7 +84,7 @@ pub struct Settings {
   pub enable_profiling: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Request {
   /// Catalog name. Optional when a unique artifact supplies it.
   #[arg(long)]
@@ -155,6 +167,8 @@ pub(crate) enum Executor {
     profile: String,
     supervisor: PathBuf,
     requests: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Value>,
     deployment: String,
     files: Vec<PathBuf>,
     signatures: Vec<Option<FileIdentity>>,
@@ -264,6 +278,54 @@ impl Request {
     let db = Catalog::load(root)?;
     let queue = self.queue.as_deref().unwrap_or(action);
     identifier(queue)?;
+    let tasks = self.prepare(root, &db, kind, action)?;
+    scheduler::submit(
+      root,
+      tasks,
+      scheduler::Submission {
+        queue,
+        name: self.job_name.as_deref(),
+        position: self.position.map(|n| n.get()),
+        preview: self.dry_run,
+        background: self.background,
+        enqueue: self.enqueue,
+        request: self.request_id.as_deref(),
+      },
+    )
+  }
+
+  /// Use the same defaults, immutable settings and executor checks as bench.
+  /// Inspecting a deployment never reads or reserves a queue position.
+  pub(super) fn preview_deployment(
+    root: &Path,
+    db: &Catalog,
+    id: &str,
+    workload: Option<&str>,
+  ) -> Query<Task> {
+    let row = &db.0["artifacts"][id];
+    let target = row["target"].as_str().ok_or("Missing deployment target")?;
+    db.check("artifacts", id, target)?;
+    let kind = row["kind"].as_str().unwrap_or("models");
+    if !matches!(kind, "models" | "operators" | "programs") {
+      return Err(format!("Unknown artifact kind: {kind}"));
+    }
+    let request = Self {
+      options: Settings {
+        targets: vec![target.into()],
+        workload: workload.map(String::from),
+        ..Default::default()
+      },
+      artifact: Some(id.into()),
+      dry_run: true,
+      ..Default::default()
+    };
+    request
+      .prepare(root, db, kind, "bench")?
+      .pop()
+      .ok_or_else(|| "No benchmark plan for this deployment".into())
+  }
+
+  fn prepare(&self, root: &Path, db: &Catalog, kind: &str, action: &str) -> Query<Vec<Task>> {
     for s in self
       .tag
       .iter()
@@ -452,6 +514,13 @@ impl Request {
         let mut tags = self.tag.clone();
         let mut artifact = None;
         if let Some((id, meta)) = matching.get(i) {
+          // An old hybrid artifact may still carry the final stage's backend.
+          // Reject a requested pure backend before inheriting that catalog label.
+          if action == "bench" && s.backend.is_some() && super::binding::mixed_profile(meta) {
+            return Err(format!(
+              "{id}: hybrid deployment cannot satisfy a pure backend"
+            ));
+          }
           artifact = Some(id.clone());
           tags.extend(strings(&meta["tags"])?);
           let mut values = serde_json::to_value(&selected).map_err(error)?;
@@ -500,7 +569,7 @@ impl Request {
           if !inputs.is_empty() && artifact.is_none() {
             task.blocked = Some("No corresponding artifact for this target".into());
           } else {
-            match task.bind(root, &db, self) {
+            match task.bind(root, db, self) {
               Ok(binding) => task.executor = binding,
               Err(e) => task.blocked = Some(e),
             }
@@ -509,18 +578,6 @@ impl Request {
         }
       }
     }
-    scheduler::submit(
-      root,
-      tasks,
-      scheduler::Submission {
-        queue,
-        name: self.job_name.as_deref(),
-        position: self.position.map(|n| n.get()),
-        preview: self.dry_run,
-        background: self.background,
-        enqueue: self.enqueue,
-        request: self.request_id.as_deref(),
-      },
-    )
+    Ok(tasks)
   }
 }

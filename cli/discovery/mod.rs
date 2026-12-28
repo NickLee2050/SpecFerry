@@ -108,8 +108,13 @@ impl Help {
           _ if topic == "profiles" => {
             let b = crate::bench::binding(&name)?;
             let description = format!(
-              "RK1828 {} {} C{} {}",
-              b.model, b.precision, b.capacity, b.description
+              "RK1828 {} {} {}{} {}{}",
+              b.model,
+              b.precision,
+              if b.replay { "M" } else { "C" },
+              b.capacity,
+              b.description,
+              if b.independent { " (independent)" } else { "" }
             );
             report
               .rows
@@ -149,7 +154,7 @@ impl Help {
         ("", "compile") | ("compile", _) => "local or remote build",
         ("", "manage") | ("manage", "env" | "queues" | "jobs" | "artifacts") => "action dependent",
         ("manage", "workspace" | "models") | ("", "analyze") => "action dependent",
-        ("analyze", "ledger") => "writes",
+        ("analyze", "ledger") | ("manage", "reports") => "writes",
         _ => "local read",
       };
       report.rows.push(json!({"name":name,"access":access,
@@ -204,6 +209,7 @@ fn page(width: usize) -> String {
         ("help commands", "Browse commands"),
         ("manage env --show", "Local environment"),
         ("manage models", "Inspect catalog"),
+        ("manage artifacts --deployed", "Check deployments offline"),
       ][..],
     ),
     (
@@ -227,6 +233,10 @@ fn page(width: usize) -> String {
       "Inspect a run   Replace <dir> with the printed run path",
       &[
         ("manage queues", "Inspect queues"),
+        (
+          "manage jobs --all-queues --failed --summary",
+          "Failures by queue",
+        ),
         ("manage jobs --location <dir>", "Inspect job evidence"),
         (
           "analyze performance --location <dir>",

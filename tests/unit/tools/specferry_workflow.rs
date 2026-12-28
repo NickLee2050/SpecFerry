@@ -191,9 +191,53 @@ fn durable_dispatch_with_dependencies_and_replay() {
   assert_eq!(jobs["rows"][2]["state"], "done");
   let perf = run(&["analyze", "performance", "--job", "independent"], 0);
   assert_eq!(perf["summary"]["scope"], "cpu-control");
+  let file = std::path::Path::new(jobs["rows"][2]["location"].as_str().unwrap())
+    .join("independent.experiment.json");
+  let native = query(&file, &["analyze", "performance"], 0);
+  assert_eq!(native["rows"][0]["wall_s"], perf["summary"]["wall_s"]);
+  assert_eq!(native["rows"][0]["numerics"], "passed");
   run(&["analyze", "compilation", "--job", "independent"], 1);
   run(&["manage", "jobs", "--name", "independent", "--log"], 0);
   run(&["manage", "jobs", "--name", "independent", "--cancel"], 1);
+}
+
+#[test]
+fn recover_ready_consumers_once_without_starting_a_worker() {
+  let tree = workspace("workflow-repair");
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  let recover = ["manage", "queues", "--name", "test", "--recover"];
+  for (job, deps) in [("first", vec![]), ("second", vec!["--depends-on", "first"])] {
+    let mut args = vec![
+      "bench",
+      "operator",
+      "--name",
+      "gemm",
+      "--target",
+      "native",
+      "--enqueue",
+      "--in-queue",
+      "test",
+      "--job-name",
+      job,
+    ];
+    args.extend(deps);
+    run(&args, 0);
+  }
+  let retired = ".specferry/retired.toml";
+  tree.write(retired, "entries=['targets/native']\n");
+  let start = ["manage", "queues", "--run", "--compile-slots", "2"];
+  run(&start, 0);
+  assert_eq!(run(&recover, 0)["summary"]["recovered"], json!([]));
+  tree.write(retired, "entries=[]\n");
+  run(&["manage", "jobs", "--name", "first", "--retry"], 0);
+  run(&start, 0);
+  assert_eq!(run(&recover, 0)["rows"][0]["order"], json!(["second"]));
+  assert_eq!(run(&recover, 0)["summary"]["recovered"], json!([]));
+  run(&start, 0);
+  let jobs = run(&["manage", "jobs"], 0);
+  assert_eq!(jobs["rows"][0]["attempt"], 2);
+  assert_eq!(jobs["rows"][1]["attempt"], 1);
+  assert_eq!(jobs["rows"][1]["state"], "done");
 }
 
 #[test]
@@ -230,11 +274,9 @@ fn archived_partial_run_keeps_distinct_evidence() {
     3.
   );
 }
-#[test]
-fn supervised_queue_separates_bad_values_from_release_failures() {
-  use std::os::unix::fs::PermissionsExt;
-  let tree = workspace("workflow-monitor");
-  tree.write(".specferry/local.toml", "[supervisors]\nfixture='mock'\n");
+
+fn deployment_fixture(name: &str) -> Scratch {
+  let tree = workspace(name);
   tree.write(
     ".specferry/catalog.toml",
     r#"
@@ -249,6 +291,15 @@ backend = "specferry"
 precision = "w6a16"
 context-capacity = 512
 devices = ["a","b","c","d"]
+[artifacts.ep]
+target = "np101-ep"
+name = "opt-350m"
+deployment = "local"
+[artifacts.ep.settings]
+backend = "specferry"
+[artifacts.unstaged]
+target = "np101-soc"
+name = "opt-350m"
 [workloads.case]
 requests = "inputs.tsv"
 "#,
@@ -257,6 +308,76 @@ requests = "inputs.tsv"
     "inputs.tsv",
     "tag\tkind\tcap\tseconds\tids\nx\trequest\t2\t10\t1\n",
   );
+  tree
+}
+
+#[test]
+fn deployed_artifacts_use_bench_checks_without_a_queue() {
+  let tree = deployment_fixture("deployment-preview");
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  let mut args = vec!["manage", "artifacts", "--deployed"];
+  let all = run(&args, 0);
+  assert_eq!(all["total"], 2);
+  assert_eq!(all["summary"]["blocked"], 2);
+  let ep = run(
+    &[
+      "manage",
+      "artifacts",
+      "--deployed",
+      "--target",
+      "np101-ep",
+      "--fields",
+      "target,loads",
+    ],
+    0,
+  );
+  assert_eq!(ep["rows"], json!([{"target":"np101-ep","loads":null}]));
+  args.extend(["--target", "rk1828", "--of-model", "qwen4-9b"]);
+  assert!(run(&args, 0)["rows"][0]["reason"]
+    .as_str()
+    .unwrap()
+    .contains("supervisors"));
+  tree.write(
+    ".specferry/local.toml",
+    "[supervisors]\nfixture='/bin/false'\n",
+  );
+  let missing = run(&args, 0);
+  assert_eq!(missing["total"], 1);
+  assert!(missing["rows"][0]["reason"]
+    .as_str()
+    .unwrap()
+    .contains("positions.tsv"));
+  tree.write("positions.tsv", "0");
+  assert_eq!(run(&args, 0)["rows"][0]["reason"], "Select --workload");
+  args.extend(["--workload", "case"]);
+  let eligible = run(&args, 0);
+  let preview = run(
+    &[
+      "bench",
+      "model",
+      "--artifact",
+      "fixture",
+      "--workload",
+      "case",
+      "--dry-run",
+    ],
+    0,
+  );
+  assert_eq!(eligible["summary"]["eligible"], 1);
+  assert_eq!(eligible["summary"]["verified_now"], false);
+  for field in ["state", "loads", "requests", "devices", "context_capacity"] {
+    assert_eq!(eligible["rows"][0][field], preview["rows"][0][field]);
+  }
+  args.extend(["--verify", "fixture"]);
+  run(&args, 1);
+  assert!(!tree.0.join(".cache").exists());
+}
+
+#[test]
+fn supervised_queue_separates_bad_values_from_release_failures() {
+  use std::os::unix::fs::PermissionsExt;
+  let tree = deployment_fixture("workflow-monitor");
+  tree.write(".specferry/local.toml", "[supervisors]\nfixture='mock'\n");
   let supervisor = concat!(
     include_str!("../../fixtures/specferry/schedule/supervisor.sh"),
     r#"
@@ -264,25 +385,8 @@ case "$(cat "$4")" in
   3) exit 0 ;;
   2) echo all-zero > numerical-invalid ;;
 esac
-for run in nodes measured; do
-  dir=monitor/results/$run
-  mkdir -p "$dir/pre"
-  (
-    cd "$dir"
-    echo 0 > status
-    echo yes > pass
-    echo yes > released
-    for phase in before release delayed; do echo 0 > cma-$phase; done
-    for device in 0 1 2 3; do
-      echo 'Chip Health: OK' >> health
-      echo 'Free DDR Capacity(MB): 5083.70' >> memory
-      echo "Device ID: $device" >> pcie_err
-      awk 'BEGIN{for(i=0;i<28;i++) print "counter: 0"}' >> pcie_err
-    done
-    cp memory pre/memory
-  )
-done
-"#
+"#,
+    include_str!("../../fixtures/specferry/schedule/monitor.sh")
   );
   tree.write("mock", supervisor);
   fs::set_permissions(tree.0.join("mock"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -382,4 +486,612 @@ fn concurrent_submission_and_retirement_preserve_history() {
   assert_eq!(query(&tree.0, &select, 0)["rows"][0]["status"], "retired");
   query(&tree.0, &[&select[..], &["--restore"]].concat(), 0);
   assert_eq!(query(&tree.0, &select, 0)["rows"][0]["status"], "active");
+}
+
+#[test]
+fn observed_queue_counts_only_its_plan_and_never_dispatches() {
+  let tree = workspace("observed");
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  let base = ".cache/rk1828/sample";
+  let write = |key: &str, data: &str| tree.write(&format!("{base}/{key}"), data);
+  write("evidence/plan", "good\nbad\nchain\n");
+  write("evidence/started", "1");
+  write("evidence/board.log", "2026-01-01T10:10:10 after-good\n");
+  for name in ["good", "after-good"] {
+    for flag in ["release", "pass", "status"] {
+      write(&format!("qualify/results/{name}/{flag}"), "0\n");
+    }
+  }
+  write("qualify/results/good/stdout.log", "ok\n");
+  write("evidence/good.metrics", "prefix_ms=1 decode15_ms=2");
+  write("evidence/after-good.metrics", "");
+  write("evidence/bad.failed", "did not fit");
+  let submit = ["manage", "queues", "--name", "live", "--observe", base];
+  let registered = run(&submit, 0);
+  assert_eq!(registered["rows"][0]["progress"], "2/3");
+  assert_eq!(registered["rows"][0]["failed"], 1);
+  assert_eq!(registered["rows"][0]["next"], "chain");
+  write("evidence/plan", "good\nbad\nafter-good\nchain\n");
+  let progress = run(&["manage", "queues", "--name", "live"], 0);
+  let row = &progress["rows"][0];
+  assert_eq!(row["progress"], "3/4");
+  assert_eq!(row["done"], 1);
+  assert_eq!(row["no_report"], 1);
+  assert_eq!(row["running"].as_array().unwrap().len(), 0);
+  let released = run(
+    &[
+      "manage",
+      "jobs",
+      "--in-queue",
+      "live",
+      "--name",
+      "after-good",
+    ],
+    0,
+  );
+  assert_eq!(released["rows"][0]["state"], "released");
+  write(
+    "qualify/results/after-good/stdout.log",
+    "request=1 schedule=pipeline rows=128\n\
+     stage_layer=0 position=0 valid=128 begin_us=0 end_us=10\n\
+     stage_layer=8 position=0 valid=128 begin_us=10 end_us=20\n\
+     stage_layer=16 position=0 valid=128 begin_us=20 end_us=30\n\
+     stage_layer=24 position=0 valid=128 begin_us=30 end_us=40\n",
+  );
+  let trace = run(
+    &[
+      "analyze",
+      "performance",
+      "--view",
+      "breakdown",
+      "--in-queue",
+      "live",
+      "--tag",
+      "after-good",
+    ],
+    0,
+  );
+  assert_eq!(trace["rows"][0]["span_us"], 40);
+  assert_eq!(trace["summary"]["job"], "after-good");
+  // A raw trace is never a substitute for a completed measurement report.
+  assert_eq!(
+    run(&["manage", "queues", "--name", "live"], 0)["rows"][0]["no_report"],
+    1
+  );
+  write("evidence/plan", "good\nbad\nchain\n");
+  assert_eq!(
+    run(&submit, 0)["summary"]["version"],
+    registered["summary"]["version"]
+  );
+  run(&["manage", "queues", "--name", "live", "--pause"], 1);
+  run(
+    &[
+      "bench",
+      "operator",
+      "--name",
+      "gemm",
+      "--target",
+      "native",
+      "--in-queue",
+      "live",
+    ],
+    1,
+  );
+  assert_eq!(
+    run(&["manage", "jobs", "--in-queue", "live", "--failed"], 0)["rows"][0]["job"],
+    "bad"
+  );
+  assert_eq!(
+    run(
+      &["manage", "jobs", "--queue", "live", "--name", "good", "--log"],
+      0
+    )["total"],
+    1
+  );
+  write(
+    "evidence/chain.generation.json",
+    r#"{"input":96,"output":2,"ids":[1,2],
+    "first_mismatch_zero_based":1,"matching":1,"ttft":1.0,"wall":1.25,"ratios":{"ttft":2}}"#,
+  );
+  let performance = run(&["analyze", "performance", "--in-queue", "live"], 0);
+  assert_eq!(performance["rows"][0]["post_first_tok_s"], 4.);
+  assert!(performance["rows"][0]["ratios"].is_null());
+  write(
+    "evidence/chain.generation.json",
+    r#"{"tag":"chain","input":96,"cap":2,"output":2,"ids":[1,2],"stop":"max_new_tokens",
+    "first_mismatch_zero_based":-1,"matching":2,"expected":[1,2],"ttft_s":1.0,"wall_s":1.25}"#,
+  );
+  let scoped = ["analyze", "performance", "--in-queue", "live", "--input"];
+  let selected = run(&[&scoped[..], &["96"]].concat(), 0);
+  assert_eq!(selected["rows"][0]["cap"], 2);
+  assert_eq!(selected["rows"][0]["status"], "unverified");
+  assert_eq!(run(&[&scoped[..], &["64"]].concat(), 0)["total"], 0);
+  write(
+    "evidence/chain.generation.json",
+    r#"{"input":96,"output":2,"ids":[1,2],"expected":[2,2],
+    "first_mismatch_zero_based":-1,"matching":2,"ttft_s":1.0,"wall_s":1.25}"#,
+  );
+  run(&[&scoped[..], &["96"]].concat(), 1);
+  write("qualify/halt", "fault");
+  let held = run(&["manage", "queues", "--name", "live"], 0);
+  assert_eq!(held["rows"][0]["state"], "safety-stop");
+  assert!(held["rows"][0]["next"].is_null());
+  let observed = ["manage", "jobs", "--in-queue", "live", "--name", "chain"];
+  let stdout = "qualify/results/chain/stdout.log";
+  write("qualify/results/chain/halt", "");
+  write("qualify/results/chain/status", "143");
+  write("control/stop", "Unload stalled\n");
+  write("evidence/plan", "good\nbad\nchain\nanswer\n");
+  let queue = ["manage", "jobs", "--in-queue", "live"];
+  let held = run(&queue, 0);
+  assert_eq!(held["rows"][3]["state"], "blocked");
+  assert_eq!(held["summary"]["blocked_jobs"], json!(["answer"]));
+  assert_eq!(held["summary"]["pending"], 0);
+  assert_eq!(held["summary"]["failed"], 2);
+  assert_eq!(held["summary"]["progress"], "3/4");
+  let latest = run(&[&queue[..], &["--latest"]].concat(), 0);
+  assert_eq!(latest["rows"][0]["job"], "chain");
+  let line = "release_start stage=tail\ndestroy_mem_us=0 rc=0\n";
+  write(stdout, line);
+  let stopped = run(&observed, 0);
+  let reason = stopped["rows"][0]["reason"].as_str().unwrap();
+  assert!(reason.contains("exit 143") && reason.contains("Unload stalled"));
+  assert!(reason.contains("tail has no context destroy result"));
+  assert_eq!(stopped["rows"][0]["release"], false);
+  write(stdout, &format!("{line}release_end stage=tail\n"));
+  let done = run(&observed, 0);
+  assert!(!done["rows"][0]["reason"]
+    .as_str()
+    .unwrap()
+    .contains("no context"));
+  write(stdout, "Usage: tool\nEnd of help\n");
+  let rejected = run(&observed, 0);
+  assert!(rejected["rows"][0]["reason"]
+    .as_str()
+    .unwrap()
+    .contains("printed usage"));
+}
+
+#[test]
+fn observed_snapshot_release_is_separate_from_acceptance_and_controls() {
+  let tree = workspace("snapshot-release");
+  let base = ".cache/rk1828/snapshots";
+  let write = |key: &str, data: &str| tree.write(&format!("{base}/{key}"), data);
+  let mark = |job: &str, key: &str| write(&format!("qualify/results/{job}/{key}"), "0\n");
+  let show = || query(&tree.0, &["manage", "queues", "--name", "external"], 0);
+  write("control/begin", "controller");
+  write("evidence/controller.log", "nodes released\n");
+  write("evidence/started", "1");
+  write("evidence/plan", "initial\nexpanded\n");
+  mark("initial", "start");
+  query(
+    &tree.0,
+    &["manage", "queues", "--name", "external", "--observe", base],
+    0,
+  );
+  assert_eq!(show()["rows"][0]["running"], json!(["initial"]));
+  for name in ["initial", "expanded"] {
+    for key in ["start", "status", "pass", "release", "released"] {
+      mark(name, key);
+    }
+  }
+  mark("final-check", "start");
+  let checking = show();
+  assert_eq!(checking["rows"][0]["control"], "final-check");
+  assert_eq!(checking["rows"][0]["state"], "in-progress");
+  assert_eq!(checking["rows"][0]["progress"], "2/2");
+  for key in ["status", "pass", "release"] {
+    mark("final-check", key);
+  }
+  write("evidence/finished", "1");
+  assert_eq!(show()["rows"][0]["state"], "unverified");
+  write("evidence/released", "1");
+  let complete = show();
+  let row = &complete["rows"][0];
+  assert_eq!(row["owner"], "external");
+  assert_eq!(row["read_only"], true);
+  assert_eq!(row["state"], "released-unverified");
+  assert_eq!(row["done"], 0);
+  assert_eq!(row["no_report"], 2);
+  assert_eq!(row["release"], "recorded");
+  assert_eq!(row["eta_basis"], "finished");
+  let queue = ["manage", "queues", "--name", "external", "--fields"];
+  let selected = query(&tree.0, &[&queue[..], &["state,release"]].concat(), 0);
+  assert_eq!(
+    selected["rows"][0],
+    json!({"state":"released-unverified","release":"recorded"})
+  );
+  let invalid = query(&tree.0, &[&queue[..], &["bad"]].concat(), 1);
+  assert!(invalid["messages"]["errors"][0]
+    .as_str()
+    .unwrap()
+    .contains("state"));
+  write("qualify/results/expanded/stdout.log", "diagnostics\n");
+  assert_eq!(show()["rows"][0]["diagnostic_logs"], 1);
+  write("qualify/results/expanded/released", "");
+  assert_eq!(show()["rows"][0]["state"], "unverified");
+  assert_eq!(show()["rows"][0]["diagnostic_logs"], 0);
+  mark("expanded", "released");
+  write("qualify/results/expanded/status", "1");
+  assert_eq!(show()["rows"][0]["state"], "unverified");
+  mark("expanded", "status");
+  write("evidence/plan", "initial\nexpanded\ngenerate\n");
+  write("evidence/not-equal", "accuracy: expanded\n");
+  write("evidence/skipped", "skipped generate: audit differs\n");
+  let partial = show();
+  let row = &partial["rows"][0];
+  assert_eq!(row["state"], "partial");
+  assert_eq!(row["progress"], "3/3");
+  assert_eq!(row["counts"], json!({"invalid":1,"released":1,"skipped":1}));
+  assert_eq!(row["done"], 0);
+  assert_eq!(row["failed"], 1);
+  assert_eq!(row["skipped"], 1);
+  assert_eq!(row["no_report"], 1);
+  assert!(row["issue"].as_str().unwrap().starts_with("expanded:"));
+  write(
+    "evidence/not-equal",
+    "accuracy: expanded 77 6-m64\naccuracy: expanded 81 loaded\naccuracy: initial2 257 loaded\n",
+  );
+  let partial = show();
+  let row = &partial["rows"][0];
+  assert_eq!(row["failed"], 1);
+  assert_eq!(row["accuracy_mismatches"], 1);
+  assert_eq!(row["issue"], "expanded: accuracy: expanded 77 6-m64");
+  write(
+    "evidence/not-equal",
+    "accuracy: expanded 77 6-m64\naccuracy: initial 257 loaded\n",
+  );
+  let failed = query(
+    &tree.0,
+    &["manage", "jobs", "--in-queue", "external", "--failed"],
+    0,
+  );
+  assert_eq!(failed["total"], 2);
+  assert_eq!(failed["summary"]["accuracy_mismatches"], 2);
+  mark("final-check", "halt");
+  assert_eq!(show()["rows"][0]["state"], "safety-stop");
+  assert_eq!(show()["rows"][0]["diagnostic_logs"], 0);
+}
+
+#[test]
+fn workspace_filters_and_format_preview_are_read_only() {
+  let tree = workspace("developer-preview");
+  let run = |args: &[&str], code| {
+    query(
+      &tree.0,
+      &[&["manage", "workspace", "--dry-run"][..], args].concat(),
+      code,
+    )
+  };
+  let tests = run(&["--test", "--filter", "observed_"], 0);
+  assert!(tests["rows"][0]["command"]
+    .as_str()
+    .unwrap()
+    .ends_with(" observed_"));
+  run(&["--test", "--filter", "--list"], 2);
+  run(&["--test", "--filter", ""], 1);
+  let checks = run(&["--check-format"], 0);
+  assert_eq!(checks["total"], 4);
+  assert!(checks["rows"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .all(|r| r["status"] == "preview"));
+  assert!(!tree.0.join("build").exists());
+}
+
+#[test]
+fn observed_dialogue_requires_verified_slots_and_release() {
+  let tree = workspace("observed-dialogue");
+  let base = ".cache/rk1828/dialogue";
+  let write = |key: &str, data: &str| tree.write(&format!("{base}/{key}"), data);
+  write("control/begin", "controller");
+  write("evidence/controller.log", "controller");
+  write("evidence/plan", "case\n");
+  for k in ["start", "status", "pass", "release"] {
+    write(&format!("qualify/results/case/{k}"), "0");
+  }
+  let q = json!({"slot":1,"tag":"one","cap":1,"ids":[42]});
+  let a = json!({"slot":1,"tag":"one","cap":1,"input_ids":[42],"ids":[3],
+    "stop":"max_new_tokens","ttft_s":0.2,"wall_s":0.2});
+  write("evidence/case/requests.jsonl", &q.to_string());
+  write("evidence/case/answers.jsonl", &a.to_string());
+  let mut row = a;
+  row["first_id"] = json!(3);
+  row["input"] = json!(1);
+  row["output"] = json!(1);
+  row["accepted"] = json!(true);
+  row["guard_released"] = json!(true);
+  let report = |r| {
+    write(
+      "evidence/case-comparison.json",
+      &json!({"accepted":true,"rows":[r]}).to_string(),
+    )
+  };
+  report(row.clone());
+  query(
+    &tree.0,
+    &["manage", "queues", "--name", "external", "--observe", base],
+    0,
+  );
+  let done =
+    || query(&tree.0, &["manage", "queues", "--name", "external"], 0)["rows"][0]["done"].clone();
+  assert_eq!(done(), 0);
+  write("qualify/results/case/released", "1");
+  assert_eq!(done(), 1);
+  write("evidence/plan", "case\ncase-alt\n");
+  write("evidence/case-alt/requests.jsonl", &q.to_string());
+  write("evidence/not-equal", "accuracy: case 77 6-m64\n");
+  let result = query(&tree.0, &["manage", "queues", "--name", "external"], 0);
+  assert_eq!(result["rows"][0]["accuracy_mismatches"], 1);
+  write("evidence/plan", "case\n");
+  write("evidence/not-equal", "");
+  row["unequal_files"] = json!(["layer"]);
+  report(row.clone());
+  assert_eq!(done(), 0);
+  row["unequal_files"] = json!([]);
+  row["tag"] = json!("other");
+  report(row);
+  assert_eq!(done(), 0);
+  write("evidence/case-comparison.json", "{");
+  assert_eq!(done(), 0);
+  let queue = query(&tree.0, &["manage", "queues", "--name", "external"], 0);
+  assert_eq!(queue["rows"][0]["unverified_report"], 1);
+  assert_eq!(queue["rows"][0]["no_report"], 0);
+}
+
+#[test]
+fn observed_dialogue_checkpoint_pair_requires_both_reports_and_actual_answers() {
+  let tree = workspace("observed-checkpoints");
+  let base = ".cache/rk1828/checkpoints";
+  let write = |key: &str, data: &str| tree.write(&format!("{base}/{key}"), data);
+  for file in [
+    "control/begin",
+    "evidence/controller.log",
+    "evidence/finished",
+    "evidence/released",
+  ] {
+    write(file, "1");
+  }
+  write("evidence/plan", "test-wide\ntest-fit\n");
+  let q = json!({"slot":1,"tag":"turn","cap":1,"ids":[42,43],"history":"retain"});
+  let mut a = json!({"slot":1,"tag":"turn","cap":1,"input_ids":[42,43],"ids":[3],
+    "history":"retain","reused_tokens":1,"new_prefill_tokens":1,"same_input":true,
+    "same_output":true,"answer":"ok","stop":"eos","ttft_s":0.2,"wall_s":0.2});
+  let row = json!({"tag":"turn","cap":1,"input":2,"output":1,"first_id":3,
+    "correct":true,"answer":"ok","stop":"eos","reused":1,"new":1,"status":"checkpoint",
+    "checkpoint_rows":1,"ttft_s":0.2,"wall_s":0.2});
+  let mut pair = json!({"accepted":true,"final":false,"identical":[{
+    "tag":true,"input_ids":true,"ids":true,"stop":true,"history":true,
+    "reused_tokens":true,"new_prefill_tokens":true,"status":true,"checkpoint_rows":true
+  }]});
+  for (role, job) in [("baseline", "test-wide"), ("candidate", "test-fit")] {
+    for flag in ["status", "pass", "release", "released"] {
+      write(&format!("qualify/results/{job}/{flag}"), "0");
+    }
+    write(&format!("evidence/{job}/requests.jsonl"), &q.to_string());
+    write(&format!("evidence/{job}/answers.jsonl"), &a.to_string());
+    pair[role] = json!({"tag":job,"accepted":true,"reused_checkpoint":true,
+      "sum_ttft_s":0.2,"sum_wall_s":0.2,"rows":[row]});
+    write(
+      &format!("evidence/{job}-comparison.json"),
+      &pair[role].to_string(),
+    );
+  }
+  write("evidence/test-wide.metrics", "unverified raw metrics");
+  query(
+    &tree.0,
+    &["manage", "queues", "--name", "check", "--observe", base],
+    0,
+  );
+  let show = || query(&tree.0, &["manage", "jobs", "--in-queue", "check"], 0)["summary"].clone();
+  let incomplete = show();
+  assert_eq!(incomplete["unverified_report"], 2);
+  assert_eq!(incomplete["state"], "released-unverified");
+  write("evidence/test-comparison.json", &pair.to_string());
+  assert_eq!(show()["done"], 2);
+  let perf = || {
+    query(
+      &tree.0,
+      &[
+        "analyze",
+        "performance",
+        "--in-queue",
+        "check",
+        "--tag",
+        "test-fit",
+      ],
+      0,
+    )
+  };
+  let turns = perf();
+  assert_eq!(turns["total"], 1);
+  assert_eq!(turns["rows"][0]["workload"], "turn");
+  assert_eq!(turns["rows"][0]["ttft_s"], 0.2);
+  assert_eq!(turns["rows"][0]["qualified"], false);
+  write("qualify/results/test-fit/released", "");
+  assert_eq!(show()["done"], 0);
+  write("qualify/results/test-fit/released", "1");
+  // The generated text and first token still match, but the actual prompt changed.
+  a["input_ids"][1] = json!(44);
+  write("evidence/test-fit/answers.jsonl", &a.to_string());
+  assert_eq!(show()["done"], 0);
+  a["input_ids"][1] = json!(43);
+  write("evidence/test-fit/answers.jsonl", &a.to_string());
+  pair["identical"][0]["ids"] = json!(false);
+  write("evidence/test-comparison.json", &pair.to_string());
+  assert_eq!(show()["done"], 0);
+  write("evidence/not-equal", "accuracy: test\n");
+  assert_eq!(show()["failed"], 2);
+}
+
+#[test]
+fn observed_generation_batches_recompute_rates_and_keep_unverified_results_separate() {
+  let tree = workspace("observed-requests");
+  let root = ".cache/rk1828/requests";
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  tree.write(&format!("{root}/evidence/plan"), "first\n");
+  let record = |i: u32, n: u32| {
+    json!({
+      "tag":"first","index":i,"input":4,"cap":2,"output":n,
+      "ttft_s":0.1,"wall_s":0.6,"ids":[5,4],"stop":"eos","invalid":"",
+      "post_first_tok_s":99.0,"status":"matched","ratios":"unchecked"
+    })
+  };
+  let file = format!("{root}/evidence/first.generation.jsonl");
+  tree.write(&file, &format!("{}\n{}\n", record(1, 2), record(2, 2)));
+  run(
+    &["manage", "queues", "--name", "batch", "--observe", root],
+    0,
+  );
+  let args = ["analyze", "performance", "--in-queue", "batch"];
+  assert_eq!(run(&args, 0)["rows"][0]["status"], "unverified");
+  for proof in ["status", "pass", "release"] {
+    tree.write(&format!("{root}/qualify/results/first/{proof}"), "0\n");
+  }
+  let rows = &run(&args, 0)["rows"];
+  assert_eq!(rows[1]["post_first_tok_s"], 2.);
+  assert_eq!(rows[1]["status"], "measured");
+  assert!(rows[1]["ratios"].is_null());
+  let outputs = run(&["analyze", "output", "--in-queue", "batch"], 0);
+  assert_eq!(outputs["rows"][1]["ids"], json!([5, 4]));
+  tree.write(&file, &record(1, 3).to_string());
+  run(&args, 1);
+}
+
+#[test]
+fn independent_prefill_profiles_use_supervisor_and_exclude_invalid_results() {
+  use std::os::unix::fs::PermissionsExt;
+  let tree = workspace("prefill-profiles");
+  tree.write(
+    ".specferry/local.toml",
+    "[supervisors]\nhybrid='mock'\nexpert='mock'\n",
+  );
+  tree.write(
+    ".specferry/catalog.toml",
+    r#"
+[artifacts.hybrid]
+name = "qwen4-9b-a3b"
+target = "rk1828"
+profile = "qwen4-hybrid-w8"
+deployment = "fixture"
+files = ["sample"]
+[artifacts.hybrid.settings]
+backend = "llm-session"
+precision = "w8a16"
+devices = ["a","b","c","d"]
+context-capacity = 128
+[artifacts.expert]
+name = "qwen4-9b-a3b"
+target = "rk1828"
+profile = "qwen4-shared-expert-w8"
+deployment = "fixture"
+files = ["sample"]
+[artifacts.expert.settings]
+backend = "specferry"
+precision = "w8a16"
+devices = ["a"]
+layers = "0"
+component = "shared-expert"
+[workloads.text]
+requests = "text.tsv"
+[workloads.rows]
+requests = "rows.tsv"
+"#,
+  );
+  tree.write("sample", "ok");
+  tree.write(
+    "text.tsv",
+    "tag\tkind\tcap\tseconds\tids\na\trequest\t2\t20\t1\nb\trequest\t2\t20\t2\n",
+  );
+  tree.write("rows.tsv", "tag\tcase\tseconds\nsplit\tjoined-1-64-1\t20\n");
+  fs::write(
+    tree.0.join("expected.f32"),
+    1f32.to_le_bytes().repeat(16 * 2048),
+  )
+  .unwrap();
+  fs::write(
+    tree.0.join("sharded.f16"),
+    0x3c00u16.to_le_bytes().repeat(128 * 2048),
+  )
+  .unwrap();
+  tree.write(
+    "mock",
+    concat!(
+      r#"#!/bin/sh
+set -eu
+cd "$1"
+echo fixture > deployment
+echo 0 > status
+touch pass released
+case "$3" in
+ qwen4-hybrid-w8)
+   test "$5" = 2
+   echo "1 9" >expected.ids
+   echo "ids=[$(cat "$4"), 9] ttft_s=1 wall_s=1.25" >stdout.log ;;
+ qwen4-shared-expert-w8)
+   test "$4" = joined-1-64-1
+   mkdir outputs
+   awk 'BEGIN{for(i=1;i<=16;i++)print "sharded,"i",1000,0,3000,700,800"}' >stdout.log
+   cp "$(dirname "$0")/expected.f32" .
+   cp "$(dirname "$0")/sharded.f16" outputs/ ;;
+ *) exit 1 ;;
+esac
+"#,
+      include_str!("../../fixtures/specferry/schedule/monitor.sh")
+    ),
+  );
+  fs::set_permissions(tree.0.join("mock"), fs::Permissions::from_mode(0o700)).unwrap();
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  let mixed = run(
+    &["manage", "artifacts", "--deployed", "--name", "hybrid"],
+    0,
+  );
+  assert_eq!(mixed["rows"][0]["backend"], "mixed");
+  for backend in ["llm-session", "specferry"] {
+    let rejected = run(
+      &[
+        "bench",
+        "model",
+        "--artifact",
+        "hybrid",
+        "--workload",
+        "text",
+        "--backend",
+        backend,
+        "--dry-run",
+      ],
+      1,
+    );
+    assert!(rejected.to_string().contains("hybrid deployment"));
+  }
+  for (name, load) in [("hybrid", "text"), ("expert", "rows")] {
+    let args = [
+      "bench",
+      "model",
+      "--artifact",
+      name,
+      "--workload",
+      load,
+      "--job-name",
+      name,
+      "--enqueue",
+    ];
+    assert_eq!(run(&args, 0)["rows"][0]["state"], "pending");
+  }
+  run(&["manage", "queues", "--run"], 0);
+  let rows = run(&["manage", "jobs", "--in-queue", "bench"], 0);
+  assert_eq!(rows["rows"][0]["state"], "invalid", "{rows}");
+  assert_eq!(rows["rows"][1]["state"], "done", "{rows}");
+  let results = |name| run(&["analyze", "performance", "--of-job", name], 0);
+  let text = results("hybrid");
+  assert_eq!(text["total"], 1);
+  assert_eq!(text["rows"][0]["post_first_tok_s"], 4.);
+  assert_eq!(text["rows"][0]["backend"], "mixed");
+  assert_eq!(text["rows"][0]["status"], "diagnostic");
+  assert_eq!(text["summary"]["attempt"], 1);
+  let expert = results("expert");
+  assert_eq!(expert["rows"][0]["graph_us"], 1.);
+  assert_eq!(expert["rows"][0]["wall_us"], 3.);
+  assert!(expert["rows"][0].get("ttft_s").is_none());
 }

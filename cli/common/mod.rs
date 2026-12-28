@@ -32,6 +32,9 @@ pub struct Options {
   /// Include all recorded fields.
   #[arg(long, global = true)]
   pub verbose: bool,
+  /// Select columns for analyze or read-only queues/jobs/artifacts queries, e.g. job,state.
+  #[arg(long, global = true, value_delimiter = ',', conflicts_with = "verbose")]
+  pub fields: Vec<String>,
   /// Limit detail rows after filtering and aggregation.
   #[arg(long, global = true)]
   pub limit: Option<NonZeroUsize>,

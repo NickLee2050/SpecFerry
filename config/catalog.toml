@@ -19,7 +19,7 @@ backends = ["specferry"]
 family = "qwen4"
 variant = "moe"
 layers = 40
-components = ["attention", "deltanet", "moe", "ple"]
+components = ["attention", "deltanet", "moe", "shared-expert", "ple"]
 aliases = ["qwen4-9b"]
 
 [models."qwen3.5-0.8b"]

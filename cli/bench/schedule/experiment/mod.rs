@@ -76,10 +76,12 @@ impl Arm {
   fn schedule(self, dir: &Path, supervisor: PathBuf) -> Schedule {
     Schedule {
       expected_deployment: None,
+      board_lock: None,
+      attempt: 0,
       parity: true,
       profile: self.profile,
       mode: Mode::Grouped,
-      max_group: 2.try_into().unwrap(),
+      max_group: Some(2.try_into().unwrap()),
       budget: self.seconds.try_into().unwrap(),
       supervisor: Some(supervisor),
       output: Some(dir.into()),

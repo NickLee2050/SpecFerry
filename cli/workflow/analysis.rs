@@ -1,4 +1,10 @@
-use super::{error, history, manage::Selection, registry::Catalog};
+use super::{
+  error,
+  history::{self, supervised},
+  manage::Selection,
+  registry::Catalog,
+};
+use crate::experiments::{accept, record, timing, validation};
 use crate::{
   common::{Query, Report},
   scheduler,
@@ -17,19 +23,67 @@ pub enum Analyze {
   /// Inspect registered operators.
   Operator(Selection),
   /// Inspect per-core static memory estimates in a build evidence directory.
-  Compilation(Source),
-  /// Read historic measurements, replay timings or compare matched requests.
-  Performance(Metrics),
-  /// Inspect recorded token IDs, accuracy or compare two raw tensors.
+  Compilation {
+    #[command(flatten)]
+    source: Source,
+    /// Assign single-core graphs to cards and cores using byte budgets from a JSON file.
+    #[arg(long, conflicts_with_all = ["job","artifact"])]
+    balance: Option<PathBuf>,
+    /// Read published reports and weight sizes on the compile host without copying weights.
+    #[arg(long, requires = "job", conflicts_with = "balance")]
+    remote: bool,
+  },
+  /// Read measurements, replay timings or host traces, or compare matched requests.
+  Performance {
+    #[command(flatten)]
+    metrics: Metrics,
+    /// Breakdown prefers measurements, then one released diagnostic trace (--tag to select).
+    /// Compare two observed queues in baseline,candidate order with --in-queue.
+    #[arg(long,value_parser=["summary","breakdown","compare"],default_value="summary")]
+    view: String,
+    #[command(flatten)]
+    run: Observed,
+    /// Recalculate a released shared-expert replay from its raw timings and tensors.
+    #[arg(long,requires="tag",conflicts_with_all=["model","program","operator","candidate"])]
+    recompute: bool,
+    /// Explicit FP32 replay reference if the model package lives outside the run.
+    #[arg(long, requires = "recompute")]
+    reference: Option<PathBuf>,
+  },
+  /// Inspect recorded token IDs, accuracy or compare raw tensors and snapshots.
   Output(Output),
-  /// Summarize measured coverage by model, backend and precision.
-  Coverage(Metrics),
+  /// Summarize requests or check validation evidence at three independent stages.
+  Coverage {
+    #[command(flatten)]
+    metrics: Metrics,
+    /// Read validation JSONL, a ledger or a recorded run. Never launch tests.
+    #[arg(long,value_parser=["summary","validation"],default_value="summary")]
+    view: String,
+    #[command(flatten)]
+    run: Observed,
+  },
   /// Browse archived sources and recorded task names.
   Runs(crate::catalog::Experiments),
   /// Summarize coverage and recorded recovery constraints.
   Context,
   #[command(flatten)]
   Study(crate::bench::Study),
+}
+#[derive(Args)]
+pub struct Observed {
+  /// Read observed bench queues by name. Repeat for performance or coverage.
+  #[arg(long="in-queue",visible_alias="queue",value_delimiter=',',
+    conflicts_with_all=["job","artifact"])]
+  queue: Vec<String>,
+}
+impl Observed {
+  fn select(&self, root: &Path) -> Query<PathBuf> {
+    match self.queue.as_slice() {
+      [key] => scheduler::observed_location(root, key),
+      [] => Ok(root.into()),
+      _ => Err("Select just one observed queue for this action".into()),
+    }
+  }
 }
 #[derive(Args)]
 pub struct Source {
@@ -44,6 +98,28 @@ pub struct Source {
   artifact: Option<String>,
 }
 impl Source {
+  fn bench(&self, root: &Path) -> Query<(PathBuf, Option<usize>)> {
+    if let Some(job) = &self.job {
+      let (dir, number) = scheduler::evidence_attempt(root, job, Some("bench"))?;
+      Ok((dir, Some(number)))
+    } else {
+      Ok((self.resolve(root, "bench")?, None))
+    }
+  }
+
+  fn identify(&self, report: &mut Report, attempt: Option<usize>) {
+    if let Some(number) = attempt {
+      for entry in report
+        .rows
+        .iter_mut()
+        .chain(std::iter::once(&mut report.summary))
+      {
+        entry["workflow_job"] = json!(self.job);
+        entry["attempt"] = json!(number);
+      }
+    }
+  }
+
   fn resolve(&self, base: &Path, action: &str) -> Query<PathBuf> {
     if let Some(key) = &self.job {
       return scheduler::evidence(base, key, Some(action));
@@ -93,14 +169,15 @@ pub struct Metrics {
   /// Compare with a second file under --view compare.
   #[arg(long, requires = "location")]
   candidate: Option<PathBuf>,
-  /// Break down coverage by execution path.
+  /// Allow only these differences when pairing two observed queues.
+  #[arg(long, value_delimiter=',', value_parser=["width","schedule"], requires="queue")]
+  vary: Vec<String>,
+  /// Group coverage by execution path, or show passed/tested cases per validation stage.
   #[arg(long)]
   features: bool,
   /// Select a recorded request tag or a set of workflow jobs.
   #[arg(long)]
   tag: Option<String>,
-  #[arg(long,value_parser=["summary","breakdown","compare"],default_value="summary")]
-  view: String,
   #[arg(long,value_parser=["markdown","table"],default_value="table")]
   format: String,
 }
@@ -109,10 +186,15 @@ pub struct Metrics {
 pub struct Output {
   #[command(flatten)]
   source: Source,
+  #[command(flatten)]
+  run: Observed,
   #[arg(long,value_parser=["tokens","error","numerics"])]
   view: Option<String>,
-  #[arg(long,requires_all=["actual","dtype"])]
+  #[arg(long, requires = "actual")]
   reference: Option<PathBuf>,
+  /// Compare flat directories of matching tensors. Infer each dtype from its file extension.
+  #[arg(long,requires="reference",conflicts_with_all=["dtype","elements","row_elements"])]
+  snapshots: bool,
   #[arg(long, requires = "reference")]
   actual: Option<PathBuf>,
   #[arg(long, requires = "reference")]
@@ -120,6 +202,9 @@ pub struct Output {
   /// Require exactly this many values in each tensor.
   #[arg(long, requires = "reference")]
   elements: Option<u64>,
+  /// Also compare each contiguous row of this many elements, with zero-based row and column.
+  #[arg(long, requires = "reference", value_parser=clap::value_parser!(u64).range(1..))]
+  row_elements: Option<u64>,
   #[arg(long, requires = "reference", conflicts_with = "bitwise")]
   atol: Option<f64>,
   #[arg(long, requires = "reference", conflicts_with = "bitwise")]
@@ -141,59 +226,53 @@ fn evidence(root: &Path) -> PathBuf {
 fn read(path: &Path) -> Query<Value> {
   serde_json::from_reader(fs::File::open(path).map_err(error)?).map_err(error)
 }
-fn supervised(root: &Path, output: bool) -> Query<Report> {
-  let dir = if root.join("supervised").is_dir() {
-    root.join("supervised")
-  } else {
-    root.into()
-  };
-  let jobs = fs::read_to_string(dir.join("control/jobs")).map_err(error)?;
-  let mut report = if output {
-    Report::new(&["job", "tag", "result"])
-  } else {
-    Report::new(&[
-      "job",
-      "tag",
-      "arm",
-      "input",
-      "output",
-      "setup_s",
-      "reset_s",
-      "ttft_s",
-      "post_first_tok_s",
-      "wall_s",
-    ])
-  };
-  for line in jobs.lines() {
-    let id = line.split_whitespace().next().ok_or("Invalid job name")?;
-    super::identifier(id)?;
-    let p = dir.join("results").join(id).join("accepted.json");
-    if !p.try_exists().map_err(error)? {
-      report.warnings.push(format!("No accepted data: {id}"));
-      continue;
-    }
-    let data = read(&p)?;
-    for row in data["requests"].as_array().ok_or("Missing requests")? {
-      let mut row = row.clone();
-      row["job"] = json!(id);
-      row["arm"] = data["arm"].clone();
-      report.rows.push(row)
-    }
-  }
-  report.summary =
-    json!({"scope":"accepted requests","drained":dir.join("evidence/drained").is_file()});
-  Ok(report)
-}
 impl Analyze {
   pub fn markdown(&self) -> bool {
-    matches!(self,Self::Performance(m)|Self::Coverage(m) if m.format=="markdown")
+    matches!(
+      self,
+      Self::Performance { metrics, .. } | Self::Coverage { metrics, .. }
+        if metrics.format == "markdown"
+    )
   }
   pub fn validate_arguments(&self) -> Query<()> {
-    if let Self::Performance(m) | Self::Coverage(m) = self {
-      if m.features && !matches!(self, Self::Coverage(_)) {
+    if let Self::Performance {
+      metrics: m,
+      view,
+      run,
+      ..
+    }
+    | Self::Coverage {
+      metrics: m,
+      view,
+      run,
+    } = self
+    {
+      if m.features && !matches!(self, Self::Coverage { .. }) {
         return Err("--features requires analyze coverage".into());
       }
-      if m.view == "compare" {
+      if matches!(
+        self,
+        Self::Performance {
+          recompute: true,
+          ..
+        }
+      ) && view != "breakdown"
+      {
+        return Err("Use analyze performance --view breakdown --tag CASE --recompute".into());
+      }
+      if view != "compare" && !m.vary.is_empty() {
+        return Err("--vary requires --view compare".into());
+      }
+      if view == "compare" && !run.queue.is_empty() {
+        if run.queue.len() != 2
+          || m.candidate.is_some()
+          || [&m.backend, &m.precision]
+            .iter()
+            .any(|v| v.as_deref().is_some_and(|s| s.contains(',')))
+        {
+          return Err("Choose two queues as the sole comparison axis: --in-queue A,B".into());
+        }
+      } else if view == "compare" {
         m.comparison(m.model.clone()).axis()?;
       } else if m.candidate.is_some() {
         return Err("--candidate requires --view compare".into());
@@ -218,8 +297,21 @@ impl Analyze {
           &db.targets(&s.targets)?,
         )
       }
-      Self::Compilation(src) => {
-        let dir = src.resolve(root, "compile")?;
+      Self::Compilation {
+        source,
+        balance,
+        remote,
+      } => {
+        if *remote {
+          let job = source.job.as_deref().ok_or("--remote requires --of-job")?;
+          let name = scheduler::published_package(root, job)?;
+          let data = crate::remote::compiler_reports(&name)?;
+          return history::remote_compilation(job, &name, &data);
+        }
+        if let Some(path) = balance {
+          return super::placement::plan(path);
+        }
+        let dir = source.resolve(root, "compile")?;
         if dir.join("report.json").is_file() {
           let record = read(&dir.join("report.json"))?;
           let mut r = Report::new(&["command", "output"]);
@@ -234,24 +326,37 @@ impl Analyze {
         }
       }
       Self::Output(a) => {
-        let path = a.source.resolve(root, "bench")?;
+        let (path, attempt) = a.source.bench(&a.run.select(root)?)?;
         if let Some(reference) = &a.reference {
-          if a.source.job.is_some()
+          if !a.run.queue.is_empty()
+            || a.source.job.is_some()
             || a.source.artifact.is_some()
             || a.view.as_deref() == Some("tokens")
           {
             return Err("Raw tensor comparisons require explicit paths only".into());
           }
-          let mut report = crate::validate::Validate {
-            expected: reference.clone(),
-            actual: a.actual.clone().ok_or("Missing --actual")?,
-            dtype: a.dtype.ok_or("Missing --dtype")?,
-            elements: a.elements,
-            atol: a.atol.unwrap_or_default(),
-            rtol: a.rtol.unwrap_or_default(),
-            bitwise: a.bitwise,
+          let actual = a.actual.as_ref().ok_or("Missing --actual")?;
+          let mut report = if a.snapshots {
+            crate::validate::snapshots(
+              reference,
+              actual,
+              a.atol.unwrap_or_default(),
+              a.rtol.unwrap_or_default(),
+              a.bitwise,
+            )
+          } else {
+            crate::validate::Validate {
+              expected: reference.clone(),
+              actual: actual.clone(),
+              dtype: a.dtype.ok_or("Missing --dtype")?,
+              elements: a.elements,
+              row_elements: a.row_elements,
+              atol: a.atol.unwrap_or_default(),
+              rtol: a.rtol.unwrap_or_default(),
+              bitwise: a.bitwise,
+            }
+            .run()
           }
-          .run()
           .map_err(error)?;
           if !a.check
             && !a.bitwise
@@ -271,13 +376,62 @@ impl Analyze {
         if matches!(a.view.as_deref(), Some("error" | "numerics")) {
           return Err("No recorded reference. Supply --reference, --actual and --dtype".into());
         }
-        supervised(&path, true)
+        let mut report = if dir.join("plan").is_file() {
+          history::generation(&dir, true)?
+        } else {
+          supervised(&path, true)?
+        };
+        a.source.identify(&mut report, attempt);
+        Ok(report)
       }
-      Self::Performance(m) | Self::Coverage(m) => m.run(root, matches!(self, Self::Coverage(_))),
+      Self::Performance {
+        metrics: m,
+        view,
+        run,
+        recompute,
+        reference,
+      } => {
+        if *recompute {
+          let path = run.select(root)?;
+          if m.backend.is_some()
+            || m.precision.is_some()
+            || m.input.is_some()
+            || !m.targets.is_empty()
+            || m.source.job.is_some()
+            || m.source.artifact.is_some()
+          {
+            return Err("Select one recorded RK1828 run and tag only".into());
+          }
+          history::recompute(
+            &path,
+            m.tag.as_deref().ok_or("Missing tag")?,
+            reference.as_deref(),
+          )
+        } else {
+          m.run(root, run, false, view)
+        }
+      }
+      Self::Coverage { metrics, run, view } => metrics.run(root, run, true, view),
     }
   }
 }
 impl Metrics {
+  fn stage_trace(&self, mut trace: Report, targets: &[String], queued: bool) -> Query<Report> {
+    if self.model.is_some()
+      || self.backend.is_some()
+      || self.precision.is_some()
+      || (!queued && self.tag.is_some())
+      || targets.iter().any(|target| target != history::TRACE_TARGET)
+    {
+      return Err("A raw stage trace only supports --input and --target rk1828".into());
+    }
+    trace
+      .rows
+      .retain(|row| self.input.is_none_or(|n| row["input"] == n));
+    history::identify_trace(&mut trace);
+    Ok(trace)
+  }
+
   fn comparison(&self, model: Option<String>) -> crate::experiments::Comparison {
     crate::experiments::Comparison {
       filters: crate::experiments::Filters {
@@ -292,8 +446,33 @@ impl Metrics {
       candidate: self.candidate.clone(),
     }
   }
-  fn run(&self, root: &Path, coverage: bool) -> Query<Report> {
-    let path = self.source.resolve(root, "bench")?;
+  fn run(&self, root: &Path, run: &Observed, coverage: bool, view: &str) -> Query<Report> {
+    let (path, attempt) = self.source.bench(root)?;
+    if run.queue.is_empty() && path.is_file() && path.to_string_lossy().ends_with(record::SUFFIX) {
+      if coverage || view == "compare" || self.operator.is_some() || self.program.is_some() {
+        return Err("Use a performance summary for a standalone experiment".into());
+      }
+      let mut report = record::inspect(&path)?;
+      report.rows.retain(|row| {
+        (self.targets.is_empty() || self.targets.iter().any(|id| row["target"] == *id))
+          && self.tag.as_ref().is_none_or(|tag| row["job"] == *tag)
+          && accept(row, "model", self.model.as_deref())
+          && accept(row, "backend", self.backend.as_deref())
+          && accept(row, "decoder", self.precision.as_deref())
+          && self.input.is_none_or(|n| row["input"] == n)
+      });
+      return Ok(report);
+    }
+    if view == "breakdown" {
+      let trace = if run.queue.is_empty() && path.is_file() {
+        history::stage_trace::load(&path)?
+      } else {
+        None
+      };
+      if let Some(trace) = trace {
+        return self.stage_trace(trace, &self.targets, false);
+      }
+    }
     let dir = evidence(&path);
     let db = Catalog::load(root)?;
     let targets = db.targets(&self.targets)?;
@@ -303,11 +482,12 @@ impl Metrics {
       .map(|m| db.resolve("models", m))
       .transpose()?;
     if self.tag.is_some()
+      && run.queue.is_empty()
       && self.source.job.is_none()
       && self.source.artifact.is_none()
       && crate::common::repository(root)
     {
-      if coverage || self.view == "compare" {
+      if coverage || view == "compare" {
         return Err("Use a performance summary or breakdown for tagged jobs".into());
       }
       let object = if let Some(key) = &self.operator {
@@ -322,14 +502,131 @@ impl Metrics {
     if self.operator.is_some() || self.program.is_some() {
       return Err("Select a tagged set of workflow jobs in a checkout".into());
     }
-    let compare = self.view == "compare";
-    if coverage && self.view != "summary" {
-      return Err("Use analyze performance for timing views".into());
-    }
-    let replay = dir.join("plan").is_file();
+    let compare = view == "compare";
+    let validate = view == "validation";
+    let indexed = validate
+      && run.queue.is_empty()
+      && self.source.job.is_none()
+      && self.source.artifact.is_none()
+      && validation::is_index(&path);
+    let replay = dir.join("plan").is_file() || !run.queue.is_empty();
     let scheduled = path.join("supervised").is_dir() || path.join("control/jobs").is_file();
     let native = path.join("report.json").is_file() && !scheduled;
-    if (scheduled || replay || native)
+    if indexed || replay || scheduled {
+      if compare && run.queue.is_empty() {
+        return Err("Use a ledger or --in-queue A,B for cross-run comparisons".into());
+      }
+      let mut r = if indexed {
+        validation::load(&path)?
+      } else if replay {
+        let locations = if run.queue.is_empty() {
+          vec![path.clone()]
+        } else {
+          scheduler::observed_locations(root, &run.queue)?
+        };
+        let mut report = history::observations(&locations, &run.queue, view)?;
+        if let ([queue], [location]) = (run.queue.as_slice(), locations.as_slice()) {
+          let tag = self.tag.as_deref();
+          let matched = report
+            .rows
+            .iter()
+            .filter(|row| row["scope"] != "unparsed")
+            .any(|row| tag.is_none_or(|s| row["tag"].as_str().or(row["job"].as_str()) == Some(s)));
+          if !matched
+            && view == "breakdown"
+            && location.join("evidence/plan").is_file()
+            && (tag.is_some() || report.errors.is_empty())
+          {
+            if let Some(trace) =
+              history::stage_trace::observed(location, queue, tag, self.input, &report)?
+            {
+              return self.stage_trace(trace, &targets, true);
+            }
+          }
+          if !matched && !coverage && view == "summary" && location.join("evidence/plan").is_file()
+          {
+            history::stage_trace::suggest(location, queue, tag, &mut report)?;
+          }
+          if !matched && tag.is_some() {
+            let labels = report
+              .rows
+              .iter()
+              .filter_map(|row| row["tag"].as_str().or(row["job"].as_str()))
+              .collect::<std::collections::BTreeSet<_>>();
+            return Err(format!(
+              "Unknown --tag in {queue}. Available labels: {labels:?}"
+            ));
+          }
+        }
+        report
+      } else {
+        supervised(&path, false)?
+      };
+      let count = r.rows.len();
+      if !indexed {
+        history::identify_trace(&mut r);
+      }
+      r.rows.retain(|row| {
+        (targets.is_empty() || targets.iter().any(|s| row["target"] == *s))
+          && self
+            .tag
+            .as_ref()
+            .is_none_or(|tag| row[if row["tag"].is_string() { "tag" } else { "job" }] == *tag)
+          && accept(row, "model", model.as_deref())
+          && accept(row, "backend", self.backend.as_deref())
+          && accept(row, "decoder", self.precision.as_deref())
+          && self.input.is_none_or(|n| row["input"] == n)
+      });
+      if count != r.rows.len() {
+        if let Some(obj) = r.summary.as_object_mut() {
+          obj.remove("turnaround_ratio");
+          obj.remove("turnaround_basis");
+        }
+        r.summary["filtered"] = json!(true);
+      }
+      if compare {
+        return history::compare_queues(r, &run.queue, &self.vary);
+      } else if validate {
+        r = validation::summarize(r, self.features);
+      } else if coverage {
+        r.rows.retain(|row| {
+          row["source_type"] != "experiment"
+            && matches!(row["scope"].as_str(), Some("generation" | "turn"))
+        });
+        let mut groups = history::generation_coverage(&r.rows, self.input, self.features);
+        groups.errors = r.errors;
+        groups.warnings = r.warnings;
+        groups.summary["source_type"] = r.summary["source_type"].clone();
+        r = groups;
+      } else {
+        timing::summarize(&mut r);
+        if view == "breakdown" {
+          r.extend_columns(&[
+            "conversation",
+            "turn",
+            "reused_tokens",
+            "new_prefill_tokens",
+            "second_token_wait_s",
+            "width",
+            "schedule",
+            "wide_rows",
+            "single_rows",
+            "prime_s",
+            "state_write_s",
+            "history_status",
+            "setup_s",
+            "reset_s",
+          ]);
+        }
+        // A single tag may select only dialogue rows from a queue of several experiment types.
+        if !r.rows.is_empty() {
+          r.omit_absent_columns();
+        }
+      }
+      self.source.identify(&mut r, attempt);
+      return Ok(r);
+    }
+    if native
       && (model.is_some()
         || self.backend.is_some()
         || self.precision.is_some()
@@ -339,21 +636,14 @@ impl Metrics {
     {
       return Err("This source is a single execution. Use a ledger for cross-run filters".into());
     }
-    let mut r = if !coverage && !compare && dir.join("plan").is_file() {
-      history::performance(&dir)?
-    } else if !coverage
-      && !compare
-      && (path.join("supervised").is_dir() || path.join("control/jobs").is_file())
-    {
-      supervised(&path, false)?
-    } else if path.join("report.json").is_file() && !coverage && !compare {
+    let mut r = if native {
       let data = read(&path.join("report.json"))?;
       let mut r = Report::new(&["job", "wall_s", "scope"]);
       r.summary = data["summary"].clone();
       r
     } else {
       let c = self.comparison(model);
-      if coverage {
+      if coverage && !validate {
         crate::experiments::coverage(
           &path,
           &crate::experiments::Coverage {
@@ -371,39 +661,35 @@ impl Metrics {
       if native && !targets.iter().any(|s| s == "native") {
         return Err("The selected record is a native control".into());
       }
-      for row in &mut r.rows {
-        let backend = row["backend"]
-          .as_str()
-          .or_else(|| row["base_backend"].as_str())
-          .or_else(|| row["new_backend"].as_str());
-        row["target"] = json!(match backend {
-          Some("soc") => "np101-soc",
-          Some("ep") => "np101-ep",
-          _ if row["platform"] == "np101" => "unknown",
-          _ if native => "native",
-          _ => "rk1828",
-        });
-      }
-      r.rows
-        .retain(|row| targets.iter().any(|s| row["target"] == *s));
+      // A comparison may span two targets. Never select it by the baseline alone.
+      let fields: &[&str] = if compare {
+        &["base_target", "new_target"]
+      } else {
+        &["target"]
+      };
+      r.rows.retain(|row| {
+        let mut ids = fields.iter().filter_map(|k| row[*k].as_str()).peekable();
+        ids.peek().is_some() && ids.all(|id| targets.iter().any(|t| t == id))
+      });
       if r.rows.is_empty() && !native {
         r.summary = json!({"matched":0})
       }
       for t in &targets {
-        if !r.rows.iter().any(|v| v["target"] == *t) && !native {
+        if !native && !r.rows.iter().any(|v| fields.iter().any(|k| v[*k] == *t)) {
           r.warnings
             .push(format!("No matching records for {t} at this location"))
         }
       }
     }
-    if let Some(tag) = &self.tag {
-      if !scheduled {
-        return Err("Request tags require supervised measurements".into());
-      }
-      r.rows.retain(|v| v["tag"] == *tag)
+    if self.tag.is_some() {
+      return Err("Request tags require supervised measurements".into());
     }
-    if self.view == "breakdown" && !scheduled && !replay && !native {
+    if validate {
+      r = validation::summarize(r, self.features);
+    }
+    if view == "breakdown" && !native {
       let mut phases = Report::new(&[
+        "target",
         "model",
         "backend",
         "decoder",
@@ -427,6 +713,7 @@ impl Metrics {
       phases.errors = r.errors;
       return Ok(phases);
     }
+    self.source.identify(&mut r, attempt);
     Ok(r)
   }
 
@@ -463,7 +750,6 @@ impl Metrics {
           .precision
           .as_ref()
           .is_some_and(|p| j["precision"] != *p)
-        || self.backend.as_ref().is_some_and(|b| j["backend"] != *b)
       {
         continue;
       }
@@ -476,6 +762,7 @@ impl Metrics {
       let rows = if dir.join("supervised").is_dir() {
         let run = supervised(dir, false)?;
         r.warnings.extend(run.warnings);
+        r.errors.extend(run.errors);
         run.rows
       } else {
         vec![read(&dir.join("report.json"))?["summary"].clone()]
@@ -487,7 +774,15 @@ impl Metrics {
         if row["scope"].is_null() {
           row["scope"] = json!("generation")
         }
-        for field in ["job", "target", "backend", "precision"] {
+        if row["backend"].is_null() {
+          row["backend"] = j["backend"].clone();
+        }
+        if !accept(&row, "backend", self.backend.as_deref()) {
+          continue;
+        }
+        row["process_job"] = row["job"].clone();
+        row["attempt"] = j["attempt"].clone();
+        for field in ["job", "target", "precision"] {
           row[field] = j[field].clone()
         }
         row["object"] = j["name"].clone();
@@ -495,6 +790,7 @@ impl Metrics {
       }
     }
     r.summary = json!({"tag":tag,"rows":r.rows.len()});
+    timing::summarize(&mut r);
     Ok(r)
   }
 }

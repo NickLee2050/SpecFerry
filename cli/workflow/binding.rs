@@ -8,6 +8,65 @@ use crate::common::Query;
 use serde_json::json;
 use std::path::Path;
 
+// A legacy hybrid catalog used the final stage as its backend label.
+pub(super) fn mixed_profile(row: &serde_json::Value) -> bool {
+  row["profile"]
+    .as_str()
+    .and_then(|profile| crate::bench::binding(profile).ok())
+    .is_some_and(|spec| spec.backend == "mixed")
+}
+
+// The registered executable still validates ports and the supervisor verifies
+// the deployed files. Refuse a bank that cannot run this pipeline at preview.
+fn check_pipeline(manifest: &str) -> Query<()> {
+  let mut lines = manifest.lines();
+  if lines.next() != Some("specferry-qwen35-9b-c2048-w4a16-v1") || lines.next() != Some("1 64 128")
+  {
+    return Err("Expected Qwen3.5-9B W4 C2048 M1/M64/M128 bank".into());
+  }
+  let mut entries = std::collections::BTreeMap::new();
+  for line in lines {
+    let fields = line.split('\t').collect::<Vec<_>>();
+    let [graph, card, core] = fields.as_slice() else {
+      return Err("Invalid placement".into());
+    };
+    let card = card.parse::<usize>().map_err(error)?;
+    let core = core.parse::<usize>().map_err(error)?;
+    if card >= 4 || core >= 8 || entries.insert(*graph, (card, core)).is_some() {
+      return Err(format!("Invalid or duplicate placement: {graph}"));
+    }
+  }
+  for device in 0..4 {
+    let mut take = |key: String| {
+      entries
+        .remove(key.as_str())
+        .filter(|(d, _)| *d == device)
+        .ok_or_else(|| format!("Missing {key} on device {device}"))
+    };
+    take(format!("m1/head{device}"))?;
+    for width in [1, 64, 128] {
+      for start in [device * 8, device * 8 + 4] {
+        let mut owner = None;
+        for layer in start..start + 3 {
+          for part in ["projection", "output"] {
+            let location = take(format!("m{width}/layer-{layer:02}/{part}"))?;
+            if width == 64 && *owner.get_or_insert(location) != location {
+              return Err(format!(
+                "M64 shared buffers require one core for group at L{start}"
+              ));
+            }
+          }
+        }
+        take(format!("m{width}/layer-{:02}/attention", start + 3))?;
+      }
+    }
+  }
+  if !entries.is_empty() {
+    return Err("Unexpected Qwen bank entries".into());
+  }
+  Ok(())
+}
+
 fn signature(path: &Path) -> Query<super::plan::FileIdentity> {
   use std::os::unix::fs::MetadataExt;
   let m = path
@@ -188,9 +247,6 @@ impl Task {
     if adapter != "rk1828" || self.kind != "models" {
       return Err("No trusted device supervisor for this target and object".into());
     }
-    if s.layers.is_some() || s.component.is_some() {
-      return Err("Selected replay requires a dedicated supervisor".into());
-    }
     let mut artifacts = vec![];
     for (key, meta) in db.entries("artifacts")? {
       if self.artifact.as_ref().is_some_and(|id| id != key)
@@ -205,7 +261,17 @@ impl Task {
           .as_ref()
           .is_none_or(|v| meta["settings"][key] == *v)
       };
-      if matches("precision", &s.precision) && matches("backend", &s.backend) {
+      if matches("precision", &s.precision)
+        && matches("backend", &s.backend)
+        && s
+          .context_capacity
+          .is_none_or(|c| meta["settings"]["context-capacity"] == c)
+        && matches("layers", &s.layers)
+        && matches("component", &s.component)
+        && (self.artifact.is_some()
+          || s.component.is_some()
+          || meta["settings"]["component"].is_null())
+      {
         artifacts.push((key, meta))
       }
     }
@@ -220,14 +286,54 @@ impl Task {
       .as_str()
       .ok_or("Missing supervised profile")?;
     let spec = crate::bench::binding(profile)?;
+    let legacy_mixed = spec.backend == "mixed" && meta["settings"]["backend"] == "llm-session";
+    if legacy_mixed && s.backend.is_some() && self.artifact.is_none() {
+      return Err("Hybrid deployment cannot be selected as pure Session".into());
+    }
     if spec.model != self.name
-      || meta["settings"]["backend"] != spec.backend
+      || (!legacy_mixed && meta["settings"]["backend"] != spec.backend)
       || meta["settings"]["precision"] != spec.precision
     {
       return Err("Artifact and supervised profile mismatch".into());
     }
-    let actual: Settings = serde_json::from_value(meta["settings"].clone()).map_err(error)?;
-    if actual.context_capacity != Some(spec.capacity as u32)
+    let mut actual: Settings = serde_json::from_value(meta["settings"].clone()).map_err(error)?;
+    actual.backend = Some(spec.backend.into());
+    if profile == "qwen4-w8-dialogue"
+      && (actual.devices.len() != 4 || actual.tokens_per_pass != [1])
+    {
+      return Err("Native Qwen4 dialogue requires four devices and M1".into());
+    }
+    if profile == "qwen35-9b-w4-c2048"
+      && (actual.devices.len() != 4 || actual.tokens_per_pass != [128])
+    {
+      return Err("Qwen3.5-9B W4 C2048 requires four devices and M128".into());
+    }
+    if profile == "qwen35-9b-w4-c2048-m64"
+      && (actual.devices.len() != 4 || actual.tokens_per_pass != [64])
+    {
+      return Err("Qwen3.5-9B W4 C2048 pipeline requires four devices and M64".into());
+    }
+    if spec.replay {
+      if actual.layers.as_deref() != Some("0")
+        || actual.component.as_deref() != Some("shared-expert")
+        || actual.context_capacity.is_some()
+        || actual.devices.len() != 1
+        || !actual.cores.is_empty()
+        || !actual.tokens_per_pass.is_empty()
+      {
+        return Err(
+          "Expected one card, L0 shared-expert and a case table for rows and cores".into(),
+        );
+      }
+    } else if actual.context_capacity != Some(spec.capacity as u32)
+      || actual.component.is_some()
+      || actual.layers.is_some()
+      || (spec.independent && actual.devices.len() != 4)
+    {
+      return Err("Expected a full-model deployment with matching context and devices".into());
+    }
+    if s.component.is_some() && s.component != actual.component
+      || s.layers.is_some() && s.layers != actual.layers
       || !actual.targets.is_empty() && actual.targets != [self.target.clone()]
       || actual.compile_host.is_some()
       || actual.devices.iter().any(|d| d.is_empty())
@@ -237,8 +343,6 @@ impl Task {
         .collect::<std::collections::HashSet<_>>()
         .len()
         != actual.devices.len()
-      || actual.component.is_some()
-      || actual.layers.is_some()
       || actual.enable_profiling
       || actual.devices.is_empty()
       || actual.devices != s.devices && !s.devices.is_empty()
@@ -247,13 +351,15 @@ impl Task {
       || s.context_capacity.is_some() && s.context_capacity != actual.context_capacity
       || s.shape_mode.is_some() && s.shape_mode != actual.shape_mode
     {
-      return Err("Supervised execution requires the exact full-model deployment".into());
+      return Err("Supervised execution requires the exact registered deployment".into());
     }
-    let load = s.workload.clone().ok_or("Select --workload")?;
-    let mode = s.mode.clone();
+    actual.workload = s.workload.take();
+    let mode = s
+      .mode
+      .clone()
+      .or_else(|| spec.independent.then(|| "independent".to_owned()));
     *s = actual;
     s.mode = mode;
-    s.workload = Some(load.clone());
     s.targets = vec![self.target.clone()];
     self.artifact = Some(id.into());
     let get = |k: &str| {
@@ -278,7 +384,7 @@ impl Task {
     } else {
       None
     };
-    let files = strings(&meta["files"])?
+    let mut files = strings(&meta["files"])?
       .iter()
       .map(|p| {
         if Path::new(p)
@@ -301,27 +407,51 @@ impl Task {
     if files.is_empty() {
       return Err("Missing deployment input manifest".into());
     }
-    let mut signatures = vec![];
-    for file in &files {
+    let check_file = |file: &std::path::PathBuf| {
       if package.as_ref().is_some_and(|p| file.starts_with(p)) {
-        signatures.push(None);
+        Ok(None)
       } else if !file.is_file() {
-        return Err(format!("Missing input {}", file.display()));
+        Err(format!("Missing input {}", file.display()))
       } else {
-        signatures.push(Some(signature(file)?));
+        signature(file).map(Some)
+      }
+    };
+    let mut signatures = files.iter().map(check_file).collect::<Query<Vec<_>>>()?;
+    if profile == "qwen35-9b-w4-c2048-m64" {
+      let bank = files
+        .iter()
+        .filter(|path| path.ends_with("rows.tsv"))
+        .collect::<Vec<_>>();
+      let [path] = bank.as_slice() else {
+        return Err("Register exactly one Qwen bank rows.tsv".into());
+      };
+      check_pipeline(&std::fs::read_to_string(path).map_err(error)?)?;
+      let layout = path.with_file_name("attention.tsv");
+      if !files.contains(&layout)
+        || std::fs::read_to_string(&layout).map_err(error)?.trim() != "repeat-current-kv-v1"
+      {
+        return Err("Register attention.tsv with the repeat-current-kv-v1 layout".into());
       }
     }
-    signatures.push(Some(signature(&supervisor)?));
-    let input = &db.0["workloads"][&load];
+    let load = s.workload.as_deref().ok_or("Select --workload")?;
+    let input = &db.0["workloads"][load];
     let path = root.join(
       input["requests"]
         .as_str()
-        .ok_or("Missing workload request TSV")?,
+        .ok_or("Missing workload request table")?,
     );
-    let requests = std::fs::read_to_string(&path).map_err(error)?;
+    let requests =
+      std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for input in crate::bench::input_files(&requests, &deployment)? {
+      let file = root.join(input);
+      signatures.push(check_file(&file)?);
+      files.push(file);
+    }
+    signatures.push(Some(signature(&supervisor)?));
     let mode = s.mode.as_deref().unwrap_or("grouped");
-    crate::bench::preview(&path, profile, mode)?;
+    let preview = crate::bench::preview(&path, profile, mode)?.summary;
     Ok(Executor::Schedule {
+      preview: Some(preview),
       profile: profile.to_owned(),
       supervisor,
       requests,
@@ -340,7 +470,10 @@ fn trusted_supervisor(root: &Path, id: &str) -> Query<std::path::PathBuf> {
     .and_then(|v| v.get(id))
     .and_then(|s| s.as_str())
     .ok_or_else(|| format!("Register {id} in local.toml [supervisors]"))?;
-  let path = root.join(value).canonicalize().map_err(error)?;
+  let path = root
+    .join(value)
+    .canonicalize()
+    .map_err(|e| format!("Supervisor {value}: {e}"))?;
   use std::os::unix::fs::PermissionsExt;
   if !path.is_file() || path.metadata().map_err(error)?.permissions().mode() & 0o111 == 0 {
     return Err("Expected an executable supervisor".into());

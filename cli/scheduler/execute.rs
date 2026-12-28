@@ -147,7 +147,7 @@ impl State {
   }
 }
 
-pub fn drain(root: &Path) -> Query<()> {
+pub fn drain(root: &Path, compile_slots: Option<u8>) -> Query<()> {
   if !crate::common::repository(root) {
     return Err("Select a checkout".into());
   }
@@ -159,12 +159,13 @@ pub fn drain(root: &Path) -> Query<()> {
     return Err("Unresolved previous owner. Inspect job evidence before recovery".into());
   }
   let settings = crate::config::settings(root)?;
-  let slots = settings
+  let configured = settings
     .get("scheduler")
     .and_then(|v| v.get("compile_slots"))
     .map(|v| v.as_integer().ok_or("Expected integer compiler slots"))
     .transpose()?
     .unwrap_or(1);
+  let slots = compile_slots.map(i64::from).unwrap_or(configured);
   if !(1..=64).contains(&slots) {
     return Err("Expected 1..64 compiler slots".into());
   }
@@ -172,26 +173,48 @@ pub fn drain(root: &Path) -> Query<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut active = 0;
     let mut deferred = std::collections::HashSet::new();
+    let mut reconsidered = std::collections::HashSet::new();
     loop {
-      while let Some(job) =
-        store::edit(root, "claim", |s| s.claim(root, slots as usize, &deferred))?
-      {
+      let mut revision = 0;
+      while let Some(job) = store::edit(root, "claim", |s| {
+        revision = s.version;
+        s.claim(root, slots as usize, &deferred)
+      })? {
         active += 1;
         let tx = tx.clone();
         scope.spawn(move || {
+          let remote = matches!(job.task.executor, Executor::Remote { .. });
           let run = std::panic::catch_unwind(|| execute(root, &job));
           let (status, reason) = run.unwrap_or(("safety-stop", "Executor panic".into()));
-          let _ = tx.send((job.id, status, reason));
+          let _ = tx.send((job.id, status, reason, remote));
         });
       }
       if active == 0 {
         break;
       }
-      let (id, status, reason) = rx.recv().map_err(error)?;
+      // A late submission should not wait for a long compiler or board worker to finish.
+      // Check one immutable event path while idle, without repeatedly locking the writer.
+      let finished = loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+          Ok(result) => break Some(result),
+          Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if store::updated(root, revision)? {
+              break None;
+            }
+          }
+          Err(err) => return Err(error(err)),
+        }
+      };
+      let Some((id, status, reason, remote)) = finished else {
+        continue;
+      };
       active -= 1;
       store::edit(root, status, |s| s.finish(&id, status, reason))?;
       if status == "blocked" {
         deferred.insert(id);
+      } else if remote && status == "done" {
+        // A completed remote worker returned its reservation. Recheck each deferral once.
+        deferred.retain(|key| !reconsidered.insert(key.clone()));
       }
     }
     Ok(())
@@ -233,9 +256,9 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         if t.name == "cli" && report.errors.is_empty() {
           // A later build can replace the checkout binary before the consumer starts.
           let dest = cli_snapshot(root, job);
-          output_dir(root, Path::new("build/workflow")).map_err(error)?;
+          output_dir(root, Path::new(".cache/build/workflow")).map_err(error)?;
           fs::create_dir(dest.parent().unwrap()).map_err(error)?;
-          fs::copy(root.join("build/cargo/debug/specferry"), &dest).map_err(error)?;
+          fs::copy(root.join("build/specferry"), &dest).map_err(error)?;
           report.summary["executable"] = json!(dest);
         }
         Ok(report)
@@ -247,7 +270,11 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         package,
       } => {
         let path = dir.join("export.sh");
-        fs::write(&path, script).map_err(error)?;
+        let attempt = dir
+          .file_name()
+          .and_then(|s| s.to_str())
+          .ok_or("Missing attempt name")?;
+        fs::write(&path, format!("# SpecFerry attempt: {attempt}\n{script}")).map_err(error)?;
         let key = job.package_key();
         let mut r = crate::remote::Action::Compile {
           name: key.clone(),
@@ -282,7 +309,7 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         let table = dir.join("requests.tsv");
         fs::write(&table, requests).map_err(error)?;
         let board = root.join(RK_RUNS);
-        let _lock = storage::lock(&board.join("board.lock"), false).map_err(error)?;
+        let lock = storage::lock(&board.join("board.lock"), false).map_err(error)?;
         let run = dir.join("supervised");
         safety = true;
         let mut r = crate::bench::supervised(
@@ -292,6 +319,8 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
           &table,
           &run,
           deployment,
+          lock,
+          job.attempts.len(),
         )?;
         safety = false;
         if r.summary["measurement"]["invalid_groups"]
@@ -347,6 +376,13 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
       if let Err(e) = storage::atomic(&dir.join("report.json"), &data) {
         return ("safety-stop", error(e));
       }
+      if matches!(t.executor, Executor::NativeGemm | Executor::CliVersion)
+        && report.errors.is_empty()
+      {
+        if let Err(e) = crate::experiments::record::native(dir, &job.name, &report.summary) {
+          return ("failed", e);
+        }
+      }
       let deferred = report.summary["measurement"]["deferred_groups"]
         .as_u64()
         .unwrap_or(0)
@@ -375,7 +411,7 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
 
 fn cli_snapshot(root: &Path, job: &Job) -> std::path::PathBuf {
   root
-    .join("build/workflow")
+    .join(".cache/build/workflow")
     .join(format!("{}-{}", job.id, job.attempts.len()))
     .join("specferry")
 }

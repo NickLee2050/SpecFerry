@@ -79,9 +79,22 @@ pub struct Artifacts {
   selection: Selection,
   #[arg(long = "of-model", visible_alias = "model")]
   model: Option<String>,
+  /// Inspect registered deployments and their offline benchmark prerequisites.
+  #[arg(long)]
+  deployed: bool,
+  /// Check deployed artifacts against a registered workload without submitting jobs.
+  #[arg(
+    long = "with-workload",
+    visible_alias = "workload",
+    requires = "deployed"
+  )]
+  workload: Option<String>,
   /// Verified remote package to retrieve.
   #[arg(long,requires="output",conflicts_with_all=["verify","stage"])]
   fetch: Option<String>,
+  /// Retrieve the successful remote compile attempt by job name or ID.
+  #[arg(long,requires="output",conflicts_with_all=["verify","stage","fetch"])]
+  fetch_job: Option<String>,
   #[arg(long, requires = "output", conflicts_with = "verify")]
   stage: Option<PathBuf>,
   #[arg(long, conflicts_with = "output")]
@@ -154,9 +167,16 @@ impl Manage {
 }
 
 impl Artifacts {
+  pub(crate) fn is_listing(&self) -> bool {
+    self.output.is_none() && self.verify.is_none() && self.package.is_none()
+  }
+
   fn run(&self, root: &Path) -> Query<Report> {
-    if self.output.is_some() || self.verify.is_some() || self.package.is_some() {
-      if self.selection.name.is_some() || !self.selection.targets.is_empty() || self.model.is_some()
+    if !self.is_listing() {
+      if self.deployed
+        || self.selection.name.is_some()
+        || !self.selection.targets.is_empty()
+        || self.model.is_some()
       {
         return Err("Do not combine package actions with listing filters".into());
       }
@@ -170,6 +190,13 @@ impl Artifacts {
         return crate::deploy::verify(p).map_err(error);
       }
       let out = self.output.as_deref().ok_or("Missing output")?;
+      if let Some(job) = &self.fetch_job {
+        let key = scheduler::published_package(root, job)?;
+        let mut report = crate::remote::fetch(root, &key, out)?;
+        report.summary["job"] = json!(job);
+        report.summary["package"] = json!(key);
+        return Ok(report);
+      }
       if let Some(key) = &self.fetch {
         identifier(key)?;
         return crate::remote::fetch(root, key, out);
@@ -179,6 +206,11 @@ impl Artifacts {
     }
     let db = Catalog::load(root)?;
     let targets = db.targets(&self.selection.targets)?;
+    let workload = self
+      .workload
+      .as_deref()
+      .map(|name| db.resolve("workloads", name))
+      .transpose()?;
     let artifact = match &self.selection.name {
       Some(s) => Some(db.lookup("artifacts", s)?.unwrap_or_else(|| s.clone())),
       None => None,
@@ -201,15 +233,48 @@ impl Artifacts {
       if artifact.as_ref().is_some_and(|s| s != id)
         || model.as_ref().is_some_and(|m| row["name"] != *m)
         || !targets.is_empty() && !targets.iter().any(|t| row["target"] == *t)
+        || self.deployed && row["deployment"].as_str().is_none_or(str::is_empty)
       {
         continue;
       }
-      r.rows.push(
-        json!({"artifact":id,"name":row["name"],"target":row["target"],
+      let mut item = json!({"artifact":id,"name":row["name"],"target":row["target"],
         "backend":row["settings"]["backend"],"precision":row["settings"]["precision"],
-        "profile":row["profile"],"deployment":row["deployment"]}),
-      )
+        "profile":row["profile"],"deployment":row["deployment"]});
+      if super::binding::mixed_profile(row) {
+        item["backend"] = json!("mixed");
+      }
+      if self.deployed {
+        deployment_details(root, &db, id, workload.as_deref(), &mut item);
+      }
+      r.rows.push(item);
     }
+    if self.deployed {
+      r.extend_columns(&["state", "reason"]);
+      r.optional_fields(&[
+        "context_capacity",
+        "tokens_per_pass",
+        "devices",
+        "workload",
+        "loads",
+        "requests",
+      ]);
+      r.details = &[
+        &["artifact", "name", "target", "backend", "precision"],
+        &[
+          "profile",
+          "deployment",
+          "context_capacity",
+          "tokens_per_pass",
+        ],
+        &["devices"],
+        &["workload", "loads", "requests", "state", "reason"],
+      ];
+      let eligible = r.rows.iter().filter(|v| v["state"] == "eligible").count();
+      r.summary = json!({"source":"catalog","preview":true,"verified_now":false,
+        "workload":workload,"eligible":eligible,"blocked":r.rows.len()-eligible});
+      return Ok(r);
+    }
+    r.optional_fields(&["source"]);
     for job in scheduler::records(root)? {
       if job["action"] != "compile"
         || job["state"] != "done"
@@ -229,4 +294,40 @@ impl Artifacts {
     r.summary = json!({"source":"catalog and completed builds","verified_now":false});
     Ok(r)
   }
+}
+
+fn deployment_details(
+  root: &Path,
+  db: &Catalog,
+  id: &str,
+  workload: Option<&str>,
+  item: &mut serde_json::Value,
+) {
+  use super::plan::{Executor, Request};
+  let settings = &db.0["artifacts"][id]["settings"];
+  item["context_capacity"] = settings["context-capacity"].clone();
+  item["tokens_per_pass"] = settings["tokens-per-pass"].clone();
+  item["devices"] = settings["devices"].clone();
+  item["workload"] = json!(workload);
+  let reason = match Request::preview_deployment(root, db, id, workload) {
+    Err(e) => Some(e),
+    Ok(task) => {
+      item["workload"] = json!(task.settings.workload);
+      if let Executor::Schedule {
+        preview: Some(plan),
+        ..
+      } = task.executor
+      {
+        item["loads"] = plan["planned_groups"].clone();
+        item["requests"] = plan["scheduled_requests"].clone();
+      }
+      task.blocked
+    }
+  };
+  item["state"] = json!(if reason.is_some() {
+    "blocked"
+  } else {
+    "eligible"
+  });
+  item["reason"] = json!(reason.unwrap_or_default());
 }

@@ -1,10 +1,16 @@
 //! Durable queue state is independent of the foreground console.
 mod execute;
 mod manage;
+mod observed;
+mod recovery;
 mod store;
+mod summary;
 use crate::common::{Query, Report};
 use crate::workflow::{error, identifier, Task};
 pub use manage::{Jobs, Queues};
+pub(crate) use observed::{
+  location as observed_location, locations as observed_locations, read_run as observed_run,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +28,9 @@ struct Queue {
   kind: String,
   paused: bool,
   pending: Vec<String>,
+  /// Relative evidence directory. The original controller retains ownership.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  observed: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -155,7 +164,11 @@ impl State {
         kind: kind.clone(),
         paused: false,
         pending: vec![],
+        observed: None,
       });
+    if q.observed.is_some() {
+      return Err(format!("{queue} is read-only. Choose a workflow queue"));
+    }
     if q.kind != kind {
       return Err(format!("{queue} is a {} queue", q.kind));
     }
@@ -224,6 +237,32 @@ impl State {
   }
 }
 
+/// Resolve the package published by the current successful attempt, including retries.
+pub(crate) fn published_package(root: &Path, key: &str) -> Query<String> {
+  let state = store::read(root)?;
+  let job = state.find(key)?;
+  if job.task.action != "compile"
+    || !matches!(
+      job.task.executor,
+      crate::workflow::plan::Executor::Remote { .. }
+    )
+  {
+    return Err("Expected a remote compile job".into());
+  }
+  let last = job.attempts.last().ok_or("No compile attempt yet")?;
+  if job.state != "done" || last.state != "done" || last.end.is_none() {
+    return Err("The latest compile attempt has not succeeded".into());
+  }
+  let record = std::fs::read(last.location.join("report.json")).map_err(error)?;
+  let receipt: Value = serde_json::from_slice(&record).map_err(error)?;
+  let package = job.package_key();
+  if receipt["summary"]["package"] != package || receipt["incomplete"] != false {
+    return Err("Compile publication does not match the selected job".into());
+  }
+  identifier(&package)?;
+  Ok(package)
+}
+
 pub(crate) fn producer(root: &Path, key: &str, output: Option<&str>) -> Query<(String, Value)> {
   let state = store::read(root)?;
   let job = state.find(key)?;
@@ -269,20 +308,30 @@ pub(crate) fn submit(root: &Path, tasks: Vec<Task>, opts: Submission) -> Query<R
     "reason",
     "location",
   ]);
-  let mut state = store::read(root)?;
-  let batch = if opts.preview || eligible == 0 {
-    state.insert(tasks, &opts)?
+  let (batch, state) = if opts.preview || eligible == 0 {
+    let mut state = store::read(root)?;
+    let batch = state.insert(tasks, &opts)?;
+    (batch, state)
   } else {
     let batch = store::edit(root, "submit", |s| s.insert(tasks, &opts))?;
     if !opts.enqueue {
-      start(root, opts.background)?;
+      start(root, opts.background, None)?;
     }
-    state = store::read(root)?;
-    batch
+    (batch, store::read(root)?)
   };
   let mut counts = BTreeMap::<String, usize>::new();
   for job in state.jobs.values().filter(|j| j.batch == batch) {
     let mut row = job.row();
+    if let crate::workflow::plan::Executor::Schedule {
+      preview: Some(plan),
+      ..
+    } = &job.task.executor
+    {
+      row["plan"] = plan.clone();
+      row["loads"] = plan["planned_groups"].clone();
+      row["requests"] = plan["scheduled_requests"].clone();
+      report.extend_columns(&["loads", "requests"]);
+    }
     if opts.preview && row["state"] == "pending" {
       row["state"] = json!("eligible")
     }
@@ -302,15 +351,22 @@ pub(crate) fn submit(root: &Path, tasks: Vec<Task>, opts: Submission) -> Query<R
     report.rows.push(row);
   }
   let submitted = !opts.preview && eligible > 0;
-  let query = submitted.then(|| format!("specferry manage jobs --batch {batch}"));
+  let query = submitted.then(|| format!("specferry manage queues --name {}", opts.queue));
+  let jobs = submitted.then(|| {
+    format!(
+      "specferry manage jobs --in-queue {} --batch {batch}",
+      opts.queue
+    )
+  });
   report.summary = json!({"preview":opts.preview,"batch":submitted.then_some(batch),
-    "eligible":eligible,"candidates":total,"counts":counts,"queue":opts.queue,"query":query});
+    "eligible":eligible,"candidates":total,"counts":counts,"queue":opts.queue,"query":query,
+    "jobs_query":jobs});
   Ok(report)
 }
 
-fn start(root: &Path, background: bool) -> Query<()> {
+fn start(root: &Path, background: bool, compile_slots: Option<u8>) -> Query<()> {
   if !background {
-    return execute::drain(root);
+    return execute::drain(root, compile_slots);
   }
   let cmd = std::env::current_exe().map_err(error)?;
   let status = std::process::Command::new("systemd-run")
@@ -324,6 +380,7 @@ fn start(root: &Path, background: bool) -> Query<()> {
     .arg(root)
     .arg(cmd)
     .arg("__dispatch")
+    .args(compile_slots.map(|n| format!("--compile-slots={n}")))
     .status()
     .map_err(error)?;
   if !status.success() {
@@ -332,8 +389,8 @@ fn start(root: &Path, background: bool) -> Query<()> {
   Ok(())
 }
 
-pub(crate) fn dispatch(root: &Path) -> Query<Report> {
-  execute::drain(root)?;
+pub(crate) fn dispatch(root: &Path, compile_slots: Option<u8>) -> Query<Report> {
+  execute::drain(root, compile_slots)?;
   Ok(Report::new(&[]))
 }
 
@@ -342,6 +399,14 @@ pub(crate) fn results(root: &Path, key: &str) -> Query<PathBuf> {
 }
 
 pub(crate) fn evidence(root: &Path, key: &str, expected: Option<&str>) -> Query<PathBuf> {
+  evidence_attempt(root, key, expected).map(|(dir, _)| dir)
+}
+
+pub(crate) fn evidence_attempt(
+  root: &Path,
+  key: &str,
+  expected: Option<&str>,
+) -> Query<(PathBuf, usize)> {
   let state = store::read(root)?;
   let job = state.find(key)?;
   if let Some(action) = expected {
@@ -352,14 +417,13 @@ pub(crate) fn evidence(root: &Path, key: &str, expected: Option<&str>) -> Query<
       ));
     }
   }
-  Ok(
-    job
-      .attempts
-      .last()
-      .ok_or("Job has not run")?
-      .location
-      .clone(),
-  )
+  let location = job
+    .attempts
+    .last()
+    .ok_or("Job has not run")?
+    .location
+    .clone();
+  Ok((location, job.attempts.len()))
 }
 
 pub(crate) fn records(root: &Path) -> Query<Vec<Value>> {

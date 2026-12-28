@@ -1,19 +1,49 @@
 use clap::{CommandFactory, Parser};
+use specferry::common::{Options, Report};
 use specferry::workflow::Manage;
 use specferry::{Cli, Command};
 use std::process::ExitCode;
+
+fn failure(message: String, code: u8, json: bool) -> ExitCode {
+  eprintln!("error: {message}");
+  if json {
+    let mut report = Report::new(&[]);
+    report.summary = serde_json::json!({"exit_code":code});
+    report.errors.push(message);
+    let opts = Options {
+      json: true,
+      ..Default::default()
+    };
+    if let Err(e) = report.write(&opts, std::io::stdout().lock()) {
+      if e.kind() != std::io::ErrorKind::BrokenPipe {
+        eprintln!("error: {e}");
+      }
+    }
+  }
+  ExitCode::from(code)
+}
 
 fn main() -> ExitCode {
   if std::env::args_os().len() == 1 {
     return specferry::discovery::print_page(specferry::discovery::homepage());
   }
-  let mut cli = Cli::parse();
+  let mut cli = match Cli::try_parse() {
+    Ok(cli) => cli,
+    Err(e) => {
+      // A flag after -- belongs to the delegated program.
+      let json = std::env::args_os()
+        .skip(1)
+        .take_while(|s| s != "--")
+        .any(|s| s == "--json");
+      if !json || !e.use_stderr() {
+        e.exit();
+      }
+      return failure(e.to_string(), 2, true);
+    }
+  };
   let page = |result: Result<String, String>| match result {
     Ok(text) => specferry::discovery::print_page(text),
-    Err(e) => {
-      eprintln!("error: {e}");
-      ExitCode::FAILURE
-    }
+    Err(e) => failure(e, 1, cli.options.json),
   };
   if let Command::Help(help) = &cli.command {
     if let Some(text) = help.manual() {
@@ -34,6 +64,9 @@ fn main() -> ExitCode {
   }
   if let Command::Analyze(args) = &cli.command {
     if let Err(msg) = args.validate_arguments() {
+      if cli.options.json {
+        return failure(msg, 2, true);
+      }
       Cli::command()
         .error(clap::error::ErrorKind::InvalidValue, msg)
         .exit();
@@ -41,10 +74,7 @@ fn main() -> ExitCode {
   }
   let report = match cli.query() {
     Ok(r) => r,
-    Err(e) => {
-      eprintln!("error: {e}");
-      return ExitCode::FAILURE;
-    }
+    Err(e) => return failure(e, 1, cli.options.json),
   };
   for msg in &report.warnings {
     eprintln!("warning: {msg}");
