@@ -31,6 +31,9 @@ pub(crate) fn fetch(root: &Path, name: &str, output: &Path) -> Query<Report> {
 
 pub(crate) const HOST: &str = "fpga03";
 
+mod publication;
+pub(crate) use publication::published;
+
 // sha256sum -c alone silently accepts compiler scratch files absent from the manifest.
 const VERIFY: &str = r#"
 verify_package() (
@@ -120,7 +123,9 @@ if [[ $5 == disposable ]]; then
   cd "$evidence"
   test -d "$scratch" && test ! -L "$scratch"
   [[ $scratch == "$root"/specferry-export-???????? ]]
+  du -sk "$scratch" >"$evidence/scratch-kib"
   if find -P "$scratch" -xdev -depth -delete; then
+    cp "$evidence/scratch-kib" "$evidence/reclaimed-kib"
     echo "Scratch released"
   else
     echo "Scratch cleanup failed: $scratch" > cleanup-error
@@ -145,6 +150,44 @@ fn ssh() -> Command {
   let mut cmd = Command::new("ssh");
   cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST]);
   cmd
+}
+
+/// NUL-delimited relative path, weight sizes and compiler HTML. No code is loaded from a report.
+pub(crate) fn compiler_reports(key: &str) -> Query<Vec<u8>> {
+  check_name(key)?;
+  let script = r#"set -euo pipefail
+export LC_ALL=C
+path="$HOME/models/SpecFerry/packages/$1"
+[[ -d "$path" && ! -L "$path" ]]
+cd "$path"
+test -s SHA256SUMS
+find . -type f -name model_report.html -print0 | sort -z |
+while IFS= read -r -d '' report; do
+  test "$(stat -c %s "$report")" -le 1048576 || {
+    echo "Oversized compiler report: $report" >&2
+    exit 1
+  }
+  name=$(dirname -- "$report")
+  printf '%s\0' "$name"
+  find "$name" -maxdepth 1 -type f \
+    \( -name model.weight -o -name 'weights-[0-9]*' \) -printf '%s\n' | sort -n
+  printf '\0'
+  cat -- "$report"
+  printf '\0'
+done"#;
+  let quoted = shlex::try_quote(script).map_err(|e| e.to_string())?;
+  let cmd = format!("bash -c {quoted} -- {key}");
+  let output = transfer_output(ssh().arg(cmd), |s| {
+    std::thread::sleep(std::time::Duration::from_secs(s))
+  })?;
+  if !output.status.success() {
+    return Err(format!(
+      "Remote report lookup failed for {key}: {} {}",
+      output.status,
+      String::from_utf8_lossy(&output.stderr)
+    ));
+  }
+  Ok(output.stdout)
 }
 
 /// An exit record belongs to the remote shell and does not prove local publication.
@@ -189,12 +232,54 @@ done"#;
   Ok(report)
 }
 
+// Only remote reads and rsync are repeatable. Compilation has a separate
+// publication check and must never be resubmitted on an ambiguous disconnect.
+fn transfer_output(cmd: &mut Command, delay: impl Fn(u64)) -> Query<std::process::Output> {
+  let mut backoff = [30, 120, 300].into_iter();
+  loop {
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    let transport = matches!(out.status.code(), Some(255))
+      || (cmd.get_program() == "rsync" && matches!(out.status.code(), Some(10 | 30 | 35)));
+    let Some(seconds) = backoff.next().filter(|_| transport) else {
+      return Ok(out);
+    };
+    eprintln!(
+      "Transfer interrupted ({}). Retrying in {seconds}s",
+      out.status
+    );
+    delay(seconds);
+  }
+}
+
+#[test]
+fn transfer_retries_only_connection_failures_and_stops_after_three_retries() {
+  use std::cell::RefCell;
+  for (code, expected) in [(1, vec![]), (0, vec![]), (255, vec![30, 120, 300])] {
+    let delays = RefCell::new(Vec::new());
+    let output = transfer_output(
+      Command::new("sh").args(["-c", &format!("exit {code}")]),
+      |s| delays.borrow_mut().push(s),
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(code));
+    assert_eq!(*delays.borrow(), expected);
+  }
+}
+
 impl Action {
   pub fn run(&self, root: &Path) -> Query<Report> {
     let mut report = Report::new(&["command", "output"]);
     report.summary = json!({"host":HOST,"preview":false});
     let run = |cmd: &mut Command| -> Query<String> {
-      let output = cmd.output().map_err(|e| e.to_string())?;
+      let output = if matches!(self, Action::Fetch { .. })
+        && matches!(cmd.get_program().to_str(), Some("ssh" | "rsync"))
+      {
+        transfer_output(cmd, |s| {
+          std::thread::sleep(std::time::Duration::from_secs(s))
+        })?
+      } else {
+        cmd.output().map_err(|e| e.to_string())?
+      };
       let text = String::from_utf8_lossy(&output.stdout);
       if !output.status.success() {
         return Err(format!(
@@ -228,7 +313,7 @@ impl Action {
         {
           return Err("Resource values must be positive 32-bit MiB counts".into());
         }
-        let script = fs::File::open(script).map_err(|e| e.to_string())?;
+        let input = fs::File::open(script).map_err(|e| e.to_string())?;
         let mut cmd = ssh();
         let script_body = format!("{VERIFY}{COMPILE}");
         let command = shlex::try_quote(&script_body).map_err(|e| e.to_string())?;
@@ -237,10 +322,18 @@ impl Action {
             "bash -c {command} -- {name} {scratch_mib} {package_mib} tmp \
              disposable {memory_mib}"
           ))
-          .stdin(script);
+          .stdin(input);
         let output = cmd.output().map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&output.stdout);
-        if output.status.code() == Some(75)
+        if output.status.code() == Some(255)
+          && text.lines().any(|line| line.starts_with("Evidence "))
+          && publication::after_disconnect(name, script)?
+        {
+          report
+            .warnings
+            .push("SSH disconnected. Confirmed the original publication.".into());
+          report.summary["recovered"] = json!(true);
+        } else if output.status.code() == Some(75)
           && text
             .lines()
             .any(|s| s.starts_with("SpecFerry admission deferred: "))
@@ -267,11 +360,18 @@ impl Action {
         let source = format!("{HOST}:models/SpecFerry/packages/{name}/");
         let relative = Path::new(".cache/transfers").join(name);
         let staging = root.join(&relative);
+        let lock_dir = Path::new(".cache/transfers/.locks");
+        crate::common::output_dir(root, lock_dir).map_err(|e| e.to_string())?;
+        let _lock = crate::common::storage::lock(&root.join(lock_dir).join(name), false)
+          .map_err(|e| format!("Cannot lock transfer {name}: {e}"))?;
+        let fresh = !staging.try_exists().map_err(|e| e.to_string())?;
+        let install;
         let mut sync = Command::new("rsync");
         sync
           .args([
             "-rltp",
             "--partial",
+            "--timeout=180",
             "-e",
             "ssh -o BatchMode=yes -o ConnectTimeout=10",
           ])
@@ -297,7 +397,9 @@ impl Action {
             .map_err(|e| e.to_string())?;
           use std::os::unix::fs::MetadataExt;
           let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).map_err(|e| e.to_string());
-          let copies = if dev(cache)? == dev(parent)? { 2 } else { 1 };
+          let same_device = dev(cache)? == dev(parent)?;
+          install = fresh && same_device;
+          let copies = if same_device && !install { 2 } else { 1 };
           for dir in [cache, parent] {
             let space = run(
               Command::new("df")
@@ -314,13 +416,18 @@ impl Action {
             if free < copies * size + 4096 {
               return Err("Insufficient transfer headroom".into());
             }
-            if copies == 2 {
+            if same_device {
               break;
             }
           }
         }
         let result = run(&mut sync)?;
-        crate::deploy::stage(&staging, output).map_err(|e| e.to_string())?;
+        if install {
+          crate::deploy::install_transfer(&staging, output).map_err(|e| e.to_string())?;
+        } else {
+          crate::deploy::stage(&staging, output).map_err(|e| e.to_string())?;
+        }
+        report.summary["transfer"] = json!(if install { "rename" } else { "copy" });
         ("fetch", result)
       }
     };

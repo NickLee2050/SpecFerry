@@ -114,17 +114,20 @@ pub(super) fn pack_local(
   tail: Option<&Path>,
   dest: &Path,
 ) -> Result<()> {
+  let e4b_tables = || {
+    vec![
+      ("gemma-4-e4b-it", 262144 * 2560 * 2u64),
+      ("gemma-4-e4b-it_per_layer_inputs", 262144 * 42 * 256 * 2u64),
+    ]
+  };
   let (family, tables, segments, embeddings) =
     match (front.file_name().and_then(|s| s.to_str()), tail) {
-      (Some("gemma-4-e4b-it.rknn"), None) => (
-        "gemma4-e4b",
-        GEMMA,
-        vec![front],
-        vec![
-          ("gemma-4-e4b-it", 262144 * 2560 * 2u64),
-          ("gemma-4-e4b-it_per_layer_inputs", 262144 * 42 * 256 * 2u64),
-        ],
-      ),
+      (Some("gemma-4-e4b-it.rknn"), None) => ("gemma4-e4b", GEMMA, vec![front], e4b_tables()),
+      (Some("gemma-4-e4b-it_seg0.rknn"), Some(last))
+        if last.ends_with("gemma-4-e4b-it_seg1.rknn") =>
+      {
+        ("gemma4-e4b", GEMMA, vec![front, last], e4b_tables())
+      }
       (Some("Qwen3.5-9B-llm_seg0.rknn"), Some(last))
         if last.ends_with("Qwen3.5-9B-llm_seg1.rknn") =>
       {
@@ -135,9 +138,14 @@ pub(super) fn pack_local(
           vec![("Qwen3.5-9B-llm", 248320 * 4096 * 2u64)],
         )
       }
-      _ => return Err("Expected one Gemma4-E4B model or ordered Qwen3.5-9B segments".into()),
+      _ => return Err("Expected Gemma4-E4B or Qwen3.5-9B Session files in order".into()),
     };
-  let mut lines = format!("specferry-{family}-c2048-m128-session-v1\n");
+  let layout = if family == "gemma4-e4b" && segments.len() == 2 {
+    "2seg-"
+  } else {
+    ""
+  };
+  let mut lines = format!("specferry-{family}-c2048-{layout}m128-session-v1\n");
   for (i, model) in segments.into_iter().enumerate() {
     let (len, total) = segment(
       model,
@@ -163,12 +171,16 @@ pub(super) fn pack(
   embedding: &Path,
   segments: &[PathBuf],
   capacity: u64,
+  precision: Option<&str>,
   dest: &Path,
 ) -> Result<()> {
-  let (family, precision, width, stem) = match (segments.len(), capacity) {
-    (2, 1024 | 2048) => ("12b", "w4a16", 3840u64, "gemma-4-12b-it"),
-    (4, 2048) => ("14b", "w6a16", 2816, "gemma-4-14b"),
-    _ => return Err("Expected two C1024/C2048 or four C2048 segments".into()),
+  let (family, precision, width, stem) = match (segments.len(), capacity, precision) {
+    (2, 1024 | 2048, None | Some("w4a16")) => ("12b", "w4a16", 3840u64, "gemma-4-12b-it"),
+    (3, 2048, Some("w4a16")) => ("12b", "w4a16-3seg", 3840, "gemma-4-12b-it"),
+    (3, 2048, Some("w6a16")) => ("12b", "w6a16", 3840, "gemma-4-12b-it"),
+    (3, 2048, Some("w8a16")) => ("12b", "w8a16-3seg", 3840, "gemma-4-12b-it"),
+    (4, 2048, None | Some("w6a16")) => ("14b", "w6a16", 2816, "gemma-4-14b"),
+    _ => return Err("Invalid capacity or precision (three segments require --precision)".into()),
   };
   let embedding_bytes = 262144 * width * 2;
   if embedding.metadata()?.len() != embedding_bytes {

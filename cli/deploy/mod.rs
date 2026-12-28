@@ -23,11 +23,11 @@ pub enum Package {
     model: PathBuf,
     #[arg(long)]
     output: PathBuf,
-    /// Second compiled model for Qwen3.5-9B.
+    /// Second compiled model for split Gemma4-E4B or Qwen3.5-9B.
     #[arg(long)]
     tail: Option<PathBuf>,
   },
-  /// Package two Gemma4-12B or four ranked Gemma4-14B Session stages.
+  /// Package Gemma4-12B (two W4 or three stages) or four ranked Gemma4-14B stages.
   PackGemma {
     #[arg(long)]
     embedding: PathBuf,
@@ -37,8 +37,11 @@ pub enum Package {
     tail: PathBuf,
     #[arg(long)]
     output: PathBuf,
-    /// Ordered stage 1 and 2 models for Gemma4-14B W6 C2048.
-    #[arg(long, num_args = 2)]
+    /// Decoder precision from the compiler record. Required for three stages.
+    #[arg(long, value_parser = ["w4a16", "w6a16", "w8a16"])]
+    precision: Option<String>,
+    /// One intermediate model for 12B or two ordered models for 14B W6 at C2048.
+    #[arg(long, num_args = 1..=2)]
     middle: Vec<PathBuf>,
     #[arg(long, default_value = "1024", value_parser = ["1024", "2048"])]
     capacity: String,
@@ -87,6 +90,7 @@ impl Package {
         front,
         tail,
         middle,
+        precision,
         capacity,
         output,
       } => {
@@ -94,7 +98,13 @@ impl Package {
           let mut stages = vec![front.clone()];
           stages.extend_from_slice(middle);
           stages.push(tail.clone());
-          session::pack(embedding, &stages, capacity.parse()?, dir)?;
+          session::pack(
+            embedding,
+            &stages,
+            capacity.parse()?,
+            precision.as_deref(),
+            dir,
+          )?;
           manifest::write(dir)
         })?;
         (output, count)
@@ -115,27 +125,66 @@ fn publish(output: &Path, stage: impl FnOnce(&Path) -> Result<usize>) -> Result<
     return Err(format!("Expected a new package path: {}", output.display()).into());
   }
   let dir = output.with_file_name(format!(".specferry-stage-{}", std::process::id()));
-  let from = CString::new(dir.as_os_str().as_encoded_bytes())?;
-  let to = CString::new(output.as_os_str().as_encoded_bytes())?;
   fs::DirBuilder::new().mode(0o700).create(&dir)?;
   let result = stage(&dir).and_then(|count| {
-    // Both C strings live through the syscall. Paths share a parent filesystem.
-    let rc = unsafe {
-      libc::renameat2(
-        libc::AT_FDCWD,
-        from.as_ptr(),
-        libc::AT_FDCWD,
-        to.as_ptr(),
-        libc::RENAME_NOREPLACE,
-      )
-    };
-    if rc != 0 {
-      return Err(std::io::Error::last_os_error().into());
-    }
+    install(&dir, output)?;
     Ok(count)
   });
   if result.is_err() {
     fs::remove_dir_all(dir)?;
   }
   result
+}
+
+// The caller owns this new staging directory under an exclusive transfer lock.
+// On an error keep it intact so a subsequent fetch can reuse the verified bytes.
+pub(crate) fn install_transfer(dir: &Path, output: &Path) -> Result<usize> {
+  use std::os::unix::fs::PermissionsExt;
+  if !dir.symlink_metadata()?.is_dir() {
+    return Err("Expected a transfer directory".into());
+  }
+  fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+  let count = manifest::verify(dir)?;
+  install(dir, output)?;
+  Ok(count)
+}
+
+fn install(dir: &Path, output: &Path) -> Result<()> {
+  let from = CString::new(dir.as_os_str().as_encoded_bytes())?;
+  let to = CString::new(output.as_os_str().as_encoded_bytes())?;
+  // Both C strings live through the syscall. Paths share a parent filesystem.
+  let rc = unsafe {
+    libc::renameat2(
+      libc::AT_FDCWD,
+      from.as_ptr(),
+      libc::AT_FDCWD,
+      to.as_ptr(),
+      libc::RENAME_NOREPLACE,
+    )
+  };
+  if rc != 0 {
+    return Err(std::io::Error::last_os_error().into());
+  }
+  Ok(())
+}
+
+#[test]
+fn transfers_preserve_failed_sources_and_never_replace_a_destination() {
+  let root = std::env::temp_dir().join(format!("specferry-fetch-{}", std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  let src = root.join("src");
+  let dst = root.join("dst");
+  fs::create_dir(&src).unwrap();
+  fs::write(src.join("data"), b"complete").unwrap();
+  assert!(install_transfer(&src, &dst).is_err());
+  assert!(!dst.exists());
+  manifest::write(&src).unwrap();
+  fs::create_dir(&dst).unwrap();
+  assert!(install_transfer(&src, &dst).is_err());
+  assert!(src.join("data").is_file());
+  fs::remove_dir(&dst).unwrap();
+  assert_eq!(install_transfer(&src, &dst).unwrap(), 1);
+  assert_eq!(fs::read(dst.join("data")).unwrap(), b"complete");
+  assert!(!src.exists());
+  fs::remove_dir_all(root).unwrap();
 }
