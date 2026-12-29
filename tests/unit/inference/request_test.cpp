@@ -83,6 +83,9 @@ void qwen_request() {
   auto request = read_execution_request(directory.path, "ep");
   require(request.maximum == 16 && request.handwritten_ffn_layer == 9);
   require(request.ffn_batch_tokens == 1);
+  directory.write("policy.txt", "248320 128 0 248044 16\n");
+  rejects([&] { read_execution_request(directory.path, "ep"); });
+  directory.write("policy.txt", "248320 128 0 248044 16 1\n");
   directory.write("matmul-feed-forward-layer.txt", "8\n");
   require(read_execution_request(directory.path, "ep").handwritten_ffn_layer == 8);
   directory.write("handwritten-ffn-layer.txt", "8\n");

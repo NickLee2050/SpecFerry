@@ -7,16 +7,26 @@
 仓库根目录用 Rust ≥1.85。只有缺少锁定依赖才需访问软件源，离线查询无需厂商 SDK。
 
 ```sh
-cargo build --locked -p specferry
+cargo build --locked --release -p specferry
+./build/intermediate/cargo/release/specferry manage workspace --publish-cli
 ```
 
-可指定带版本号的 Cargo。默认构建在 `build/` 下自动创建入口。仓库根目录可直接运行 `./build/specferry`，无需设置 PATH。已设 `[host].cargo_home` 时首次构建的 `CARGO_HOME` 也用该缓存。
+也可用一条命令完成首次构建与发布。
+
+```sh
+cargo run --locked --release -p specferry -- manage workspace --publish-cli
+```
+
+可指定带版本号的 Cargo。已设 `[host].cargo_home` 时首次构建的 `CARGO_HOME` 也用该缓存。
+链接成功后可直接用 `./build/intermediate/cargo/release/specferry`。
+发布命令只更新本仓库的[稳定入口](workspace.md#构建目录)，不调度队列，支持 `--dry-run`。
+发布后在仓库根目录可运行 `./build/specferry`，无需设置 PATH。
 
 ### 终端、编辑器与 Codex
 
 仅在可信仓库把构建目录和仓库根加入 PATH，不改用户启动文件或全局设置。
 
-- **Linux VS Code** 在工作区打开新终端，版本库配置与任务共用 PATH。**first build** 可传入 Cargo 路径，后续任务直接用 `specferry`。**Build CLI** 提交本地编译，先查 `specferry manage queues`，调度也可能启动其他未暂停队列。独立重建用 **first build**。
+- **Linux VS Code** 在工作区打开新终端，版本库配置与任务共用 PATH。**first build** 可传入 Cargo 路径，独立构建并发布 Release。**build CLI** 和 **build debug CLI** 提交本地编译，先查 `specferry manage queues`，调度也可能启动其他未暂停队列。
 - **Bash/Zsh** 在普通外部终端每个 Shell 执行一次 `source <(build/specferry manage env --shell)`。
 - **Codex** 按 [AGENTS.md](../AGENTS.md) 仅在获准的开发任务需要且 CLI 缺失或指错仓库时配置，不加会话检查或标记文件。
 
@@ -246,7 +256,11 @@ specferry compile program --name runtime --target rk1828 --implementation all --
 
 本机与 RK1828 构建可用 `rust_bin` 固定同时含 Cargo 和 rustc 的目录。否则先查 PATH，再从新到旧查 `/usr/lib/rust-*/bin`，两者均须满足版本。配置时刷新 CMake 缓存路径。更换 Cargo 缓存后先用 `specferry manage env --exec -- cargo fetch --locked` 再离线构建。
 
-RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#板端构建)。`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
+本地 `compile program` 和 `manage workspace --test` 默认 Release，Rust 使用 `opt-level = 3`。
+显式 `--debug` 只改变本次构建或测试，CMake 调用的 Cargo 同步使用 Debug。
+模型量化、图编译配置、SDK 和监护程序选择维持原设置。
+RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#板端构建)。
+`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
 
 ## 远端模型包
 

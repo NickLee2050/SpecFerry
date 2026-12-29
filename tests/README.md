@@ -12,11 +12,13 @@ SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
 
 ## CPU 检查
 
-按改动选测试。默认工作区测试只离线运行 Cargo，CTest 和 Python 须另跑。
+按改动选测试。默认工作区测试只离线运行 Cargo Release 测试，CTest 和 Python 须另跑。
+用 `--debug` 显式改为 Debug。检查坏输入时保留 Release 测试，不能依赖调试断言。
 
 ```sh
 specferry manage workspace --test --dry-run
 specferry manage workspace --test
+specferry manage workspace --test --debug --filter graph_chain
 ```
 
 C++ 或 Python 检查前，用 `specferry compile program --name runtime --target native --dry-run`
@@ -40,6 +42,29 @@ Python 测试覆盖包、来源及端口完整性，生成策略与 token 数、
 [CTest 定义](CMakeLists.txt)覆盖主机上的生成和请求解析、两端修正约定、SDK 计时及内存预算。
 启用 `BUILD_TESTING` 后 EP、SoC 另有依赖 SDK 的数据和请求检查。
 交叉编译的测试不注册为主机执行。CPU 测试均不打开 NP101。
+
+### 离线复核 NP101 Qwen 快照
+
+对已封存的完整生成记录，用[配对函数](../tools/validate/qwen3_5/batch_pairs.py)
+从 `request.json` 和 `reference.json` 读取重复次数、容量、类型和形状，检查每份文件的字节数。
+它逐头截取已消费位置的键值缓存（KV），在临时目录写入可见部分和配对清单，退出 `with` 后清理。
+下例中的 `fixture` 是参考目录，`device` 是含 `measured.0.*.bin` 的目录，两者都是 `Path`。
+
+```python
+import subprocess
+
+from tools.validate.qwen3_5.batch_pairs import snapshot_batch
+
+with snapshot_batch(fixture, device) as manifest:
+    subprocess.run(
+        ["specferry", "analyze", "output", "--batch", manifest, "--json"],
+        check=True,
+        timeout=60,
+    )
+```
+
+超差时 CLI 输出报告并返回非零状态。该命令仅复核独立张量。
+token、停止原因、消费位置、重置、被遮挡的旧槽、未写槽和资源释放仍由原平台验收程序检查。
 
 ## 显式设备检查
 

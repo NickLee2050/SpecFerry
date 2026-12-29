@@ -27,6 +27,7 @@ pub(super) const JOB_FIELDS: &[&str] = &[
   "precision",
   "devices",
   "compile_host",
+  "build_mode",
   "artifact",
 ];
 

@@ -36,14 +36,20 @@ pub enum Manage {
   Reports(super::reports::Reports),
   /// Inspect workspace layout, run tests or format sources.
   #[command(group(
-    clap::ArgGroup::new("workspace_action").args(["test", "check_format", "format"])
+    clap::ArgGroup::new("workspace_action").args(["test", "check_format", "format", "publish_cli"])
   ))]
   Workspace {
     #[arg(long = "of-job", visible_alias = "job")]
     job: Option<String>,
-    /// Run offline workspace tests. Defaults to the local CPU.
+    /// Publish this checkout's freshly linked Release CLI as build/specferry.
+    #[arg(long, conflicts_with = "job")]
+    publish_cli: bool,
+    /// Run offline workspace tests. Defaults to Release on the local CPU.
     #[arg(long, conflicts_with = "job")]
     test: bool,
+    /// Run tests in Debug mode.
+    #[arg(long, requires = "test")]
+    debug: bool,
     /// Run native Rust tests whose names contain this string. Fail if no test runs.
     #[arg(long, requires = "test")]
     filter: Option<String>,
@@ -111,6 +117,11 @@ impl Manage {
       Self::Jobs(j) => j.run(root, opts),
       Self::Reports(reports) => reports.run(),
       Self::Workspace {
+        publish_cli: true,
+        dry_run,
+        ..
+      } => crate::build::publish_cli(root, *dry_run),
+      Self::Workspace {
         check_format,
         format,
         check,
@@ -121,13 +132,20 @@ impl Manage {
       }
       Self::Workspace {
         test: true,
+        debug,
         target,
         filter,
         dry_run,
         ..
       } => {
         let config = super::local_target(root, target.as_slice(), vec![])?;
-        crate::build::test(root, &config, *dry_run, filter.as_deref())
+        crate::build::test(
+          root,
+          &config,
+          crate::config::Mode::from_debug(*debug),
+          *dry_run,
+          filter.as_deref(),
+        )
       }
       Self::Workspace { job: None, .. } => crate::config::inspect(root),
       Self::Workspace { job: Some(id), .. } => {

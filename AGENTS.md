@@ -6,6 +6,7 @@
 
 ### 开发期间
 
+- CLI、本地执行器、监护程序及日常测试默认 Release。首次自举用 `cargo build --locked --release -p specferry`，成功后用 `./build/intermediate/cargo/release/specferry manage workspace --publish-cli` 发布。先确认旧入口已闲置，未知文件保留。调试用 `compile program --debug` 或 `manage workspace --test --debug`，调试和隔离构建不得替换默认入口。
 - 项目支持的构建、部署、队列、测试和分析都先用 `specferry`。只保留 `compile`、`bench`、`analyze`、`manage`、`help` 五个入口，不恢复旧语法。写或复用脚本前查 `specferry help commands --compact`、相关 `--help` 和 `specferry help profiles`。新组合先用 `--dry-run` 预览（若支持）。离线测试用 `specferry manage workspace --test`。
 - 命令直接写程序名，不加例行环境变量前缀。目标环境用 `specferry manage env --target TARGET --exec -- ...`。不为本地初始化常开交互式 Shell。无需每次检查 PATH。命令缺失或指向其他仓库时，获准开发后按[环境说明](docs/specferry.md#终端编辑器与-codex)处理，必要时才用 Cargo 构建。Codex 按需在本仓库忽略的 `.codex/config.toml` 中配置 PATH，保留原设置。当前会话 PATH 尚未更新时直接调用本仓库程序。只读任务不初始化，不改用户或系统配置。
 - 队列用 `manage queues` 和 `manage jobs`。先确认控制器、执行配置、合组能力和固定时限。区分提交、观察、实际执行。外部队列由原控制器管理，登记观察不会调度任务或复用已加载模型。预览、产物、历史释放标记都不能证明当前允许上板。参见[工作流](docs/cli/workflows.md)及[命令参考](docs/cli/reference.md)。

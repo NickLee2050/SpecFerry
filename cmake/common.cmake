@@ -1,3 +1,11 @@
+# Keep nested Cargo builds in the same profile as their CMake consumers.
+set(SPECFERRY_CARGO_MODE release)
+set(SPECFERRY_CARGO_FLAGS --release)
+if(mode STREQUAL "debug")
+  set(SPECFERRY_CARGO_MODE debug)
+  set(SPECFERRY_CARGO_FLAGS "")
+endif()
+
 # Shared data contracts and integrity checks do not depend on the device SDK.
 add_library(np101_data
   framework/devices/np101/api/tensor_spec.cpp
@@ -51,12 +59,14 @@ if(SPECFERRY_RUST_SUPERVISOR)
   endif()
   find_program(SPECFERRY_CARGO cargo REQUIRED)
   add_custom_target(specferry_supervise ALL
-    COMMAND "${SPECFERRY_CARGO}" build --offline --locked --release -p specferry-supervise
+    COMMAND "${SPECFERRY_CARGO}" build --offline --locked ${SPECFERRY_CARGO_FLAGS}
+            -p specferry-supervise
             --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
             --target-dir "${CMAKE_BINARY_DIR}/cargo"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPECFERRY_RUNTIME_DIR}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${CMAKE_BINARY_DIR}/cargo/release/specferry_supervise" "${SPECFERRY_RUNTIME_DIR}"
+            "${CMAKE_BINARY_DIR}/cargo/${SPECFERRY_CARGO_MODE}/specferry_supervise"
+            "${SPECFERRY_RUNTIME_DIR}"
     BYPRODUCTS "${SPECFERRY_RUNTIME_DIR}/specferry_supervise"
     USES_TERMINAL VERBATIM)
 else()
