@@ -28,13 +28,13 @@ The [capacity estimates](../experiments/qwen4-capacity.md) cover other model siz
 Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.85 or later and the matching RKNN3
 runtime and headers. The board binary reads token IDs. Model conversion, tokenization
 and CPU reference generation happen separately. Run `cargo fetch --locked` once before offline builds.
-使用[后端实现对照](../../specferry.md#后端实现对照)中的 CLI 命令构建 Qwen4 和 Gemma Session。
-先运行 `specferry compile program --name runtime --target rk1828 --implementation all --dry-run`
-检查计划，确认后去掉 `--dry-run`。下例手动构建 C++ 桥接库，使用本地归档的 RKNN3 1.2.0
-头文件和系统运行库，需先让终端找到 Cargo。
+For Qwen4 and Gemma Session comparisons, use [the CLI build](../../specferry.md#backend-parity-workflow)
+with `specferry compile program --name runtime --target rk1828 --implementation all`. The manual C++ bridge example below
+assumes the locally archived RKNN3 1.2.0 headers and a system RKNN3 library.
+If Cargo is outside `PATH`, add its toolchain directory first.
 
 ```bash
-build_dir="$PWD/.cache/build/rk1828-bridge"
+build_dir="$PWD/build/checks/rk1828-bridge"
 cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSPECFERRY_TARGET=rk1828 -DSPECFERRY_BUILD_RK1828_RUST=ON \
   -DRKNN3_INCLUDE_DIR="$PWD/.cache/rk1828/sdk-1.2.0/include"

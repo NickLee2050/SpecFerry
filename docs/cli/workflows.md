@@ -1,6 +1,6 @@
 # SpecFerry 工作流
 
-[安装](../specferry.md#构建与试用) · [参数](reference.md) · [选择测试](../rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)。先用 `specferry manage queues` 确认执行方。操作前读记录，历史 `running` 事件不能证明进程仍在，资源释放以监护记录为准。
+[安装](../specferry.md#构建与试用) · [参数](reference.md) · [选择测试](../rk1828/performance/benchmark-turnaround.md#选择测试层级)。先用 `specferry manage queues` 确认执行方。操作前读记录，历史 `running` 事件不能证明进程仍在，资源释放以监护记录为准。
 
 | 执行方 | 查询 | 控制 |
 |---|---|---|
@@ -247,7 +247,7 @@ requests = ".cache/requests/dinner-96.tsv"
 
 先预览，通过[设备检查][board]后把 `--dry-run` 换成 `--background` 提交。仅在[有限请求组](../specferry.md#调度有限的-rk1828-请求组)内共用加载。
 
-[board]: ../rk1828/deployment/inference-roadmap.md#before-any-future-board-work
+[board]: ../rk1828/deployment/inference-roadmap.md#再次上板前
 
 ```sh
 specferry bench model --artifact qwen4-9b-a3b-w6 --workload dinner-96 \
@@ -261,7 +261,7 @@ specferry bench model --artifact qwen4-9b-a3b-w6 --workload dinner-96 \
 用 `specferry bench requests --profile PROFILE --mode independent --location TABLE` 预览，按上述清单与监护，用 `bench model --artifact ID --workload NAME --in-queue QUEUE` 提交。两种配置都用 W8A16，逐项独立启动，不执行被观察目录中的脚本。
 
 - `qwen4-hybrid-w8` 用四卡 C128。绑定名为 `llm-session`，实际 SpecFerry 计算 L0 和逐层嵌入（PLE），Session 跑 L1–39。即便贪心 ID 相同也只作混合诊断，不计两端覆盖和速度对照。普通请求表先放短测。监护在 `DIR SECONDS PROFILE` 后接收输入文件和上限。保存 `ids=[…] ttft_s=… wall_s=…` 行，参考 token 写 `expected.ids`。
-- `qwen4-shared-expert-w8` 单卡 `specferry`，`layers="0"`、`component="shared-expert"`，省略容量、核数和宽度。TSV 用 `tag`、`case`、`seconds`。监护接收用例目录名。共享专家回放需另备匹配的外部执行器和监护程序，保留 `stdout.log`、`outputs/*.f16`、`expected.f32` 的 16 行参考。
+- `qwen4-shared-expert-w8` 单卡 `specferry`，`layers="0"`、`component="shared-expert"`，省略容量、核数和宽度。TSV 用 `tag`、`case`、`seconds`。监护接收用例目录名。运行[共享专家](../../framework/devices/rk1828/README.md#共享专家回放)，保留 `stdout.log`、`outputs/*.f16`、`expected.f32` 的 16 行参考。
 
 `joined-1-64-1`、`joined-1-32-1`、`joined-1-16-1` 把 128 行分给 2/4/8 个单核图。CLI 取 16 轮中位数，FP16 行与重复的 FP32 参考比较。零行、非有限值、不稳定、余弦低于 0.99、相对 L2 超过 0.1 或设备复用与主机输出不等均排除。两种配置释放检查后将数值失败保存在 `diagnostic.json`。
 

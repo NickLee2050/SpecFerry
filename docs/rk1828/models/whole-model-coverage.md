@@ -362,6 +362,69 @@ also restricts supported layouts. Proceed in this order.
    A missing adapter is a porting task. Record any actual unsupported operation
    before ruling out conversion. Stop at the first reproducible incompatibility.
 
+#### Grouped MoE Session hold
+
+The adapter exported local L0 and global L5 with eight groups of eight experts.
+Before quantization, routing IDs, scaled weights, dense output and KV matched
+the CPU reference. Both W6 Session graphs compiled. The local graph reports
+a 1024-token window with 2048 rotary positions. Keep these lengths separate.
+
+| Layer | Command bytes | Estimated MiB including duplicate IO | Device result |
+|---|---:|---:|---|
+| L0 | 4,607,488 | 392.21 | First 128 rows failed before valid output |
+| L5 | 4,992,512 | 416.27 | Withheld |
+
+On December 23 the same card passed the W8 control immediately before L0
+and returned ACK_FAIL on that control afterwards. This occurred on a different
+card from the December 20 incident. The cause remains unknown.
+Hold both original TopK probes and their full conversion. The four-stage
+8/8/8/6 split and hidden-state forwarding are unverified on hardware. See the local incident ledger
+and `.cache/rk1828/moe-session-Dw2Fawo4/` for the separate controllers.
+
+The replacement counts higher scores and breaks ties by ascending ID, avoiding
+dynamic index consumers. W6 C2048 L0/L5 probes ran 128 rows in 37.118/38.899 ms
+with no new hardware fault. Cosine against FP32 was 0.983152/0.993679, but
+L0's worst row was 0.714830 and the split comparison reached only 0.989252.
+This permits diagnostic offline compilation only. The cause of ACK_FAIL remains
+unconfirmed. Preserve `.cache/rk1828/gemma-session-diagnostic-1854/`.
+
+#### Gemma4-14B-A4B host-selected experts
+
+At M16, returning TopK values and indices worked on one and eight cores.
+Masks and weighted expansion from supplied indices matched exactly. A single-core
+graph consuming fresh TopK indices (cast, broadcast subtraction and packed output)
+returned ACK_FAIL without explicit Gather. Keep it on hold. This does not identify
+the failing instruction or prove that the Session failure has the same cause.
+
+The W6 C512 M16 split in `gemma4/routed_layer.py` passed the floating-point
+layer and KV checks for L0 and L5. Both pairs compiled. The single-core producer
+returns KV and probabilities and keeps the residual for the eight-core FFN.
+Only routing probabilities and scales cross the host boundary for selection
+(4 KiB per chunk). The probe also transfers layer inputs, KV and final outputs.
+The two residual ports agree on core 0, FP16 shape and 90,112 bytes.
+Both M16 probes borrowed the residual directly. Median first-block time including
+history initialization was 28.13 ms (L0) and 45.74 ms (L5). Output relative L2
+was 1.80% and 1.31%, KV 1.35% and 2.27%. Each selected 127/128 reference experts.
+In the subsequent multi-chunk replay, incremental KV writes reduced M128 total
+time from 127.23 to 118.60 ms (L0) and 159.80 to 145.16 ms (L5). These are
+isolated layers. With SpecFerry M128 scores, ranks eight and nine tied in 5/128
+rows at L5 and none at L0. A threshold alone cannot guarantee exactly eight
+experts. This does not establish how Session selects experts or why it failed.
+
+Four cards held all 30 W6 C512 layers with CPU expert selection. Median Prefill
+times over three runs were 2.154, 4.251, 6.362 and 8.483 s at 128, 256, 384 and
+512 inputs. Last hidden rows were bitwise stable. First IDs matched grouped M1
+except at 128 (100 vs 236909). These timings exclude wide-bank release and
+head loading. For generation, `--routed-generate BANK M1_BASE IDS MAX_NEW --greedy`
+keeps compact updates in host history, releases the wide bank, then loads the
+head. The first Decode step opens M1 and uploads full history. Subsequent steps
+write one row. At capacity only the first prediction is possible.
+
+The held L0 Session ONNX routes TopK indices to Unsqueeze and Cast. The public
+RKNN3 1.2.0 header exposes no per-router callback. Check the actual compiled
+consumers before assuming a common failure. A Session graph with fixed routing
+can isolate the dependency but cannot validate input-dependent generation.
+
 ## Context and long outputs
 
 ### C512 to C2048

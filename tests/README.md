@@ -2,7 +2,7 @@
 
 本指南涵盖两平台的离线测试与 NP101 工具。代码分工见[架构](../docs/development.md)，
 SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
-[RK1828 测试选择](../docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)
+[RK1828 测试选择](../docs/rk1828/performance/benchmark-turnaround.md#选择测试层级)
 选最小有效硬件测试。
 
 ## 目录
@@ -119,4 +119,4 @@ OPT 编译 Prefill 包复用 M1 KV 输入及临时输出，每层须先提交再
 
 基于私有偏移的 EP Verify 拦截和独立 `shared-residual` 布局已停用。
 采用该布局的固定包须配原运行器及二进制。完整 M8 仍在内部共享残差缓冲，仅发布必要输出。
-见 [NP101 结论](../docs/np101-status.md#retired-paths-and-interface-limits)。
+见 [NP101 结论](../docs/np101-status.md#已停路径与接口限制)。

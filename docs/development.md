@@ -22,7 +22,7 @@
 
 ## RK1828 源码与输出
 
-Rust 模块与图约定见[执行器指南](../framework/devices/rk1828/README.md)。模型加载和执行放 `framework/models/<family>/rk1828/`，Python 导出器放 `tools/deploy/export/rk1828/`。见 [fpga03 编译条件](rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)及[测量约定](rk1828/deployment/inference-roadmap.md#measurement-contract)。SpecFerry 与 Session 混合路径只用于诊断。
+Rust 模块与图约定见[执行器指南](../framework/devices/rk1828/README.md)。模型加载和执行放 `framework/models/<family>/rk1828/`，Python 导出器放 `tools/deploy/export/rk1828/`。见 [fpga03 编译条件](rk1828/deployment/inference-roadmap.md#在-fpga03-离线编译)及[测量约定](rk1828/deployment/inference-roadmap.md#测量规则)。SpecFerry 与 Session 混合路径只用于诊断。
 
 ## NP101 执行
 
@@ -55,17 +55,17 @@ EP/SoC 共用模型与算子，CMake 在 `framework/devices/np101/api/{ep,soc}/`
 - Context 晚于图和张量释放，先关使用方再关存储所有者。共享 `WeightBank` 只计一次，SDK 工作区另测。
 - `vsi_nn_AddNode` 按公开字段赋值，不清空参数联合体、不释放 SDK 的局部资源。固定张量绑定，映射追加 KV 时只写当前槽，包含映射、缓存同步及解除映射。
 - Qwen 的 `inference::generate_tokens` 统一调度。混合层仅处理有效 token。Decode 可填充独立 FFN 批次以共用权重，填充不得推进 KV 或递归状态。
-- 混合层先写待提交状态，复制到正式存储后才推进。FFN 集成提交须保持 NBG 导入端口不变，外加复制端口曾[破坏输出](np101-status.md#maintained-soc-model-paths)。
+- 混合层先写待提交状态，复制到正式存储后才推进。FFN 集成提交须保持 NBG 导入端口不变，外加复制端口曾[破坏输出](np101-status.md#维护中的soc模型路径)。
 - 完整 M8 复用上层输出作残差输入，只发布最后需要的结果。拒读未发布或过期诊断。前缀修正另见[状态与重算约定](endpoint-correction.md)。
 - SDK 失败即停，不能从部分更新状态继续。显式 `close()` 报释放错误，析构尽力释放且不掩盖异常。
 
-生成后 `framework/inference/report.cpp` 写 `generated_tokens`、`decode_intervals`、`output_tokens_per_second`、`decode_tokens_per_second`。未定义速率为 JSON `null`，Python 独立复核[汇总指标](np101-status.md#measurement-definitions)。逐调用跟踪只供诊断，同负载关/开/关检查开销。
+生成后 `framework/inference/report.cpp` 写 `generated_tokens`、`decode_intervals`、`output_tokens_per_second`、`decode_tokens_per_second`。未定义速率为 JSON `null`，Python 独立复核[汇总指标](np101-status.md#计量定义)。逐调用跟踪只供诊断，同负载关/开/关检查开销。
 
 ### 独立监护
 
 `specferry_supervise` 不依赖 SDK，模型独立进程组，标准输入接 `/dev/null`。默认 C++，主机可选 `SPECFERRY_RUST_SUPERVISOR`。SoC 交叉包必须用已登记的 `cpp-process-v1`。标准构建将监护和运行程序放在[同一个目录](workspace.md#构建目录)。独立构建的 EP 测试还支持从构建树的 `bin/` 查找监护。
 
-监护独立执行[固定时限](np101-recovery.md#deadlines)，不受 Python 采样和存储延迟影响。SoC 只接收一次就绪时间戳。Python 检查 SDK 身份、内存余量、完整内核、观察及释放，通过私有通道发送停止原因。通道关闭或适配器退出即停子进程。监护唤醒暂停的子进程后向进程组发终止信号，宽限到期升级为 SIGKILL 并报告残留。
+监护独立执行[固定时限](np101-recovery.md#时限)，不受 Python 采样和存储延迟影响。SoC 只接收一次就绪时间戳。Python 检查 SDK 身份、内存余量、完整内核、观察及释放，通过私有通道发送停止原因。通道关闭或适配器退出即停子进程。监护唤醒暂停的子进程后向进程组发终止信号，宽限到期升级为 SIGKILL 并报告残留。
 
 适配器据启动消息写 `child-start.json`，仅监护程序写最终 `child.json`。发布、退出或释放不完整则留证停板。监护无法恢复不可中断的驱动操作，按[恢复规则](np101-recovery.md)处理。
 
