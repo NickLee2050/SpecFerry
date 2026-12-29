@@ -754,6 +754,126 @@ fn observed_snapshot_release_is_separate_from_acceptance_and_controls() {
 }
 
 #[test]
+fn local_build_profiles_preserve_old_jobs_and_reject_remote_debug() {
+  let tree = workspace("build-mode");
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  let build = ["compile", "program", "--target", "native", "--name", "cli"];
+  let preview = |opts: &[&str]| run(&[&build[..], &["--dry-run"], opts].concat(), 0);
+  assert_eq!(preview(&[])["rows"][0]["build_mode"], "Release");
+  assert_eq!(preview(&["--debug"])["rows"][0]["build_mode"], "Debug");
+  run(
+    &[
+      "compile",
+      "program",
+      "--target",
+      "native",
+      "--name",
+      "compiler-smoke",
+      "--debug",
+      "--dry-run",
+    ],
+    1,
+  );
+  run(
+    &[
+      "bench",
+      "program",
+      "--name",
+      "cli",
+      "--target",
+      "native",
+      "--debug",
+      "--dry-run",
+    ],
+    1,
+  );
+  assert!(!tree.0.join(".cache").exists());
+
+  let submit = |name: &str, flags: &[&str]| {
+    run(
+      &[&build[..], &["--enqueue", "--job-name", name], flags].concat(),
+      0,
+    )
+  };
+  submit("old-cli", &[]);
+  submit("new-cli", &[]);
+  submit("debug-cli", &["--debug"]);
+  let path = tree.0.join(".cache/specferry/scheduler/state.json");
+  let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+  let old = &mut state["jobs"]["job-000000000001"]["task"];
+  old.as_object_mut().unwrap().remove("build_mode");
+  fs::write(path, state.to_string()).unwrap();
+  let jobs = run(
+    &[
+      "manage",
+      "jobs",
+      "--in-queue",
+      "compile",
+      "--fields",
+      "job,build_mode",
+    ],
+    0,
+  );
+  for (job, mode) in [
+    ("old-cli", "Debug"),
+    ("new-cli", "Release"),
+    ("debug-cli", "Debug"),
+  ] {
+    let row = jobs["rows"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|r| r["job"] == job)
+      .unwrap();
+    assert_eq!(row["build_mode"], mode);
+  }
+}
+
+#[test]
+fn failed_cli_link_keeps_the_old_entry_and_debug_jobs_pin_the_right_file() {
+  use std::os::unix::fs::{symlink, PermissionsExt};
+  let tree = workspace("cli-artifacts");
+  tree.write(".specferry/local.toml", "[host]\nrust_bin='rust'");
+  tree.write("rust/rustc", "");
+  tree.write("rust/cargo", "#!/bin/sh\necho 'link failed' >&2\nexit 8\n");
+  fs::set_permissions(tree.0.join("rust/cargo"), fs::Permissions::from_mode(0o700)).unwrap();
+  let entry = tree.0.join("build/specferry");
+  tree.write("build/intermediate/cargo/debug/specferry", "legacy");
+  symlink("intermediate/cargo/debug/specferry", &entry).unwrap();
+  let build = ["compile", "program", "--name", "cli", "--target", "native"];
+  let failed = query(&tree.0, &build, 1);
+  assert_eq!(failed["rows"][0]["state"], "failed");
+  assert!(failed["rows"][0]["reason"]
+    .as_str()
+    .unwrap()
+    .contains("link failed"));
+  assert_eq!(fs::read_to_string(&entry).unwrap(), "legacy");
+
+  fs::remove_file(&entry).unwrap();
+  tree.write("build/intermediate/cargo/release/specferry", "release");
+  symlink("intermediate/cargo/release/specferry", &entry).unwrap();
+  tree.write(
+    "rust/cargo",
+    r#"#!/bin/sh
+set -eu
+path="$PWD/build/intermediate/cargo/debug/specferry"
+printf debug > "$path"
+chmod 700 "$path"
+printf '{"reason":"compiler-artifact","target":{"name":"specferry"},"executable":"%s",' "$path"
+printf '"profile":{"test":false,"opt_level":"0"}}\n'
+"#,
+  );
+  let debug = query(&tree.0, &[&build[..], &["--debug"]].concat(), 0);
+  let job = &debug["rows"][0];
+  let snapshot = format!(
+    ".cache/build/workflow/{}-1/specferry",
+    job["id"].as_str().unwrap()
+  );
+  assert_eq!(fs::read_to_string(tree.0.join(snapshot)).unwrap(), "debug");
+  assert_eq!(fs::read_to_string(entry).unwrap(), "release");
+}
+
+#[test]
 fn workspace_filters_and_format_preview_are_read_only() {
   let tree = workspace("developer-preview");
   let run = |args: &[&str], code| {
@@ -764,6 +884,29 @@ fn workspace_filters_and_format_preview_are_read_only() {
     )
   };
   let tests = run(&["--test", "--filter", "observed_"], 0);
+  assert_eq!(tests["summary"]["build_mode"], "Release");
+  assert!(tests["rows"][0]["command"]
+    .as_str()
+    .unwrap()
+    .contains(" --release"));
+  let debug = run(&["--test", "--debug"], 0);
+  assert_eq!(debug["summary"]["build_mode"], "Debug");
+  assert!(!debug["rows"][0]["command"]
+    .as_str()
+    .unwrap()
+    .contains(" --release"));
+  run(&["--debug"], 2);
+  run(&["--test", "--publish-cli"], 2);
+  let soc = run(&["--test", "--target", "np101-soc", "--debug"], 0);
+  assert_eq!(soc["total"], 2);
+  assert!(soc["rows"][0]["command"]
+    .as_str()
+    .unwrap()
+    .contains("np101-soc/default/debug"));
+  assert!(soc["rows"][0]["command"]
+    .as_str()
+    .unwrap()
+    .contains("-DCMAKE_BUILD_TYPE=Debug"));
   assert!(tests["rows"][0]["command"]
     .as_str()
     .unwrap()

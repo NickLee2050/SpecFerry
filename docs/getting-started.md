@@ -24,9 +24,9 @@ EP 由 x86 主机经 PCIe 控制，SoC 在 RISC-V 板上执行。从仓库根目
 specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
 ```
 
-VS Code 的 clangd 通过 `.clangd` 读取 `build/intermediate/compile_commands.json`，重新配置相应的 CMake 目录可切换编译数据库。自选目录时用 `--compile-commands-dir` 指定。
+VS Code 的 clangd 通过 `.clangd` 读取 `build/intermediate/compile_commands.json`，重新配置相应的 Release 目录可切换编译数据库。Debug 或自选目录可用 `--compile-commands-dir` 指定。
 
-CLI 将程序写入 `build/runtime/<target>/default/release/`。提交前用 `specferry manage queues` 查排队任务。以下示例说明如何直接配置相同的[构建目录](workspace.md#构建目录)。
+CLI 默认将程序写入 `build/runtime/<target>/default/release/`。`--debug` 写入相邻的 `debug/`，打包工具仍默认取 Release。提交前用 `specferry manage queues` 查排队任务。以下示例说明如何直接配置相同的[构建目录](workspace.md#构建目录)。
 
 ### EP
 

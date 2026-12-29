@@ -1,6 +1,6 @@
 //! QwenRows writes 56 layer tensors, a token stream and two TSV indices.
 //! Treat the indices as part of the comparison, never as floating point data.
-use super::{compare_tensors, Report, Result};
+use super::{compare_tensors, Comparator, Report, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -136,6 +136,7 @@ fn tensors(rows: usize) -> Vec<(String, usize, &'static str, Vec<usize>)> {
 }
 
 pub(super) fn compare(
+  comparator: &mut Comparator,
   expected: &Path,
   actual: &Path,
   names: BTreeSet<String>,
@@ -177,7 +178,7 @@ pub(super) fn compare(
       );
     }
   }
-  let mut report = compare_tensors(expected, actual, common, atol, rtol, bitwise)?;
+  let mut report = compare_tensors(comparator, expected, actual, common, atol, rtol, bitwise)?;
   report.extend_columns(&[
     "layer",
     "kind",
@@ -238,7 +239,7 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::validate::snapshots;
+  use crate::validate::Kernel;
   use std::io::{Seek, SeekFrom, Write};
 
   fn sample(dir: &Path) -> Result<()> {
@@ -272,8 +273,9 @@ mod tests {
     let b = root.join("b");
     sample(&a)?;
     sample(&b)?;
-    let compare = || snapshots(&a, &b, 0., 0., true);
-    let r = compare()?;
+    let mut comparator = Comparator::new(4, Kernel::Auto)?;
+    let compare = |pool: &mut Comparator| pool.snapshots(&a, &b, 0., 0., true);
+    let r = compare(&mut comparator)?;
     assert_eq!(r.summary["identical_files"], 59);
     assert_eq!(r.summary["tensors"], 56);
     assert!(r.errors.is_empty());
@@ -283,7 +285,7 @@ mod tests {
       file.seek(SeekFrom::Start(65536))?;
       file.write_all(&(-0f32).to_le_bytes())?;
     }
-    let r = compare()?;
+    let r = compare(&mut comparator)?;
     assert_eq!(r.summary["identical_files"], 57);
     assert_eq!(r.summary["different_layers"], json!([2, 10]));
     assert_eq!(r.summary["first_difference"], "l10-recur.f32");
@@ -298,13 +300,13 @@ mod tests {
       b.join("tokens.u32"),
       [1u32, 0, 0, 0].map(u32::to_le_bytes).concat(),
     )?;
-    let r = snapshots(&a, &b, 10., 10., false)?;
+    let r = comparator.snapshots(&a, &b, 10., 10., false)?;
     assert_eq!(r.summary["failed_tensors"], 0);
     assert_eq!(r.summary["passed"], false);
     assert_eq!(r.summary["identical_files"], 55);
     assert_eq!(r.rows[2]["first_failed_index"], 0);
     fs::write(b.join("blocks.tsv"), "position\twidth\tvalid\n1\t128\t3\n")?;
-    assert!(compare().is_err());
+    assert!(compare(&mut comparator).is_err());
     fs::write(b.join("blocks.tsv"), "position\twidth\tvalid\n0\t128\t2\n")?;
     fs::write(
       b.join("state.tsv"),
@@ -316,7 +318,7 @@ mod tests {
       b.join("tokens.u32"),
       [0u32, 0, 248044].map(u32::to_le_bytes).concat(),
     )?;
-    assert!(compare().is_err()); // Live KV shape still contains three positions.
+    assert!(compare(&mut comparator).is_err()); // Live KV shape still contains three positions.
     for layer in (3..LAYERS).step_by(4) {
       let name = format!("l{layer}-kv.f16");
       fs::OpenOptions::new()
@@ -324,14 +326,14 @@ mod tests {
         .open(b.join(name))?
         .set_len(2 * 2 * 256 * 4 * 2)?;
     }
-    let r = compare()?;
+    let r = compare(&mut comparator)?;
     assert_eq!(r.summary["shape_mismatches"].as_array().unwrap().len(), 8);
     assert_eq!(r.summary["failed_tensors"], 10);
     assert_eq!(r.summary["actual_stop_reason"], "eos");
     for dir in [&a, &b] {
       fs::remove_file(dir.join("l13-recur.f32"))?;
     }
-    assert!(compare().is_err());
+    assert!(compare(&mut comparator).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
   }

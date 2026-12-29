@@ -42,7 +42,7 @@ cmake --build "$build_dir"
 ctest --test-dir "$build_dir" --output-on-failure
 SPECFERRY_RK1828_BRIDGE_DIR="$build_dir/bin" \
   LD_LIBRARY_PATH="$build_dir/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  cargo test --offline --locked --lib --bin specferry_rk1828_qwen4_generate \
+  cargo test --offline --locked --release --lib --bin specferry_rk1828_qwen4_generate \
   --manifest-path framework/devices/rk1828/Cargo.toml --target-dir "$build_dir/cargo"
 ```
 
@@ -69,7 +69,7 @@ For an offline comparison, point `SPECFERRY_RK1828_BRIDGE_DIR` and
 `RKNN3_INCLUDE_DIR` and, if needed, `BINDGEN`. Run
 
 ```sh
-cargo test --offline --locked --workspace --features native-sdk,delta-reference-test
+cargo test --offline --locked --release --workspace --features native-sdk,delta-reference-test
 ```
 
 The reference feature links the old bridge for a three-step comparison of

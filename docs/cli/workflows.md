@@ -29,7 +29,7 @@ specferry manage workspace --test --filter graph_chain
   `--json` 可查实际命令。C++ 优先用 clang-format，无同名程序时尝试带版本号的程序。
   Python 默认用当前解释器的 Ruff。可在 `.specferry/local.toml` 的 `[format]` 下指定
   `ruff` 可执行文件路径，版本与 `environment.yml` 一致。写入时先安全修复和格式化，再检查行宽。
-- `--test --filter` 按名称筛选本机 Cargo 测试，零匹配报错。以上操作均可用 `--dry-run` 预览。
+- `--test` 默认在本机 CPU 上运行 Release 测试。`--filter` 按名称筛选本机 Cargo 测试，零匹配报错。加 `--debug` 改用 Debug。以上操作均可用 `--dry-run` 预览。
 
 ```sh
 specferry manage env --target rk1828,np101-ep --show
@@ -209,7 +209,13 @@ Gemma MoE 的 `--resident-diagnostic` 增加 `--phase-times` 后可比较 Prefil
 
 ## 编译与设备执行的条件
 
-本地 `compile program` 沿用原有逻辑构建 CLI 或执行器。远端最小 C 编译用 `compile program --name compiler-smoke --target native --compile-host fpga03`，无需模型 SDK。RK1828 模型或算子导出需受信任脚本、`--script FILE --memory-mib N --scratch-mib N --package-mib N` 和本机 `[export]`。工作进程查私有 RISC-V 工具链，将请求以 JSON 写入 `SPECFERRY_REQUEST`，在新临时目录运行。脚本读 `SPECFERRY_MODELS` 下持久输入，生成 `package/SHA256SUMS` 及所列文件，不嵌入凭据。见[远端包约定](../specferry.md#远端模型包)。
+本地 `compile program` 默认构建 Release。仅本地 CLI 和执行器可加 `--debug`，如
+`specferry compile program --name cli --target native --debug --dry-run`。
+新任务在提交时固定构建模式，用 `manage jobs --in-queue compile --fields job,state,build_mode` 查看。
+旧任务缺少该字段时，沿用原有的 CLI Debug、执行器 Release。
+CLI 任务按所选模式固定程序供后续测试，只有 Release 能[发布入口](../workspace.md#首次发布和旧入口迁移)。
+
+远端最小 C 编译用 `compile program --name compiler-smoke --target native --compile-host fpga03`，无需模型 SDK。RK1828 模型或算子导出需受信任脚本、`--script FILE --memory-mib N --scratch-mib N --package-mib N` 和本机 `[export]`。工作进程查私有 RISC-V 工具链，将请求以 JSON 写入 `SPECFERRY_REQUEST`，在新临时目录运行。脚本读 `SPECFERRY_MODELS` 下持久输入，生成 `package/SHA256SUMS` 及所列文件，不嵌入凭据。见[远端包约定](../specferry.md#远端模型包)。
 
 `[scheduler].compile_slots` 为 1–64，默认 1。远端先预留内存和磁盘，CPU 检查按进程数算，选并行度须另计编译器线程。每次远端成功后，资源不足的各延后项最多重评一次，下一轮前查剩余阻塞。`manage jobs --name JOB --check-remote` 通过 SSH 显式查询，无退出记录不能定论。完整核验清单后才回收本次可丢弃的临时文件，失败留证。
 

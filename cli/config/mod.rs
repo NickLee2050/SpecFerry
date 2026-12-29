@@ -1,6 +1,6 @@
 //! Resolve checkout-local build settings without mutating the caller's environment.
 mod layout;
-pub(crate) use layout::inspect;
+pub(crate) use layout::{inspect, Mode};
 mod rust_tools;
 
 use crate::common::{repository, Query, Report};

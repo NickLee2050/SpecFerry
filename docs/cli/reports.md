@@ -2,6 +2,46 @@
 
 常用动作交给 CLI，完整数据保留为 JSON 和附件。已有执行器继续使用原生报告。调度器的 `report.json` 还用于恢复，禁止用实验数据替换。一次性排错可只留原始材料。
 
+## 批量核对已封存的张量
+
+`specferry analyze output --batch pairs.jsonl --threads 4 --check --json` 按清单顺序返回结果。每行一个对象，路径相对清单，`id` 非空且唯一。示例只展示格式。
+
+```jsonl
+{"id":"hidden","reference":"ref.bin","actual":"out.bin","dtype":"f32","elements":4096,"atol":0.01,"rtol":0.05}
+{"id":"state","reference":"before","actual":"after","snapshots":true,"bitwise":true}
+```
+
+- 单张量可加 `row_elements`。目录按同名张量配对，缺项、长度错误或非有限值均失败。逐位比较和容差互斥。显式容差、逐位或 `--check` 任一生效时，超差会使进程返回非零。保留其余独立项。脚本须核对返回状态、总数和 `omitted`，按需调大 `--limit`。
+- 默认单线程。多线程按张量分工，复用线程、缓冲区及重复参考，受可用核、内存和文件描述符限制。输入在进程退出前须保持不变。用 `--kernel` 选实现，不支持的指令集会报错。此检查不包含生成顺序、历史状态转换和设备释放，NP101 见[离线验证](../../tests/README.md)。
+
+## 测试各阶段用时
+
+用 `specferry analyze performance --view timeline --in-queue NAME` 查看控制器时间线。
+也可用 `--location DIR` 代替队列，用 `--tag JOB` 单选任务。读取运行目录的
+`evidence/timeline.jsonl`，无 `evidence/` 时读目录内同名文件。每行示例为
+
+```json
+{"clock":"boot-1","job":"qa","phase":"load","load":"qa-1","start_us":500,"end_us":1520}
+```
+
+起止均为同一主机、同一次启动的单调时钟微秒，跨主机只记录本机等待的时间。
+`load` 可选，同一次加载的所有请求用同一标识。按阶段累计 `work_s`，其中
+`alone_s` 为没有其他操作重叠的部分。整段跨度 `span_s` 等于覆盖时间 `covered_s`
+加无记录的空档 `unaccounted_s`。两项以上同时执行的区间只计一次 `overlap_s`。
+时长不代表验收。缺原始区间的旧日志不能据此推算重叠或空闲。
+
+## 多轮问答的策略对照
+
+`specferry manage jobs --in-queue NAME` 只读核对外部控制器留下的记录。
+两次加载分别执行两种策略时，核对各组实际命令、请求和生成结果。同一次加载按
+A、B、A 顺序执行时，还要核对每组从空历史开始、各轮实际复用的历史长度、
+重置日志与策略顺序。三组输入、生成的 token 和停止原因必须逐项一致。
+本命令不启动模型，也不主动切换策略。
+
+控制器若提前写出 `evidence/KEY-comparison.json` 且 `final=false`，须在完成及
+释放后独立核对并另存 `evidence/KEY-final-comparison.json`。两份报告只能有
+`final` 一项不同。临时报告单独存在时仍显示未核实，不能用计时文件代替它。
+
 ## 一次测量怎么写
 
 默认目录须已存在。下例只演示写法，数值为示例。去掉 `--dry-run` 才写入。

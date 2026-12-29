@@ -3,6 +3,9 @@ use crate::workflow::history::read;
 use serde_json::Value;
 use std::path::Path;
 
+#[path = "dialogue/sequence.rs"]
+mod sequence;
+
 fn lines(root: &Path, name: &str) -> Option<Vec<Value>> {
   read(root, name)
     .ok()?
@@ -40,6 +43,8 @@ fn equal(fields: &Value) -> bool {
 
 fn measured(row: &Value, answer: &Value) -> bool {
   clean(row)
+    && row["wall_s"].as_f64() >= row["ttft_s"].as_f64()
+    && answer["wall_s"].as_f64() >= answer["ttft_s"].as_f64()
     && row["cap"] == answer["cap"]
     && row["output"].as_u64().is_some_and(|n| {
       n > 0
@@ -173,14 +178,67 @@ fn comparison(root: &Path, name: &str) -> Option<Value> {
   serde_json::from_str(&raw).ok()
 }
 
+fn finalized(root: &Path, group: &str, mut interim: Value) -> Option<Value> {
+  for file in ["finished", "released"] {
+    if read(root, &format!("evidence/{file}"))
+      .ok()?
+      .trim()
+      .is_empty()
+    {
+      return None;
+    }
+  }
+  if !interim["final"].as_bool()? {
+    // The controller must preserve the interim report and separately confirm its contents.
+    interim["final"] = Value::Bool(true);
+    if interim != comparison(root, &format!("{group}-final"))? {
+      return None;
+    }
+  }
+  Some(interim)
+}
+
+fn pipeline_flags(root: &Path, job: &str) -> Option<Vec<String>> {
+  let command = read(root, &format!("evidence/{job}/command.json")).ok()?;
+  let args: Vec<String> = serde_json::from_str(&command).ok()?;
+  let mut ranges = args
+    .iter()
+    .enumerate()
+    .filter(|(_, arg)| matches!(arg.as_str(), "--pipeline" | "--request-channel"));
+  let (begin, first) = ranges.next()?;
+  let (end, last) = ranges.next()?;
+  if first != "--pipeline" || last != "--request-channel" || ranges.next().is_some() {
+    return None;
+  }
+  if args[..begin].iter().chain(&args[end + 1..]).any(|s| {
+    matches!(
+      s.as_str(),
+      "--all64" | "--adaptive-widths" | "--reset-policies"
+    )
+  }) {
+    return None;
+  }
+  Some(args[begin + 1..end].to_vec())
+}
+
+fn history_matches(query: &Value, answer: &Value, reused: u64) -> bool {
+  query["history"] == answer["history"]
+    && query["history"] == if reused == 0 { "reset" } else { "retain" }
+}
+
 // A checkpoint comparison embeds both per-job reports. Its rows use tags, not slot numbers.
 fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Value>> {
   let requests = lines(root, &format!("evidence/{job}/requests.jsonl"))?;
   let answers = lines(root, &format!("evidence/{job}/answers.jsonl"))?;
   let rows = report["rows"].as_array()?;
+  let policy = report.get("flags").is_some();
   if !clean(report)
     || report["accepted"] != true
-    || report["reused_checkpoint"] != true
+    || (if policy {
+      report["batch"] != job || report["answer_check"] != true
+    } else {
+      report["reused_checkpoint"] != true
+    })
     || rows.len() != requests.len()
     || rows.len() != answers.len()
   {
@@ -194,9 +252,9 @@ fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Valu
       || !tags.insert(q["tag"].as_str()?)
       || q["tag"] != r["tag"]
       || q["ids"] != a["input_ids"]
-      || q["history"].as_str()? != a["history"]
+      || !history_matches(q, a, history)
       || !measured(r, a)
-      || r["correct"] != true
+      || r[if policy { "valid" } else { "correct" }] != true
       || r["answer"].as_str()? != a["answer"]
       || a["same_input"] != true
       || a["same_output"] != true
@@ -205,10 +263,24 @@ fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Valu
       || history.checked_add(r["new"].as_u64()?)? != r["input"]
       || !r["checkpoint_rows"].is_u64()
       || r["status"].as_str()?.is_empty()
+      || (policy && r["status"] != if history == 0 { "reset" } else { "checkpoint" })
     {
       return None;
     }
     reused |= history > 0;
+  }
+  if policy {
+    let flags = pipeline_flags(root, job)?;
+    let orders = flags
+      .iter()
+      .filter(|s| matches!(s.as_str(), "--all64" | "--adaptive-widths"));
+    if orders.count() != 1
+      || flags.iter().any(|s| s == "--reset-policies")
+      || report["flags"] != serde_json::to_value(&flags).ok()?
+    {
+      return None;
+    }
+    return reused.then_some(answers);
   }
   for (total, field) in [("sum_wall_s", "wall_s"), ("sum_ttft_s", "ttft_s")] {
     let sum: f64 = rows.iter().filter_map(|r| r[field].as_f64()).sum();
@@ -221,15 +293,23 @@ fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Valu
 
 fn checkpoint_pair(root: &Path, key: &str, plan: &str, report: &Value) -> Option<()> {
   let prefix = key.rsplit_once('-')?.0;
-  let pair = comparison(root, prefix)?;
+  let policy = report.get("flags").is_some();
+  let pair = if policy {
+    let group = format!("{prefix}-policy");
+    finalized(root, &group, comparison(root, &group)?)?
+  } else {
+    comparison(root, prefix)?
+  };
   let left = &pair["baseline"];
   let right = &pair["candidate"];
-  let jobs = [left["tag"].as_str()?, right["tag"].as_str()?];
+  let field = if policy { "batch" } else { "tag" };
+  let jobs = [left[field].as_str()?, right[field].as_str()?];
   if !clean(&pair) || pair["accepted"] != true || jobs[0] == jobs[1] || !jobs.contains(&key) {
     return None;
   }
   for (job, embedded) in jobs.into_iter().zip([left, right]) {
-    if job.rsplit_once('-')?.0 != prefix
+    if embedded.get("flags").is_some() != policy
+      || job.rsplit_once('-')?.0 != prefix
       || !plan.lines().any(|s| s == job)
       || root.join(format!("evidence/{job}.invalid")).is_file()
       || root.join(format!("evidence/{job}.failed")).is_file()
@@ -252,7 +332,6 @@ fn checkpoint_pair(root: &Path, key: &str, plan: &str, report: &Value) -> Option
     return None;
   }
   let fields = [
-    "tag",
     "input_ids",
     "ids",
     "stop",
@@ -261,14 +340,20 @@ fn checkpoint_pair(root: &Path, key: &str, plan: &str, report: &Value) -> Option
     "new_prefill_tokens",
   ];
   for (i, check) in checks.iter().enumerate() {
+    let extra = if policy {
+      ["cap", "answer"].as_slice()
+    } else {
+      ["tag"].as_slice()
+    };
     if check.as_object()?.values().any(|v| v != true)
-      || a[i]["cap"] != b[i]["cap"]
+      || ["tag", "cap"].iter().any(|&k| a[i][k] != b[i][k])
       || fields
         .iter()
+        .chain(extra)
         .any(|&k| check[k] != true || a[i][k] != b[i][k])
       || ["status", "checkpoint_rows"]
         .iter()
-        .any(|&k| check[k] != true || left["rows"][i][k] != right["rows"][i][k])
+        .any(|&k| (!policy && check[k] != true) || left["rows"][i][k] != right["rows"][i][k])
     {
       return None;
     }
@@ -325,11 +410,18 @@ pub(super) fn review(root: &Path, key: &str, name: &str, plan: &str, mismatches:
   }
   let verified = if name != key {
     group(root, name, plan, &report)
-  } else if report.get("reused_checkpoint").is_some() {
+  } else if report.get("reset_policies").is_some() {
+    sequence::review(root, key, report)
+  } else if report.get("reused_checkpoint").is_some()
+    || (report.get("flags").is_some() && report.get("answer_check").is_some())
+  {
     if key
       .rsplit_once('-')
-      .is_some_and(|(prefix, _)| invalid(prefix))
+      .is_some_and(|(prefix, _)| invalid(prefix) || invalid(&format!("{prefix}-policy")))
     {
+      return Review::Invalid;
+    }
+    if report["answer_check"] == false {
       return Review::Invalid;
     }
     checkpoint_pair(root, key, plan, &report)

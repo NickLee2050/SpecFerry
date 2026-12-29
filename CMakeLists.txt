@@ -22,6 +22,11 @@ set(SPECFERRY_CONFIGURED_TARGET "${SPECFERRY_TARGET}" CACHE INTERNAL "Platform b
 
 project(SpecFerry LANGUAGES CXX)
 
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build configuration" FORCE)
+endif()
+string(TOLOWER "${CMAKE_BUILD_TYPE}" mode)
+
 # Export compiler flags and include paths for clangd.
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -42,7 +47,6 @@ if(build_location MATCHES "^build/intermediate/cmake/([^/]+)/(default|rust|cpp)/
       set(expected_variant cpp)
     endif()
   endif()
-  string(TOLOWER "${CMAKE_BUILD_TYPE}" mode)
   if(NOT config_target STREQUAL expected_target OR NOT config_variant STREQUAL expected_variant
      OR NOT config_mode STREQUAL mode)
     message(FATAL_ERROR "Build directory must match target, implementation and build type")
@@ -50,7 +54,8 @@ if(build_location MATCHES "^build/intermediate/cmake/([^/]+)/(default|rust|cpp)/
   set(config "${config_target}/${config_variant}/${config_mode}")
   set(SPECFERRY_RUNTIME_DIR "${CMAKE_SOURCE_DIR}/build/runtime/${config}")
   set(clangd_database "${CMAKE_SOURCE_DIR}/build/intermediate/compile_commands.json")
-  if(IS_SYMLINK "${clangd_database}" OR NOT EXISTS "${clangd_database}")
+  if(mode STREQUAL "release" AND
+      (IS_SYMLINK "${clangd_database}" OR NOT EXISTS "${clangd_database}"))
     file(CREATE_LINK "cmake/${config}/compile_commands.json" "${clangd_database}" SYMBOLIC)
   endif()
 endif()

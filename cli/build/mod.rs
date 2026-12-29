@@ -1,11 +1,12 @@
 mod formatting;
+mod publish;
 mod sdk;
 pub use formatting::format;
+pub(crate) use publish::publish_cli;
 pub(crate) use sdk::check_sdk;
 
 use crate::common::{Query, Report};
-use crate::config::Environment;
-use crate::config::{Target, TargetArgs};
+use crate::config::{Environment, Mode, Target, TargetArgs};
 use clap::ValueEnum;
 use serde_json::json;
 use std::path::Path;
@@ -23,7 +24,7 @@ fn soc_preview_uses_only_explicit_target_paths() {
     ],
   )
   .unwrap();
-  let report = test(root, &config, true, None).unwrap();
+  let report = test(root, &config, Mode::Release, true, None).unwrap();
   let command = report.rows[0]["command"].as_str().unwrap();
   for (key, path) in [
     ("CMAKE_FIND_ROOT_PATH", "snapshot"),
@@ -47,15 +48,17 @@ enum Backend {
 struct Build {
   config: TargetArgs,
   cli: bool,
+  mode: Mode,
   backend: Option<Backend>,
   dry_run: bool,
 }
 
-pub fn program(
+pub(crate) fn program(
   root: &Path,
   name: &str,
   adapter: &str,
   implementation: Option<&str>,
+  mode: Mode,
   preview: bool,
 ) -> Query<Report> {
   let config = TargetArgs::new(adapter, vec![])?;
@@ -65,6 +68,7 @@ pub fn program(
   Build {
     config,
     cli: name == "cli",
+    mode,
     backend: implementation
       .map(|s| Backend::from_str(s, false))
       .transpose()?,
@@ -161,9 +165,20 @@ impl<'a> Plan<'a> {
     Ok(vec![])
   }
 
-  fn native(&mut self, target: Target, backend: Backend, debug: bool, test: bool) -> Query<()> {
+  fn cargo(&mut self, action: &str, mode: Mode) -> Command {
+    self.report.summary["build_mode"] = json!(mode);
+    let mut job = Command::new("cargo");
+    job.args([action, "--locked", "--offline"]);
+    if mode == Mode::Release {
+      job.arg("--release");
+    }
+    job
+  }
+
+  fn native(&mut self, target: Target, backend: Backend, mode: Mode, test: bool) -> Query<()> {
     use Target::*;
-    let mode = if debug { "Debug" } else { "Release" };
+    self.report.summary["build_mode"] = json!(mode);
+    let mode = mode.name();
     let variant = match (target, backend) {
       (Rk1828, Backend::Rust) => "rust",
       (Rk1828, _) => "cpp",
@@ -205,13 +220,24 @@ impl<'a> Plan<'a> {
       .map_err(|e| e.to_string())?;
       fs::write(self.root.join(&dir).join("build.json"), record).map_err(|e| e.to_string())?;
     }
-    if test {
-      self.step(
+    if test && target != Np101Soc {
+      let output = self.run(
         Command::new("ctest")
           .arg("--test-dir")
           .arg(dir)
           .arg("--output-on-failure"),
       )?;
+      if !self.preview {
+        let output = String::from_utf8_lossy(&output);
+        let passed = output
+          .lines()
+          .filter(|line| line.contains("Test #") && line.contains(" Passed "))
+          .count();
+        if passed == 0 {
+          return Err("CTest did not report any passed tests".into());
+        }
+        self.report.summary["ctest_passed"] = json!(passed);
+      }
     }
     Ok(())
   }
@@ -225,37 +251,48 @@ impl Build {
     }
     let mut plan = Plan::new(&self.config, root, self.dry_run, !self.cli)?;
     if target == Target::Host {
-      let mut cargo = Command::new("cargo");
-      cargo.args(["build", "--offline", "--locked"]);
+      let mut cargo = plan.cargo("build", self.mode);
       if self.cli {
+        publish::check_build(root, self.mode)?;
         plan.report.summary["target"] = json!("cli");
         cargo.args([
           "-p",
           env!("CARGO_PKG_NAME"),
           "--target-dir",
           "build/intermediate/cargo",
+          "--message-format=json-render-diagnostics",
         ]);
-        plan.step(&mut cargo)?;
+        let output = plan.run(&mut cargo)?;
+        let executable = self.mode.cli_path(root);
+        if !self.dry_run {
+          publish::check_artifact(&output, &executable, self.mode)?;
+        }
+        if self.mode == Mode::Release {
+          plan.step(Command::new(&executable).args(["manage", "workspace", "--publish-cli"]))?;
+        }
+        plan.report.summary["artifact"] = json!(executable);
         return Ok(plan.report);
       }
-      cargo.arg("--release");
+      // A runtime build must not implicitly relink the CLI.
+      cargo.args(["-p", "specferry-inference", "-p", "specferry-supervise"]);
       plan.step(&mut cargo)?;
     }
     match self.backend.unwrap_or(Backend::Rust) {
       Backend::All => {
         for backend in [Backend::Cpp, Backend::Rust] {
-          plan.native(target, backend, false, false)?;
+          plan.native(target, backend, self.mode, false)?;
         }
       }
-      backend => plan.native(target, backend, false, false)?,
+      backend => plan.native(target, backend, self.mode, false)?,
     }
     Ok(plan.report)
   }
 }
 
-pub fn test(
+pub(crate) fn test(
   root: &Path,
   config: &TargetArgs,
+  mode: Mode,
   dry_run: bool,
   filter: Option<&str>,
 ) -> Query<Report> {
@@ -270,8 +307,10 @@ pub fn test(
   }
   let mut plan = Plan::new(config, root, dry_run, target != Target::Host)?;
   if matches!(target, Target::Host | Target::Rk1828) {
-    let mut cargo = Command::new("cargo");
-    cargo.args(["test", "--locked", "--offline"]);
+    if target == Target::Host && mode == Mode::Debug {
+      publish::check_build(root, mode)?;
+    }
+    let mut cargo = plan.cargo("test", mode);
     if target == Target::Rk1828 {
       cargo.args([
         "-p",
@@ -314,7 +353,7 @@ pub fn test(
     }
   }
   if target != Target::Host {
-    plan.native(target, Backend::Rust, false, true)?;
+    plan.native(target, Backend::Rust, mode, true)?;
   }
   Ok(plan.report)
 }

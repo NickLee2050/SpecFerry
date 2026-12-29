@@ -131,6 +131,7 @@ impl Task {
 
   pub(super) fn bind(&mut self, root: &Path, db: &Catalog, r: &Request) -> Query<Executor> {
     db.check(&self.kind, &self.name, &self.target)?;
+    let mode = self.local_build_mode();
     let s = &mut self.settings;
     let target = &db.0["targets"][&self.target];
     let adapter = self.adapter.as_str();
@@ -161,8 +162,14 @@ impl Task {
         {
           return Err("Program build does not accept model parameters".into());
         }
-        let check =
-          crate::build::program(root, &self.name, adapter, s.implementation.as_deref(), true)?;
+        let check = crate::build::program(
+          root,
+          &self.name,
+          adapter,
+          s.implementation.as_deref(),
+          mode,
+          true,
+        )?;
         if !check.warnings.is_empty() {
           return Err(format!(
             "Missing prerequisites: {}",
