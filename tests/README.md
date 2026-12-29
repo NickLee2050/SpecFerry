@@ -12,11 +12,13 @@ SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
 
 ## CPU 检查
 
-按改动选测试。默认工作区测试只离线运行 Cargo，CTest 和 Python 须另跑。
+按改动选测试。默认工作区测试只离线运行 Cargo Release 测试，CTest 和 Python 须另跑。
+用 `--debug` 显式改为 Debug。检查坏输入时保留 Release 测试，不能依赖调试断言。
 
 ```sh
 specferry manage workspace --test --dry-run
 specferry manage workspace --test
+specferry manage workspace --test --debug --filter graph_chain
 ```
 
 C++ 或 Python 检查前，用 `specferry compile program --name runtime --target native --dry-run`

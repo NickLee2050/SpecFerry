@@ -196,9 +196,9 @@ fn layout_reports_loose_files_without_scanning_evidence() {
   tree.write(".cache/rk1828/check/halt", "keep");
   tree.write(".cache/work/loose.md", "");
   tree.write("build/runtime/host/default/release/test", "");
-  tree.write("build/intermediate/cargo/debug/specferry", "");
+  tree.write("build/intermediate/cargo/release/specferry", "");
   std::os::unix::fs::symlink(
-    "intermediate/cargo/debug/specferry",
+    "intermediate/cargo/release/specferry",
     tree.0.join("build/specferry"),
   )
   .unwrap();
@@ -214,6 +214,20 @@ fn layout_reports_loose_files_without_scanning_evidence() {
   std::os::unix::fs::symlink("rk1828", tree.0.join(".cache/reports")).unwrap();
   let linked = query(&tree.0, &["manage", "workspace"], 0);
   assert_eq!(linked["rows"][0]["reason"], "link not followed");
+  let entry = tree.0.join("build/specferry");
+  fs::remove_file(&entry).unwrap();
+  std::os::unix::fs::symlink("intermediate/cargo/debug/specferry", &entry).unwrap();
+  let legacy = query(&tree.0, &["manage", "workspace"], 0);
+  assert!(legacy["rows"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|r| r["path"] == "build/specferry"));
+  query(&tree.0, &["manage", "workspace", "--publish-cli"], 1);
+  assert_eq!(
+    fs::read_link(entry).unwrap(),
+    Path::new("intermediate/cargo/debug/specferry")
+  );
 }
 
 #[test]

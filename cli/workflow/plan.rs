@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
   common::{Query, Report},
+  config::Mode,
   scheduler,
 };
 use clap::{Args, Subcommand};
@@ -28,6 +29,7 @@ pub enum Compile {
 fn program_help(arg: clap::Arg) -> clap::Arg {
   match arg.get_id().as_str() {
     "name" => arg.help("Program name from the catalog"),
+    "debug" => arg.hide(false),
     "devices" | "backend" | "precision" | "layers" | "component" | "tokens_per_pass"
     | "shape_mode" | "context_capacity" | "cores" | "workload" | "mode" | "enable_profiling"
     | "artifact" | "build_tag" | "from_job" | "output_name" | "script" | "memory_mib"
@@ -91,6 +93,9 @@ pub struct Request {
   name: Option<String>,
   #[command(flatten)]
   options: Settings,
+  /// Build a local CLI or runtime in Debug mode. Defaults to Release.
+  #[arg(long, hide = true)]
+  debug: bool,
   /// TOML defaults with optional [target-options.<target>] overrides.
   #[arg(long)]
   plan: Option<PathBuf>,
@@ -143,6 +148,8 @@ pub(crate) struct Task {
   pub target: String,
   pub adapter: String,
   pub settings: Settings,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub build_mode: Option<Mode>,
   pub sources: BTreeMap<String, String>,
   pub tags: Vec<String>,
   pub dependencies: Vec<String>,
@@ -150,6 +157,15 @@ pub(crate) struct Task {
   pub origin: Option<String>,
   pub executor: Executor,
   pub blocked: Option<String>,
+}
+
+impl Task {
+  pub(crate) fn local_build_mode(&self) -> Mode {
+    // Stored tasks from before explicit profiles built the CLI in Debug and runtimes in Release.
+    self
+      .build_mode
+      .unwrap_or_else(|| Mode::from_debug(self.name == "cli"))
+  }
 }
 
 pub(crate) type FileIdentity = (u64, u64, u64, i64, i64);
@@ -505,6 +521,13 @@ impl Request {
         s.compile_host = Some(host.into());
         sources.insert("compile-host".into(), "default".into());
       }
+      let local_program = action == "compile"
+        && kind == "programs"
+        && matches!(name.as_str(), "cli" | "runtime")
+        && s.compile_host.as_deref() == Some("local");
+      if self.debug && !local_program {
+        return Err("--debug requires a local CLI or runtime build".into());
+      }
       if let Some(load) = &mut s.workload {
         *load = db.resolve("workloads", load)?;
       }
@@ -558,6 +581,7 @@ impl Request {
             target: target.clone(),
             adapter: adapter.into(),
             settings: variant,
+            build_mode: local_program.then(|| Mode::from_debug(self.debug)),
             sources: origins.clone(),
             tags: tags.clone(),
             dependencies: self.depends_on.clone(),

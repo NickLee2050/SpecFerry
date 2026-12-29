@@ -51,6 +51,11 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
   match (path, flag) {
     ("specferry bench parity", "name") => "已登记的实验，默认预览",
     ("specferry analyze runs", "name") => "精确来源 ID 或 --location 下的相对目录",
+    ("specferry compile program", "debug") => "本地 CLI 或执行器改用 Debug，默认 Release",
+    ("specferry manage workspace", "publish-cli") => {
+      "将本仓库已链接的 Release CLI 发布为 build/specferry"
+    }
+    ("specferry manage workspace", "debug") => "仅本次离线测试使用 Debug",
     ("specferry manage workspace", "format") => "选取仓库内的源码文件或目录进行格式化",
     ("specferry manage workspace", "check") => "只检查所选源码，不写入修改",
     ("specferry manage artifacts", "deployed") => "只列已登记部署，离线检查执行配置和缺失条件",
@@ -188,7 +193,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "status") => "检查 --location 下记录的控制器或设备恢复状态",
     (_, "check-remote") => "显式查询远端最近一次编译，不重新提交",
     (_, "retry") => "为失败任务追加一次尝试，安全停机不重试",
-    (_, "test") => "离线工作区测试，默认本机 CPU",
+    (_, "test") => "离线工作区测试，默认在本机 CPU 上用 Release",
     (_, "filter") => "按测试名子串筛选本机离线测试，零匹配报错",
     (_, "check-format") => "只检查格式和行宽，不改文件",
     (_, "topic") => "命令路径、targets、profiles 或 experiments，省略时列顶层命令",

@@ -98,6 +98,7 @@
       --target <TARGETS>  目标名，可重复或逗号分隔
       --on-compile-host <COMPILE_HOST>  [别名 --compile-host]
       --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
+      --debug  本地 CLI 或执行器改用 Debug，默认 Release
       --plan <PLAN>  TOML 默认项，可用 [target-options.<target>] 覆盖
       --tag <TAG>
       --job-name <JOB_NAME>
@@ -615,7 +616,9 @@
 用法 specferry manage workspace [OPTIONS]
 选项
       --of-job <JOB>  [别名 --job]
-      --test  离线工作区测试，默认本机 CPU
+      --publish-cli  将本仓库已链接的 Release CLI 发布为 build/specferry
+      --test  离线工作区测试，默认在本机 CPU 上用 Release
+      --debug  仅本次离线测试使用 Debug
       --filter <FILTER>  按测试名子串筛选本机离线测试，零匹配报错
       --check-format  只检查格式和行宽，不改文件
       --format <PATH>...  选取仓库内的源码文件或目录进行格式化
