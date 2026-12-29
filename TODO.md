@@ -8,6 +8,12 @@ references, not code or artifact names.
 
 ✅ Complete within stated scope · 🟡 Partial · 🔜 Ready · 🧩 Dependency · 🌐 External · ⏸ Deferred
 
+## 公共基础设施
+
+CLI 用法见[工作流](docs/cli/workflows.md)，测试与设备限制按[测试说明](tests/README.md)和各平台恢复规则执行。
+
+- [ ] 再次跨模型或跨部署复用 TSV，或预览通过却无法核实分词器及历史语义时，提醒用户评估可选的模型、分词器和部署身份声明。兼容旧 TSV，未声明时不得视为已验证。
+
 ## fpga02 memory and NP101 EP follow-up
 
 - ✅ Normal fpga02 scheduling resumed on December 18 with operator approval.
@@ -52,7 +58,7 @@ all prior evidence. No further coverage sweep is scheduled.
    - [x] Build the RK1828 Release pair and check CLI output against retained measurements.
    - [x] Compile a small projection on fpga03, verify the published package and
      recover an interrupted transfer in an isolated checkout.
-   - [x] Verify the [supervised comparison](docs/specferry.md#backend-parity-workflow)
+   - [x] Verify the [supervised comparison](docs/specferry.md#后端实现对照)
      on Gemma4-12B hardware. Both adapters matched on repeated IDs and stop conditions
      and passed delayed release. Reuse the earlier Qwen4 comparison. Queue reordering
      and native skipping were tested with simulated supervisors.

@@ -28,6 +28,13 @@ impl PromptPlan {
     Ok(Self { rows, first_single })
   }
 
+  /// Some wide graphs reserve extra space for current rows. Switch to M1
+  /// at the last complete block boundary that still fits the wide bank.
+  pub fn limit_wide_rows(mut self, limit: usize) -> Self {
+    self.first_single = self.first_single.min(limit / self.rows * self.rows);
+    self
+  }
+
   /// Keep consecutive valid positions even when the last wide graph pads.
   pub fn chunks(
     self,
@@ -64,6 +71,21 @@ mod tests {
     assert!(PromptPlan::new(0, 128, 0, 512).is_err());
     assert!(PromptPlan::new(1, 0, 0, 512).is_err());
     assert!(PromptPlan::new(1, 128, 128, 512).is_err());
+  }
+
+  #[test]
+  fn reserved_rows_switch_banks_once_without_losing_a_partial_block() {
+    let plan = PromptPlan::new(1923, 128, 0, 2048)
+      .unwrap()
+      .limit_wide_rows(1920);
+    let ids = [1; 1923];
+    let chunks: Vec<_> = plan.chunks(0, &ids).map(|(p, b, _)| (p, b.len())).collect();
+    assert_eq!(
+      &chunks[14..],
+      &[(1792, 128), (1920, 1), (1921, 1), (1922, 1)]
+    );
+    assert!(!plan.incremental(1920, true));
+    assert!(plan.incremental(1921, true));
   }
 
   #[test]

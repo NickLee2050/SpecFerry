@@ -6,6 +6,10 @@
 # rust_bin = "/opt/rust/bin"
 # cargo_home = ".cache/specferry/cargo"
 
+# Optional standalone executable matching the version in environment.yml.
+[format]
+# ruff = ".cache/specferry/toolchain/ruff"
+
 [rk1828]
 # sdk_include = "/opt/rknn3/include"
 # sdk_lib = "/usr/lib/librknn3_api.so"
@@ -20,6 +24,10 @@
 # toolchain = "/opt/riscv"
 # sdk_include = "/opt/snapshot/inc"
 # sdk_lib = "/opt/snapshot/lib"
+# Optional board snapshot and explicit target OpenSSL pair if missing from the sysroot.
+# board_root = "/opt/snapshot"
+# openssl_include = "/opt/snapshot/usr/include"
+# openssl_crypto = "/opt/snapshot/usr/lib/libcrypto.so.1.1"
 
 # Only configure trusted supervisors after reading docs/specferry.md.
 [benchmark]
@@ -28,3 +36,17 @@
 # gemma-rk = ".specferry/parity/adapter-rust"
 # qwen-control = ".specferry/parity/adapter-cpp"
 # qwen-rk = ".specferry/parity/adapter-rust"
+
+# Optional workflow settings. See docs/cli/workflows.md before enabling a supervisor.
+# [scheduler]
+# compile_slots = 2
+# [workflow]
+# targets = ["rk1828"]
+# [workflow.target-options.rk1828]
+# backend = "specferry"
+# [supervisors]
+# qwen4-9b-a3b-w6 = ".specferry/adapters/qwen4-w6"
+# [export]
+# libraries = "/path/on/compiler/to/libraries"
+# toolkit = "/path/on/compiler/to/toolkit"
+# verified_home = "/path/on/compiler/to/verified-worker-home"

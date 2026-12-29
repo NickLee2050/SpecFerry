@@ -1,55 +1,42 @@
-# Build outputs and local records
+# 构建产物与本地记录
 
-Run `specferry doctor --layout` from a checkout to identify loose files or
-unexpected entries in `build/`, `.cache/` and `.cache/work/`. The command is
-read-only. It skips missing directories and does not walk builds, packages
-or experiment trees. A reported path needs review, never automatic removal.
+`specferry manage workspace` 只查 `build/`、`.cache/`、`.cache/work/`、`.cache/specferry/scheduler/` 的直接子项。跳过不存在的目录。逐项审查报告，命令不删文件、不验证模型包或运行结果。
 
-## Build
+## 构建目录
 
-Keep generated programs, libraries, bindings, object files and build metadata
-under the repository's `build/`. Never create a `bin/` under source or tests.
+仓库根目录执行 `cargo build --locked -p specferry`，随后用 `./build/specferry` 或在已配置的终端直接用 `specferry`。禁止在源码和测试目录建 `bin/`。顶层只允许以下三项。
 
-| Path under `build/` | Owner and purpose |
-| --- | --- |
-| `cargo/` | Cargo workspace targets, including `debug/specferry` |
-| `<target>/<backend>/<mode>/` | CLI-managed CMake tree with its own `bin/`, Cargo output and `build.json` |
-| `checks/<purpose>-<id>/` | Isolated compiler checks and temporary executables |
-| `man/` | Generated manual pages |
-| `compile_commands.json` | Editor selection, which may link to a build tree |
+| `build/` 下的路径 | 内容 |
+|---|---|
+| `specferry` | 稳定入口，相对链接指向 `intermediate/cargo/debug/specferry` |
+| `runtime/<配置>/` | 正式执行程序和配套动态库 |
+| `intermediate/` | Cargo 工作区用 `cargo/`，Ninja 构建树与 `build.json` 用 `cmake/<配置>/`，clangd 用 `compile_commands.json` |
 
-The CLI uses `host`, `rk1828`, `np101-ep` and `np101-soc`. RK1828 uses
-`cpp` or `rust`. Other targets use `default`. Modes are `debug` and `release`.
-Direct CMake builds can use a dedicated directory such as `build/ep` or
-`build/soc`. Never configure a new CMake tree in a parent of other builds.
-Preserve older absolute paths referenced by CMake, SDK settings or evidence.
-For a different layout, configure a fresh tree and verify it before retiring
-the original. Check the selected toolchain before moving any build directory.
+配置固定为 `<目标>/<实现>/<模式>`。`native` 映射为 `host`，其余用 `rk1828`、`np101-ep`、`np101-soc`。RK1828 实现选 `cpp` 或 `rust`，其余 `default`。模式为 `debug` 或 `release`。手动配置 CMake 时保持目标、实现和模式一致，勿在已有树内再建树。独立实验用 `.cache/build/` 下的独立树，程序留在该树的 `bin/`。
 
-## Cache
+### 何时覆盖和清理
 
-The ignored `.cache/` tree contains protected local data. Put each job in a
-fresh directory. Keep source weights and retained packages on persistent
-storage. Check the [storage rules](rk1828/deployment/storage.md) before staging.
+- 同配置反复运行同一构建命令。Cargo 复用依赖，Ninja 只重建过期目标，Rust 自定义目标由 Cargo 判断，成品有变化才复制。工具链、SDK 或生成器不兼容时只重配受影响的树。CMake 缓存和 Cargo 测试程序都可能内嵌绝对路径。迁移目录时保留旧树，新路径重新配置和构建。若测试仍指向旧程序，单独重编受影响的包。
+- 新实验优先复用已有配置。需要并行隔离或比较多个版本才另建目录。任务启动前固定所依赖的程序、动态库和配置，持久化日志与复现资料。未固定版本的在用路径禁止覆盖或移动。Ninja 不会处理模型包、实验记录或已移除目标留下的旧文件。
+- 任务结束先确认结果有效、传输完成、相关进程退出，运行及排队任务均不再引用，再清理本次登记且可重建的临时文件，记录释放量、保留项和错误。失败、用途不明或复现仍需的文件保留。共享缓存不按日期或大小清空，空间不足时先报告候选及恢复方法，获准后处理。
 
-| Path under `.cache/` | Contents |
-| --- | --- |
-| `rk1828/<run>/` | Board runs, including `parity-<id>/`. The shared lock stays at `rk1828/board.lock` |
-| `runs/`, `np101/` | NP101 run records, recovery marker and local platform files |
-| `recovery/` | Incident ledger, recovery evidence and holds |
-| `models/`, `deploy/`, `requests/` | Local model assets, verified deployments and inputs |
-| `transfers/<package>/` | Resumable copy from the compiler host, separate from the final destination |
-| `reports/<purpose>-<id>/` | Offline checks, reports and logs, including failed attempts |
-| `specferry/`, `ruff/` | Tool dependencies and caches |
-| `work/plans/`, `work/handoffs/`, `work/archive/` | Current plans, handoffs and superseded material |
+## 缓存目录
 
-Separate `scratch/` from `evidence/` at creation. Board runs also use
-`control/` for plans and stop markers and `results/` for job outputs.
-Older runs may depend on files in `scratch/`. Preserve those paths and
-never follow links during cleanup. Keep failures, logs and recovery records.
-Move only authorized inactive files and record old and new paths when
-organizing existing evidence. Neither root is safe to delete wholesale.
+忽略的 `.cache/` 也受保护。任务各用新目录，原始权重与保留包持久化，暂存前查[存储规则](rk1828/deployment/storage.md)。
 
-Keep host-specific paths and supervisors in ignored `.specferry/`. Publish
-reusable instructions in `docs/`. When introducing an output convention,
-update this page and the [layout check](../cli/config/layout.rs) together.
+| `.cache/` 下的路径 | 内容 |
+|---|---|
+| `build/` | 实验构建、手册及 `workflow/<任务>-<尝试>/` 的固定 CLI，保留到所有依赖任务结束 |
+| `rk1828/<run>/` | 板测及实现对照，共用 `rk1828/board.lock` |
+| `runs/`、`np101/` | NP101 运行、恢复标记及本机平台文件 |
+| `recovery/` | 事故台账、恢复证据、停机标记 |
+| `models/`、`deploy/`、`requests/` | 模型、验证过的部署、输入 |
+| `transfers/<package>/` | 从编译机断点续传，与最终副本分开 |
+| `reports/<purpose>-<id>/` | 离线检查、报告、日志，含失败尝试 |
+| `specferry/`、`ruff/` | 工具依赖及缓存 |
+| `specferry/scheduler/` | 队列快照、事件版本和锁，重启后保留 |
+| `work/{plans,handoffs,archive}/` | 中文方案、交接、过期材料 |
+
+用[队列命令](cli/workflows.md#提交查询与控制)查尝试。工作流在 `reports/`（离线）或 `rk1828/`（板测）下建 `workflow-<id>-<time>/`，板测请求放 `supervised/`。登记外部运行不移动原文件。
+
+创建时分开 `scratch/` 与 `evidence/`，定长请求队列 `control/` 存计划和停机标记，`results/` 存输出。旧任务可能仍依赖临时目录。保留故障、日志、恢复记录，清理不跟随链接。只移动已授权且闲置的文件并记录新旧路径，禁止整树清空。主机路径和监护配置放忽略的 `.specferry/`，通用说明放 `docs/`。改规范同步更新本页和[检查器](../cli/config/layout.rs)。

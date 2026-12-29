@@ -953,12 +953,14 @@ steady-state gap. Removing that one transition alone cannot close it.
 The fpga02 build at `~/models/SpecFerry/work/resident-1435/session`
 contains the isolated environment instructions and converter entry points
 in `README.md`. ONNX export took 1445.6 s, then the two parallel builds
-took 1485.8 and 1330.6 s. From `c1024-first`, stage with
-the SpecFerry CLI:
+took 1485.8 and 1330.6 s.
+
+在 `c1024-first` 下用 CLI 打包两段 W4 模型。
 
 ```sh
-specferry deploy gemma onnx/gemma-4-12b-it.embed.bin \
-    stage0/gemma-4-12b-it_seg0.rknn stage1/gemma-4-12b-it_seg1.rknn NEW
+specferry manage artifacts pack-gemma --embedding onnx/gemma-4-12b-it.embed.bin \
+    --front stage0/gemma-4-12b-it_seg0.rknn --tail stage1/gemma-4-12b-it_seg1.rknn \
+    --capacity 1024 --output NEW
 ```
 
 Verify `SHA256SUMS` at destination, record sizes and mtimes of the

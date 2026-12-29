@@ -23,7 +23,7 @@ enum Template {
 #[derive(Args)]
 pub struct Run {
   /// Registered experiment. Preview is the default.
-  #[arg(value_enum)]
+  #[arg(long = "name", value_enum)]
   experiment: Template,
   /// Plan only, without probing boards or contacting remote hosts.
   #[arg(long, conflicts_with = "background")]
@@ -70,18 +70,18 @@ const ARMS: [Arm; 4] = [
 
 impl Arm {
   fn name(self) -> &'static str {
-    match self.profile {
-      Profile::Gemma12W4 => "gemma12-w4",
-      Profile::Qwen4W6 => "qwen4-w6",
-    }
+    self.profile.name()
   }
 
   fn schedule(self, dir: &Path, supervisor: PathBuf) -> Schedule {
     Schedule {
+      expected_deployment: None,
+      board_lock: None,
+      attempt: 0,
       parity: true,
       profile: self.profile,
       mode: Mode::Grouped,
-      max_group: 2.try_into().unwrap(),
+      max_group: Some(2.try_into().unwrap()),
       budget: self.seconds.try_into().unwrap(),
       supervisor: Some(supervisor),
       output: Some(dir.into()),

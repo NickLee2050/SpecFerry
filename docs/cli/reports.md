@@ -1,0 +1,54 @@
+# 实验报告
+
+常用动作交给 CLI，完整数据保留为 JSON 和附件。已有执行器继续使用原生报告。调度器的 `report.json` 还用于恢复，禁止用实验数据替换。一次性排错可只留原始材料。
+
+## 一次测量怎么写
+
+默认目录须已存在。下例只演示写法，数值为示例。去掉 `--dry-run` 才写入。
+
+```sh
+specferry manage reports --name copy --target native --scope transfer \
+  --metric wall_s=0.002 --metric bytes=4096 --execution completed \
+  --release not-applicable --output .cache/reports/example-01 --dry-run
+specferry analyze performance --location .cache/reports/example-01/copy.experiment.json
+```
+
+- 完整记录用 `specferry manage reports --from sample.json --output DIR`。标准输入用 `--from -`。不与简写参数混用。表格供人读，`--json` 返回查询结果，不能当原始输入文件。
+- Rust 用 `specferry::experiments::record::Experiment` 的 `parse`、`publish`、`load`。Python 用 `tools.benchmark.experiment_report.write_experiment(directory, name=..., target=..., scope=..., metrics=..., **fields)`，默认调用 PATH 内的 specferry，也可传 `cli=`。在计时结束后写一次，逐次事件放附件。
+- 本机 GEMM 和 CLI 启动测试成功后自动在尝试目录写一份。外部 RK1828 控制器可在 `evidence/` 写与任务同名的报告，随后用 `manage jobs --in-queue NAME` 和 `analyze performance --in-queue NAME` 读取。NP101 可直接读写独立文件，未替换其板端控制器。
+
+## 版本 1
+
+```json
+{
+  "schema_version": 1,
+  "name": "example",
+  "target": "rk1828",
+  "scope": "prefill",
+  "execution": "completed",
+  "numerics": "unknown",
+  "release": "unknown",
+  "metrics": {"prefill_s": 0.28},
+  "extensions": {"pipeline": {"wait_us": 130, "blocks": 3}},
+  "attachments": []
+}
+```
+
+前八项必填。一个文件对应一个任务的单次测量或明确说明范围的汇总。多轮明细、分布和原始张量放附件。文件名为 `NAME.experiment.json`，上限 1 MiB，原子发布，不覆盖。附件必须是报告目录内已有的相对文件，禁止越界。必要时用新的运行目录保留重试。
+
+| 内容 | 约定 |
+|---|---|
+| 身份 | `name`、`target`、`scope`。范围需说清楚，例如单算子、整次生成或局部回放 |
+| 可选条件 | `model`、`precision`、`workload`、`capacity`、`cap`、`input`、`output`。依次记录模型、精度、负载、编译容量、输出上限、实际输入和输出 token 数 |
+| 路径 | 分别记录 `compile_backend`、`execution_backend`。任一步混用填 mixed。未知保留 unknown，不从模型名推断 |
+| 执行 | `completed`、`failed`、`stopped`、`skipped`、`unknown` |
+| 数值 | `passed`、`mismatch`、`not-applicable`、`unknown` |
+| 释放 | `verified`、`failed`、`not-applicable`、`unknown`。查询中 `reported_release` 表示报告声明，独立释放凭据由监护程序提供 |
+| 公共指标 | `wall_s`、`ttft_s`、`prefill_s`、`setup_s`、`post_first_tok_s`、`graph_us`、`relay_us`、`wall_us`、`bytes`、`peak_bytes`、`max_abs`、`rel_l2`、`cosine`。单位随字段，首个 token 后吞吐为 tok/s。未测不填，故障可留空对象 |
+| 自定义 | `extensions` 按用途分组并标单位，`attachments` 列文件。可用 `--fields job,extensions,attachments --json` 查看。扩展不能改写公共状态 |
+
+## 如何判断结果
+
+文件校验检查格式、指标、附件和基本一致性，不证明回答正确。独立报告仅供诊断，不参与收益比较或合格覆盖。RK1828 外部队列还要核对原计划、退出码、通过和释放记录，保留数值异常、故障和多轮对照。成功计数只说明该任务完成，不能替代研究所需的独立正确性与后端验证。
+
+新增研究字段先放扩展。每次 PR 前检查是否跨任务复用、能否准确说明单位和测量范围、有无可靠验证方式。常用的稳定信息可加入 CLI 查询或参数。改变公共字段含义时升级版本并保留旧读法。大文件、临时猜想和厂商原始输出不必逐项进入 CLI。

@@ -83,11 +83,11 @@ for separate probes and holds.
 
 ```sh
 cache=.cache/rk1828
-specferry bench merge \
-  --queue J "$cache/baseline-repeat-NGdrHD" \
-  --queue G "$cache/grouped-recovery-1221" \
-  --queue F "$cache/a4b-coverage-1221" \
-  --queue E "$cache/e4b-w8-placement-1221" \
+specferry analyze ledger \
+  --in-queue J "$cache/baseline-repeat-NGdrHD" \
+  --in-queue G "$cache/grouped-recovery-1221" \
+  --in-queue F "$cache/a4b-coverage-1221" \
+  --in-queue E "$cache/e4b-w8-placement-1221" \
   --fixtures "$cache/coverage-2304/control" \
     "$cache/portfolio-IXnbnS6P/context-pilot-1725/control" \
     "$cache/baseline-1220-1012/control" \

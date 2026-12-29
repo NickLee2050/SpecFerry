@@ -13,8 +13,7 @@ from tools.benchmark.performance import read_summary, summarize_request, summari
 from tools.deploy.execute.np101.device import write_json
 from tools.deploy.execute.np101.opt.request import lifecycle, prepare_request
 from tools.deploy.execute.np101.runner import run_guarded
-
-ROOT = Path(__file__).resolve().parents[5]
+from tools.deploy.programs import EP_RUNTIME, ROOT
 
 
 def summarize_graph_metrics(
@@ -366,13 +365,13 @@ def main():
             cache_layer_range=args.cache_layer_range,
             request_tokens=request_tokens,
         )
-        binary = ROOT / "build/ep/bin/specferry_opt_graph_generate"
+        binary = EP_RUNTIME / "specferry_opt_graph_generate"
     else:
         if args.compare_cpu:
             from tools.validate.opt.generation import reference_generation
 
             expected = reference_generation(args.checkpoint, request, args.max_new_tokens)["tokens"]
-        binary = ROOT / "build/ep/bin/specferry_opt_generate"
+        binary = EP_RUNTIME / "specferry_opt_generate"
     settings = {
         "max_new_tokens": args.max_new_tokens,
         "warmups": args.warmups,

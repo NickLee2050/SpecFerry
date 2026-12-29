@@ -1,16 +1,12 @@
 //! Offline measurements use the same records as the NP101 validators. Input observations
 //! for planning must already have passed deployment, correctness and tracing checks.
-use crate::common::{child, is_measurement_file, Platform, Query, Report};
+use crate::common::{child, is_measurement_file, Query, Report};
 use clap::Args;
 use serde_json::{json, Value};
 use specferry_inference::metrics::{decode_rate, forecast};
 use std::path::Path;
 
-pub(super) fn records(location: &Path, platform: Option<Platform>) -> Query<Vec<Value>> {
-  let tag = platform.map(|p| match p {
-    Platform::Rk1828 => "rk1828",
-    Platform::Np101 => "np101",
-  });
+pub(super) fn records(location: &Path) -> Query<Vec<Value>> {
   let mut paths = vec![];
   if location.is_dir() {
     for entry in location.read_dir().map_err(|e| e.to_string())? {
@@ -49,10 +45,7 @@ pub(super) fn records(location: &Path, platform: Option<Platform>) -> Query<Vec<
       if !item.is_object() {
         return Err(format!("Expected a measurement in {}", path.display()));
       }
-      if tag
-        .zip(item["platform"].as_str())
-        .is_some_and(|(a, b)| a != b)
-        || item["passed"] == false
+      if item["passed"] == false
         || item["warmup"] == true
         || item["kind"] == "warmup"
         || item["traced"] == true
@@ -136,8 +129,35 @@ pub(super) fn summarize(runs: &[Value]) -> Query<Report> {
   Ok(report)
 }
 
+#[derive(Clone)]
+pub(super) struct Observation {
+  pub count: usize,
+  pub rate: f64,
+  pub source: Value,
+}
+
+impl Observation {
+  pub(super) fn from_row(row: &Value, source: Value) -> Option<Self> {
+    let count = usize::try_from(row["output"].as_u64()?).ok()?;
+    let rate = decode_rate(count, row["ttft_s"].as_f64()?, row["wall_s"].as_f64()?)?;
+    Some(Self {
+      count,
+      rate,
+      source,
+    })
+  }
+}
+
+pub(super) fn estimate_cap(cap: usize, samples: &[Observation]) -> Option<(f64, &Value)> {
+  samples
+    .iter()
+    .filter(|s| (2..cap).contains(&s.count) && s.rate.is_finite() && s.rate > 0.)
+    .max_by(|a, b| a.rate.total_cmp(&b.rate))
+    .map(|v| (forecast(cap, v.rate), &v.source))
+}
+
 #[derive(Args)]
-pub(super) struct Budget {
+pub struct Budget {
   /// Exact deployment key, including backend, model, precision, capacity and settings.
   #[arg(long)]
   deployment: String,
@@ -152,6 +172,37 @@ pub(super) struct Budget {
   prompt_tokens: Option<usize>,
   #[arg(long, requires = "prompt_tokens")]
   capacity: Option<usize>,
+}
+
+// Pre-screened archives contain only deployment and timings. Never let an
+// explicit provenance, validity or release failure be hidden by this legacy form.
+fn usable(row: &Value) -> bool {
+  use crate::experiments::provenance;
+  let text = |key: &str| row[key].as_str().unwrap_or("");
+  let route = provenance::route(
+    text("compile_backend"),
+    text("execution_backend"),
+    &[text("backend"), text("profile"), text("deployment")],
+  );
+  let declared = [
+    "compile_backend",
+    "execution_backend",
+    "segments",
+    "backend",
+  ]
+  .iter()
+  .any(|k| row.get(k).is_some());
+  route != "mixed"
+    && (!declared || provenance::segments(route, &[row]) == "specferry")
+    && !matches!(text("scope"), "replay" | "primed-replay" | "profiling")
+    && !matches!(text("status"), "diagnostic" | "invalid" | "unverified")
+    && row["released"] != false
+    && row["timing_valid"] != false
+    && row["passed"] != false
+    && row["release"].as_str().is_none_or(|r| r == "verified")
+    && row["replay"] != true
+    && row["traced"] != true
+    && row["profiling"] != true
 }
 
 impl Budget {
@@ -176,13 +227,12 @@ impl Budget {
           continue;
         }
       }
-      let mut best = f64::INFINITY;
-      let mut source = None;
+      let mut observations = Vec::new();
       for sample in samples {
         let key = sample["deployment"]
           .as_str()
           .ok_or("Missing deployment key")?;
-        if key != self.deployment {
+        if key != self.deployment || !usable(sample) {
           continue;
         }
         let generated = sample["generated"]
@@ -200,13 +250,16 @@ impl Budget {
         )?;
         let wall = seconds(&sample["total_seconds"])?;
         let rate = decode_rate(generated, first, wall).ok_or("Invalid generation timing")?;
-        let estimate = forecast(cap, rate);
-        if estimate < best {
-          best = estimate;
-          source = Some(&sample["source"]);
-        }
+        observations.push(Observation {
+          count: generated,
+          rate,
+          source: sample["source"].clone(),
+        });
       }
-      if source.is_some() && (self.cap.is_some() || best <= self.seconds) {
+      let Some((best, source)) = estimate_cap(cap, &observations) else {
+        continue;
+      };
+      if self.cap.is_some() || best <= self.seconds {
         report.rows.push(json!({
           "cap": cap,
           "forecast_seconds": best,

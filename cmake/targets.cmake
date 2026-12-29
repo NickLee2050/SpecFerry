@@ -52,7 +52,7 @@ add_executable(specferry_qwen_generate framework/cli/qwen_generate.cpp)
 target_link_libraries(specferry_qwen_generate PRIVATE np101_decoder)
 target_compile_options(specferry_qwen_generate PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_qwen_generate PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
 
 add_library(np101_opt_decoder framework/models/opt/decoder.cpp framework/models/opt/model.cpp
   framework/models/opt/layer.cpp framework/models/opt/compiled_model.cpp
@@ -69,10 +69,10 @@ add_executable(specferry_opt_generate framework/cli/opt_generate.cpp)
 target_link_libraries(specferry_opt_generate PRIVATE np101_opt_decoder)
 target_compile_options(specferry_opt_generate PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_opt_generate PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
 
 add_executable(specferry_opt_graph_generate framework/cli/opt_graph_generate.cpp)
 target_link_libraries(specferry_opt_graph_generate PRIVATE np101_opt_decoder)
 target_compile_options(specferry_opt_graph_generate PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(specferry_opt_graph_generate PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")

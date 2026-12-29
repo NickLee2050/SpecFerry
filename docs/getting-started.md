@@ -1,74 +1,56 @@
-# Build and run
+# NP101 构建与运行
 
-Start with the [project overview](../README.md) for the hardware and execution modes.
-Run the commands below from the repository root.
+EP 由 x86 主机经 PCIe 控制，SoC 在 RISC-V 板上执行。从仓库根目录开始，先备好 [CLI](specferry.md#构建与试用) 和 [Python 环境](../README.md#np101)。RK1828 另见[板端构建](rk1828/deployment/qwen4.md#board-build)和[离线编译](rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)。
 
-Terms used in this guide:
+## 依赖与术语
 
-- **SDK** (software development kit): the vendor headers and libraries used to build and run
-  device code. **Rootfs** is a copy of the board filesystem used to locate compatible libraries
-  during cross-compilation (building board executables on the host).
-- **Checkpoint**: the original model weights and configuration. Export converts these into the
-  weights and metadata consumed by SpecFerry.
-- **NBG** (Network Binary Graph): a device graph compiled offline by the vendor tools. A model
-  package combines these graphs with metadata describing their inputs, outputs and source weights.
-- **KV cache**: stored attention keys and values reused when generating subsequent tokens.
-  **Prefill** processes the input prompt; **decode** generates subsequent tokens one at a time.
-- **FFN** (feed-forward network): the per-token projection block within a decoder layer.
-  **FCL** (fully connected layer): an SDK operation used for linear projections.
-- **C128** means a capacity of 128 tokens; **M8** means a graph processes eight token rows at once.
-  These names describe dimensions, not different models.
+需要 Python 3.12、CMake 3.18+、Ninja、C++17 和 OpenSSL 开发文件。厂商 SDK、驱动、编译器根文件系统（rootfs）、权重和编译图另备，身份须匹配清单。详见 [SDK 限制](np101-sdk-driver-validation-report.md)。
 
-## Requirements
+| 术语 | 含义 |
+|---|---|
+| 检查点 | 原始权重与配置，导出部署含 `weights.bin`、`weights.index` 及清单 |
+| NBG | 离线编译的网络二进制图，单独打包，绑定来源权重、公开端口及 SDK 身份 |
+| Prefill / Decode | 处理已知输入 / 逐个生成后续 token，Attention 复用键值缓存（KV） |
+| FFN / FCL | 解码层的前馈网络 / SDK 中用于投影的全连接层 |
+| C128 / M8 | 容量 128 个位置 / 每次调图 8 行，均可与实际输入长度不同 |
 
-Use Conda, Python 3.12, CMake 3.18+, Ninja, a C++17 compiler and OpenSSL development files.
-Vendor SDKs, drivers, compiler rootfs, model checkpoints and NBG packages are **not included**.
-The pinned SDK and model identities must match the package manifests; an arbitrary SDK version
-is not a supported replacement. See [SDK limitations](np101-sdk-driver-validation-report.md).
+原下载脚本只启用 OPT，Qwen 需已有检查点。离线 NBG 转换用 Bubblewrap（`bwrap`）、普通用户命名空间及厂商编译器 rootfs，不访问板卡设备。见[导出器](../tests/README.md#导出器)。
+
+## 构建
+
+核对[目标配置](specferry.md#构建环境及离线测试)并预览，未满足的依赖会列出，不打开设备。
 
 ```sh
-conda env create -f environment.yml
-conda activate SpecFerry
+specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
 ```
 
-Only OPT is enabled in the download script. Qwen commands require an existing checkpoint.
-Generated packages and measurements belong under ignored `.cache/`, not in the source tree.
-Offline NBG compilation additionally requires `bwrap` (Bubblewrap), enabled unprivileged user
-namespaces and the vendor compiler rootfs. It does not expose the board device to the compiler.
+VS Code 的 clangd 通过 `.clangd` 读取 `build/intermediate/compile_commands.json`，重新配置相应的 CMake 目录可切换编译数据库。自选目录时用 `--compile-commands-dir` 指定。
 
-## Build
-
-Use Ninja and select one target per build directory. EP and SoC share model/operator code and link
-different platform implementations. Configure Ninja in a fresh directory when switching from Make.
-Keep previous builds in place while they are in use. See the [workspace layout](workspace.md)
-for build files, model packages and experiment records.
-
-For C++ completion in VS Code, install the recommended **clangd** extension and open the
-repository root. Configuring `build/host`, `build/ep` or `build/soc` generates a compilation
-database and selects it via `build/compile_commands.json`. To switch editor targets, rerun
-`cmake -S . -B build/<target>` for an already configured target. For a custom build directory,
-point clangd's `--compile-commands-dir` option at that directory.
+CLI 将程序写入 `build/runtime/<target>/default/release/`。提交前用 `specferry manage queues` 查排队任务。以下示例说明如何直接配置相同的[构建目录](workspace.md#构建目录)。
 
 ### EP
 
+EP 的模型执行器和监护程序共用 `build/runtime/np101-ep/default/release/`。
+准备离线对照时，若要固定程序版本，须一同保存 `specferry_supervise`。设备检查需[显式启用](../tests/README.md#显式设备检查)。
+
 ```sh
-cmake -G Ninja -S . -B build/ep -DSPECFERRY_TARGET=ep -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build/ep
+cmake -G Ninja -S . -B build/intermediate/cmake/np101-ep/default/release -DSPECFERRY_TARGET=ep -DCMAKE_BUILD_TYPE=Release
+cmake --build build/intermediate/cmake/np101-ep/default/release
 ```
 
-SDK defaults are `/usr/inc` and `/usr/lib/ljmicro`. Override `LJMICRO_SDK_INCLUDE_DIR` and
-`LJMICRO_SDK_LIBRARY_DIR` for a matching installation. Execution requires `/dev/galcore` access.
+SDK 默认 `/usr/inc` 和 `/usr/lib/ljmicro`，用 `LJMICRO_SDK_INCLUDE_DIR`、`LJMICRO_SDK_LIBRARY_DIR` 指向匹配安装。执行需访问 `/dev/galcore`。
 
 ### SoC
 
-Use the vendor RISC-V GCC V2.6.1 toolchain and a snapshot of the board SDK, compatible OpenSSL
-headers and RISC-V `libcrypto.so.1.1`. Do not substitute x86 libraries. The board needs no internet
-access. Replace these paths with your local toolchain and rootfs snapshot:
+检查部署参数可直接用 `python3 tools/deploy/execute/np101/soc/cli.py deploy --help`。
+部署命令不加载模型参考库。正式准备和数值验证仍使用项目环境，Qwen 不依赖 OPT 的参考实现。
+
+使用厂商 RISC-V GCC V2.6.1、板端 SDK 快照、兼容的 OpenSSL 头和 RISC-V `libcrypto.so.1.1`。若 OpenSSL 在编译器 sysroot 外，须显式指定目标文件。替换下列两条路径。
 
 ```sh
 soc_toolchain=/absolute/path/to/NP101-riscv-gcc-linux-5.10.4-glibc-x86_64-V2.6.1
 soc_root=/absolute/path/to/board-root
-cmake -G Ninja -S . -B build/soc -DSPECFERRY_TARGET=soc \
+cmake -G Ninja -S . -B build/intermediate/cmake/np101-soc/default/release -DSPECFERRY_TARGET=soc \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchains/np101-riscv64.cmake" \
   -DNP101_TOOLCHAIN_ROOT="$soc_toolchain" -DCMAKE_FIND_ROOT_PATH="$soc_root" \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
@@ -76,36 +58,24 @@ cmake -G Ninja -S . -B build/soc -DSPECFERRY_TARGET=soc \
   -DLJMICRO_SDK_LIBRARY_DIR="$soc_root/np101_driver/build/sdk/drivers" \
   -DOPENSSL_INCLUDE_DIR="$soc_root/usr/include" \
   -DOPENSSL_CRYPTO_LIBRARY="$soc_root/usr/lib/libcrypto.so.1.1"
-cmake --build build/soc
+cmake --build build/intermediate/cmake/np101-soc/default/release
 ```
 
-Both builds produce `specferry_opt_generate`, `specferry_opt_graph_generate` and
-`specferry_qwen_generate`, plus the independent `specferry_supervise` companion, under
-`build/<target>/bin`. Keep the supervisor beside the model executable when packaging for SoC.
-CPU tests are enabled by `BUILD_TESTING`;
-device checks additionally require `SPECFERRY_BUILD_DEVICE_TESTS=ON` and never run through CTest.
-If ccache is installed, add `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache` to either configure command.
-Leave build parallelism to Ninja by default; do not add `--parallel` or `-j` unless an explicit
-resource limit is needed.
+两种构建均产出 `specferry_opt_generate`、`specferry_opt_graph_generate`、`specferry_qwen_generate`、`specferry_supervise`。监护与模型程序放在一起。SoC 默认从 `build/runtime/np101-soc/default/release/` 打包。另见[测试构建选项](../tests/README.md)。
 
-## Prepare and run
+## 准备与运行
 
-Use new output directories. A weight deployment contains `weights.bin`, `weights.index` and its
-manifest; an NBG package contains graphs and source/port/SDK contracts. They are different inputs.
-See [exporters](../tests/README.md#exporters) to create them with the vendor converter.
-
-Prepare a Qwen prompt and CPU reference without opening the NPU:
+CLI 可查 NP101 记录，未接入实时板测。以下受监护的 Python 命令须使用新输出目录。先离线准备 Qwen 输入与 CPU 参考。显式选 `combined`，EP 默认 `per-layer` 无法通过 SoC 请求校验。
 
 ```sh
 python tools/deploy/execute/np101/ep/qwen.py --model /absolute/path/to/qwen-weights \
   --checkpoint /absolute/path/to/qwen-checkpoint \
-  --compiled-mixers /absolute/path/to/qwen-package --capacity 128 \
+  --compiled-mixers /absolute/path/to/qwen-package --capacity 128 --state-commit combined \
   --prompt 'Write a short invitation to dinner tomorrow.' --max-new-tokens 16 --repeats 1 \
   --output .cache/requests/qwen-dinner --prepare-only
 ```
 
-The generated native request/reference directory is `.cache/requests/qwen-dinner/request`.
-For SoC, package the cross-built binary with the weights, NBGs and request:
+SoC 打包交叉编译程序、权重、M1 NBG 及请求。
 
 ```sh
 python tools/deploy/execute/np101/soc/cli.py prepare --model qwen \
@@ -113,6 +83,11 @@ python tools/deploy/execute/np101/soc/cli.py prepare --model qwen \
   --request .cache/requests/qwen-dinner/request --sdk /absolute/path/to/board-sdk \
   --qwen-projections shared-fcl --qwen-kv-write-mode mapped \
   --output .cache/deploy/qwen
+```
+
+部署前先读[恢复指南](np101-recovery.md)，核对停机标记、已加载驱动、SDK 和[内存布局](np101-status.md#soc-deployment-and-memory)。部署及安全检查通过后才能运行。
+
+```sh
 python tools/deploy/execute/np101/soc/cli.py deploy .cache/deploy/qwen --host np101
 python tools/deploy/execute/np101/soc/cli.py run .cache/deploy/qwen --host np101 \
   --output .cache/runs/qwen-dinner --prepare-timeout 240 --timeout 300
@@ -143,11 +118,16 @@ If SSH disconnects, collect the **same run** instead of starting another inferen
 python tools/deploy/execute/np101/soc/cli.py collect .cache/deploy/qwen --output .cache/runs/qwen-dinner
 ```
 
-### Save preparation inputs as JSON
+分查性能和健康。仅含 `measured.*.json` 的目录缺少第二条所需 `board/result.json` 等健康记录。查询不能作为再次启动的授权。
 
-To avoid repeating paths and Qwen options, `prepare` accepts an optional JSON file. It uses the
-existing `model_family` and `request_options` vocabulary; it is an input recipe, not a replacement
-for the generated, integrity-checked `bundle.json`. For example, save this as `prepare.json`:
+```sh
+specferry analyze performance --target np101-soc --location .cache/runs/qwen-dinner
+specferry manage env --target np101-soc --location .cache/runs/qwen-dinner --show
+```
+
+### 用 JSON 保存准备参数
+
+以下用 24 个 M8 FFN 和 M1 DeltaNet。调整路径并保存为 `prepare.json`，生成的 `bundle.json` 不可修改。
 
 ```json
 {
@@ -169,14 +149,10 @@ for the generated, integrity-checked `bundle.json`. For example, save this as `p
 
 ```sh
 python tools/deploy/execute/np101/soc/cli.py prepare \
-  --config prepare.json --output .cache/deploy/qwen
+  --config prepare.json --output .cache/deploy/qwen-ffn-m8
 ```
 
-Replace the paths with existing validated inputs. JSON paths are relative to the JSON file;
-explicit CLI paths remain relative to the working directory. CLI values override file values;
-omitted values keep the existing defaults. Both the file and resolved combination must be valid.
-Unknown/duplicate keys, invalid types, unsupported combinations and a conflicting `--model` fail
-before packaging. Keep `--output` explicit so each deployment uses a new directory.
+文件路径相对 JSON，显式参数相对工作目录，优先级为命令行、文件、默认值。文件和合并结果都须通过校验。未知或重复键、错类型及模型名冲突均在打包前拒绝。`binary` 可选程序，不能覆盖 SDK 检查、图维度、驱动参数、时限或恢复要求。
 
 For all 18 DeltaNet layers to prefill eight tokens at a time (M8), add
 `"prefill_package": "qwen-delta-m8-package"` alongside the paths and

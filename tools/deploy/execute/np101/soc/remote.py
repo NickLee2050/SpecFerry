@@ -24,7 +24,13 @@ from tools.deploy.execute.np101.soc.board_runner import (
     verify_bundle,
 )
 from tools.deploy.pack.np101.config import read_handwritten_ffn_layer
-from tools.validate.opt.graphs import evaluate, evaluate_benchmark
+
+
+def _opt_validation():
+    # Qwen and deployment-only commands do not need the OPT reference stack.
+    from tools.validate.opt import graphs
+
+    return graphs
 
 
 def ssh(host, command, **kwargs):
@@ -283,6 +289,7 @@ def numerical_acceptance(bundle, board):
         if not result["passed"]:
             result["performance"] = None
         return result
+    validation = _opt_validation()
     options = manifest["request_options"]
     metadata = read_json(bundle / "request/reference.json")
     block = int(options["block"])
@@ -293,7 +300,7 @@ def numerical_acceptance(bundle, board):
         kv_transfer="mapped-slot",
     )
     if options.get("benchmark", "0") == "1":
-        checks, generations = evaluate_benchmark(
+        checks, generations = validation.evaluate_benchmark(
             board / "native",
             metadata,
             block,
@@ -303,7 +310,7 @@ def numerical_acceptance(bundle, board):
         )
     else:
         readback = options.get("readback", "none")
-        checks, generations = evaluate(
+        checks, generations = validation.evaluate(
             bundle / "request",
             board / "native",
             metadata,
@@ -433,6 +440,8 @@ def run(bundle, host, destination, output, timeout, diagnostic=None, *, preparat
         raise ValueError("preparation deadline must be in (0, 240] seconds")
     destination = remote_path(destination)
     manifest = verify_bundle(bundle, check_sdk=False, verify_payload=False)
+    if manifest.get("model_family", "opt") != "qwen3_5":
+        _opt_validation()  # Fail before contacting the device if the OPT reference is missing.
     with device_lock(RECOVERY_ROOT, recovery_control=diagnostic is not None):
         execution_limit = inference_timeout_limit(manifest)
         if timeout > execution_limit:

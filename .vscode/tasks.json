@@ -2,14 +2,14 @@
   "version": "2.0.0",
   "options": {
     "cwd": "${workspaceFolder}",
-    "env": { "PATH": "${workspaceFolder}/build/cargo/debug:${workspaceFolder}:${env:PATH}" }
+    "env": { "PATH": "${workspaceFolder}/build:${workspaceFolder}:${env:PATH}" }
   },
   "tasks": [
     {
       "label": "SpecFerry: first build",
       "type": "process",
       "command": "${input:bootstrapCargo}",
-      "args": ["build", "--locked", "-p", "specferry", "--target-dir", "build/cargo"],
+      "args": ["build", "--locked", "-p", "specferry"],
       "group": "build",
       "problemMatcher": []
     },
@@ -17,7 +17,7 @@
       "label": "SpecFerry: build CLI",
       "type": "process",
       "command": "specferry",
-      "args": ["build", "--cli"],
+      "args": ["compile", "program", "--name", "cli", "--target", "native"],
       "group": "build",
       "problemMatcher": []
     },
@@ -25,7 +25,7 @@
       "label": "SpecFerry: test host",
       "type": "process",
       "command": "specferry",
-      "args": ["test"],
+      "args": ["manage", "workspace", "--test"],
       "group": "test",
       "problemMatcher": []
     }

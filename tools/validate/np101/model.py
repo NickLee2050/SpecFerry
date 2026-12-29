@@ -12,8 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.deploy.execute.np101.runner import add_run_arguments, run_check
 from tools.deploy.export.checkpoint import sha256
-
-ROOT = Path(__file__).resolve().parents[3]
+from tools.deploy.programs import EP_RUNTIME, ROOT
 
 
 def prepare(args, fixture):
@@ -107,14 +106,14 @@ def main(argv=None):
     if args.case in ("selection", "io", "teacher"):
         from tools.validate.opt.generation import evaluate
 
-        binary = ROOT / "build/ep/tests/np101_opt_io_check"
+        binary = EP_RUNTIME / "np101_opt_io_check"
         if args.case == "teacher":
-            binary = ROOT / "build/ep/tests/np101_generation_check"
+            binary = EP_RUNTIME / "np101_generation_check"
             arguments += [metadata["layers"], metadata["count"]]
     elif args.case == "opt":
         from tools.validate.opt.components import evaluate
 
-        binary = ROOT / "build/ep/tests/np101_decoder_check"
+        binary = EP_RUNTIME / "np101_decoder_check"
         arguments += [metadata["steps"]]
     return run_check(
         binary,

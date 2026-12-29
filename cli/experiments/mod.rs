@@ -1,31 +1,24 @@
 mod compare;
-use crate::common::{Options, Platform, Query, Report};
+pub(crate) mod provenance;
+pub mod record;
+pub(crate) mod timing;
+pub(crate) mod validation;
+use crate::common::{Platform, Query, Report};
 use crate::platform::{np101, rk1828, source};
-use clap::Args;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct Filters {
-  #[arg(long)]
-  model: Option<String>,
-  /// Backend name, or baseline,candidate in compare.
-  #[arg(long)]
-  backend: Option<String>,
-  /// Decoder precision such as w6, or baseline,candidate in compare.
-  #[arg(long)]
-  precision: Option<String>,
-  /// Exact input token count.
-  #[arg(long)]
-  input: Option<u64>,
+  pub model: Option<String>,
+  pub backend: Option<String>,
+  pub precision: Option<String>,
+  pub input: Option<u64>,
 }
 
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct Comparison {
-  #[command(flatten)]
   pub filters: Filters,
-  /// Compare --location against this second explicit data file.
-  #[arg(long, requires = "location")]
   pub candidate: Option<PathBuf>,
 }
 
@@ -37,12 +30,14 @@ fn precision(value: &str) -> String {
   }
 }
 
-fn accept(row: &Value, key: &str, filter: Option<&str>) -> bool {
+pub(crate) fn accept(row: &Value, key: &str, filter: Option<&str>) -> bool {
   filter.is_none_or(|value| {
     row[key].as_str().is_some_and(|s| {
       value.split(',').any(|v| {
         if key == "decoder" {
           precision(s) == precision(v)
+        } else if key == "backend" && provenance::normalize(v) != "unknown" {
+          provenance::normalize(s) == provenance::normalize(v)
         } else {
           s.eq_ignore_ascii_case(v)
         }
@@ -51,11 +46,15 @@ fn accept(row: &Value, key: &str, filter: Option<&str>) -> bool {
   })
 }
 
-fn load(location: &Path, opts: &Options, f: &Filters) -> Query<Report> {
-  let (kind, path) = source(location, opts, true)?;
+fn load(location: &Path, f: &Filters) -> Query<Report> {
+  let (kind, path) = source(location, true)?;
   let mut report = Report::new(&[
+    "source_type",
+    "target",
     "model",
     "backend",
+    "scope",
+    "use",
     "decoder",
     "input",
     "capacity",
@@ -64,12 +63,19 @@ fn load(location: &Path, opts: &Options, f: &Filters) -> Query<Report> {
     "ttft_s",
     "decode_tok_s",
     "output_tok_s",
-    "scope",
+    "runs",
+    "quality",
     "source",
   ]);
   match kind {
     Platform::Rk1828 => rk1828::ledger::load(&path, &mut report)?,
-    Platform::Np101 => np101::generation::load(&path, &mut report)?,
+    Platform::Np101 => {
+      np101::generation::load(&path, &mut report)?;
+      for row in &mut report.rows {
+        row["source_type"] = json!("np101");
+        provenance::stamp(row, "unknown", false);
+      }
+    }
   }
   report.rows.retain(|r| {
     accept(r, "model", f.model.as_deref())
@@ -91,8 +97,8 @@ fn load(location: &Path, opts: &Options, f: &Filters) -> Query<Report> {
   Ok(report)
 }
 
-pub fn results(location: &Path, opts: &Options, filters: &Filters) -> Query<Report> {
-  let mut report = load(location, opts, filters)?;
+pub fn results(location: &Path, filters: &Filters) -> Query<Report> {
+  let mut report = load(location, filters)?;
   let mut scopes = std::collections::BTreeMap::new();
   for row in &report.rows {
     *scopes
@@ -100,28 +106,35 @@ pub fn results(location: &Path, opts: &Options, filters: &Filters) -> Query<Repo
       .or_insert(0) += 1;
   }
   report.summary = json!({"scopes":scopes});
+  let first = report.rows.first();
+  if let Some(row) = first {
+    report.summary["source_type"] = row["source_type"].clone();
+  }
+  if first.is_some_and(|row| row["source_type"] == "np101") {
+    timing::summarize(&mut report);
+  }
   Ok(report)
 }
 
 pub use compare::compare;
 
-#[derive(Args)]
 pub struct Coverage {
-  #[command(flatten)]
-  filters: Filters,
-  /// Split counts by the selected execution path.
-  #[arg(long)]
-  features: bool,
+  pub filters: Filters,
+  pub features: bool,
 }
 
-pub fn coverage(location: &Path, opts: &Options, args: &Coverage) -> Query<Report> {
-  let data = results(location, opts, &args.filters)?;
+pub fn coverage(location: &Path, args: &Coverage) -> Query<Report> {
+  let data = results(location, &args.filters)?;
   let mut report = Report::new(&[
+    "source_type",
+    "target",
     "model",
     "backend",
     "decoder",
     "path",
     "executed",
+    "qualified",
+    "external_reference",
     "diagnostic",
     "excluded",
     "summary",
@@ -135,14 +148,19 @@ pub fn coverage(location: &Path, opts: &Options, args: &Coverage) -> Query<Repor
     } else {
       &Value::Null
     };
-    let key = ["model", "backend", "decoder"].map(|k| row[k].as_str());
+    let key = ["target", "model", "backend", "decoder"].map(|k| row[k].as_str());
     let group = groups.entry((key, path.as_str())).or_insert_with(|| {
       json!({
+        "platform":row["platform"],
+        "target":row["target"],
+        "source_type":row["source_type"],
         "model": row["model"],
         "backend": row["backend"],
         "decoder": row["decoder"],
         "path": path,
         "executed": 0,
+        "qualified":0,
+        "external_reference":0,
         "diagnostic": 0,
         "excluded": 0,
         "summary": 0,
@@ -159,8 +177,13 @@ pub fn coverage(location: &Path, opts: &Options, args: &Coverage) -> Query<Repor
       _ => "other",
     };
     group[field] = json!(group[field].as_u64().unwrap() + 1);
-    if scope == "diagnostic" {
+    if scope == "diagnostic" || row["use"] == "diagnostic" {
       group["diagnostic"] = json!(group["diagnostic"].as_u64().unwrap() + 1);
+    }
+    for field in ["qualified", "external_reference"] {
+      if row[field] == true {
+        group[field] = json!(group[field].as_u64().unwrap() + 1);
+      }
     }
     if field == "executed" {
       if let Some(input) = row["input"].as_u64() {
@@ -174,17 +197,20 @@ pub fn coverage(location: &Path, opts: &Options, args: &Coverage) -> Query<Repor
       "cap": row["cap"],
       "output": row["output"],
       "path": row["path"],
+      "use":row["use"],
       "scope": scope
     }));
   }
   report.rows = groups.into_values().collect();
   report.summary = data.summary;
   report.summary["records"] = json!(data.rows.len());
-  report.summary["executed"] = json!(report
-    .rows
-    .iter()
-    .filter_map(|r| r["executed"].as_u64())
-    .sum::<u64>());
+  for field in ["executed", "qualified", "external_reference", "diagnostic"] {
+    report.summary[field] = json!(report
+      .rows
+      .iter()
+      .filter_map(|r| r[field].as_u64())
+      .sum::<u64>());
+  }
   report.errors = data.errors;
   report.warnings = data.warnings;
   Ok(report)
