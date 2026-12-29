@@ -99,7 +99,11 @@ void tensor_boundaries() {
   for (const auto &shape : {"", "0,4", "-1,2", "3,", "2,,3", "4294967296", " 2"}) {
     rejects([&] { parse_shape(shape); }, shape);
   }
-  rejects([] { TensorSpec{DataType::Float32, {UINT32_MAX, UINT32_MAX, 8}}.bytes(); }, "overflow");
+  rejects([] { TensorSpec{DataType::Float32, {UINT32_MAX, UINT32_MAX, 8}}.bytes(); },
+          "element count overflow");
+  const TensorSpec large{DataType::Float32, {UINT32_MAX, UINT32_MAX}};
+  require(large.elements() == std::uint64_t{UINT32_MAX} * UINT32_MAX, "large element count");
+  rejects([&] { large.bytes(); }, "byte count overflow");
   rejects([] { parse_dtype("BF16"); }, "unconverted weight dtype");
 }
 

@@ -107,12 +107,13 @@ if(SPECFERRY_BUILD_RK1828_RUST)
               "BINDGEN=${SPECFERRY_BINDGEN}" "RKNN3_INCLUDE_DIR=${RKNN3_INCLUDE_DIR}"
               "RKNN3_LIBRARY=${RKNN3_LIBRARY}"
               "SPECFERRY_RK1828_BRIDGE_DIR=${SPECFERRY_RUNTIME_DIR}"
-              "${SPECFERRY_CARGO}" build --offline --locked --release --bin "${runner}"
+              "${SPECFERRY_CARGO}" build --offline --locked ${SPECFERRY_CARGO_FLAGS}
+              --bin "${runner}"
               ${rk1828_features}
               --manifest-path "${rk1828_rust_manifest}" --target-dir "${rk1828_cargo_target}"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPECFERRY_RUNTIME_DIR}"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-              "${rk1828_cargo_target}/release/${runner}" "${SPECFERRY_RUNTIME_DIR}"
+              "${rk1828_cargo_target}/${SPECFERRY_CARGO_MODE}/${runner}" "${SPECFERRY_RUNTIME_DIR}"
       BYPRODUCTS "${SPECFERRY_RUNTIME_DIR}/${runner}"
       DEPENDS ${bridge_target}
       USES_TERMINAL VERBATIM)

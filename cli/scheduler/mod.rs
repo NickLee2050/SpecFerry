@@ -68,6 +68,9 @@ impl Job {
   fn row(&self) -> Value {
     let last = self.attempts.last();
     let s = &self.task.settings;
+    let mode = matches!(self.task.executor, crate::workflow::plan::Executor::Build)
+      .then(|| self.task.local_build_mode())
+      .or(self.task.build_mode);
     let reservation = match &self.task.executor {
       crate::workflow::plan::Executor::Remote {
         memory,
@@ -79,7 +82,7 @@ impl Job {
     };
     json!({"id":self.id,"job":self.name,"batch":self.batch,"queue":self.queue,
       "action":self.task.action,"name":self.task.name,"kind":self.task.kind,
-      "target":self.task.target,
+      "target":self.task.target,"build_mode":mode,
       "backend":s.backend,"precision":s.precision,"compile_host":s.compile_host,
       "reservation":reservation,"context_capacity":s.context_capacity,
       "layers":s.layers,"component":s.component,"shape_mode":s.shape_mode,
@@ -322,6 +325,9 @@ pub(crate) fn submit(root: &Path, tasks: Vec<Task>, opts: Submission) -> Query<R
   let mut counts = BTreeMap::<String, usize>::new();
   for job in state.jobs.values().filter(|j| j.batch == batch) {
     let mut row = job.row();
+    if !row["build_mode"].is_null() {
+      report.extend_columns(&["build_mode"]);
+    }
     if let crate::workflow::plan::Executor::Schedule {
       preview: Some(plan),
       ..

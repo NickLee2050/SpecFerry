@@ -98,6 +98,7 @@
       --target <TARGETS>  目标名，可重复或逗号分隔
       --on-compile-host <COMPILE_HOST>  [别名 --compile-host]
       --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
+      --debug  本地 CLI 或执行器改用 Debug，默认 Release
       --plan <PLAN>  TOML 默认项，可用 [target-options.<target>] 覆盖
       --tag <TAG>
       --job-name <JOB_NAME>
@@ -253,7 +254,7 @@
       --features  按执行路径拆分覆盖情况，validation 按功能统计各级通过数/实测数
       --tag <TAG>  请求标签或工作流任务组
       --format <FORMAT>  [默认 table]  [可选 markdown, table]
-      --view <VIEW>  breakdown 读指定日志或队列中的唯一匹配记录，compare 比较两份文件或两个队列  [默认 summary]  [可选 summary, breakdown, compare]
+      --view <VIEW>  breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间  [默认 summary]  [可选 summary, breakdown, compare, timeline]
       --in-queue <QUEUE>  按名称读取已登记观察的板测队列  [别名 --queue]
       --recompute  用原始计时及张量重算已释放的共享专家回放
       --reference <REFERENCE>  模型包不在运行目录时显式指定 FP32 回放参考
@@ -270,6 +271,9 @@
       --of-artifact <ARTIFACT>  含证据目录的产物或已完成的编译任务名  [别名 --artifact]
       --in-queue <QUEUE>  按名称读取已登记观察的板测队列  [别名 --queue]
       --view <VIEW>  [可选 tokens, error, numerics]
+      --batch <BATCH>  逐行读取 JSON 张量或快照配对，路径相对清单
+      --threads <THREADS>  本次离线分析复用的最大线程数，默认 1
+      --kernel <KERNEL>  自动选择或指定标量、NEON、AVX2、AVX-512 实现  [可选 auto, scalar, avx2, avx512, neon]
       --reference <REFERENCE>
       --snapshots  比较两扁平目录中的同名张量，按扩展名推断类型
       --actual <ACTUAL>
@@ -615,7 +619,9 @@
 用法 specferry manage workspace [OPTIONS]
 选项
       --of-job <JOB>  [别名 --job]
-      --test  离线工作区测试，默认本机 CPU
+      --publish-cli  将本仓库已链接的 Release CLI 发布为 build/specferry
+      --test  离线工作区测试，默认在本机 CPU 上用 Release
+      --debug  仅本次离线测试使用 Debug
       --filter <FILTER>  按测试名子串筛选本机离线测试，零匹配报错
       --check-format  只检查格式和行宽，不改文件
       --format <PATH>...  选取仓库内的源码文件或目录进行格式化

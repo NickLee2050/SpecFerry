@@ -246,11 +246,13 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
       Executor::Build => {
         let _build =
           storage::lock(&root.join(store::DIR).join("build.lock"), true).map_err(error)?;
+        let mode = t.local_build_mode();
         let mut report = crate::build::program(
           root,
           &t.name,
           &t.adapter,
           s.implementation.as_deref(),
+          mode,
           false,
         )?;
         if t.name == "cli" && report.errors.is_empty() {
@@ -258,7 +260,7 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
           let dest = cli_snapshot(root, job);
           output_dir(root, Path::new(".cache/build/workflow")).map_err(error)?;
           fs::create_dir(dest.parent().unwrap()).map_err(error)?;
-          fs::copy(root.join("build/specferry"), &dest).map_err(error)?;
+          fs::copy(mode.cli_path(root), &dest).map_err(error)?;
           report.summary["executable"] = json!(dest);
         }
         Ok(report)

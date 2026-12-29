@@ -51,6 +51,11 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
   match (path, flag) {
     ("specferry bench parity", "name") => "已登记的实验，默认预览",
     ("specferry analyze runs", "name") => "精确来源 ID 或 --location 下的相对目录",
+    ("specferry compile program", "debug") => "本地 CLI 或执行器改用 Debug，默认 Release",
+    ("specferry manage workspace", "publish-cli") => {
+      "将本仓库已链接的 Release CLI 发布为 build/specferry"
+    }
+    ("specferry manage workspace", "debug") => "仅本次离线测试使用 Debug",
     ("specferry manage workspace", "format") => "选取仓库内的源码文件或目录进行格式化",
     ("specferry manage workspace", "check") => "只检查所选源码，不写入修改",
     ("specferry manage artifacts", "deployed") => "只列已登记部署，离线检查执行配置和缺失条件",
@@ -97,6 +102,9 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     ("specferry analyze grouping", "budget") => "每个模拟进程预留的总秒数",
     ("specferry analyze ledger", "in-queue") => "已核对的别名和队列目录，按选择顺序重复",
     ("specferry analyze output", "check") => "不一致就失败，显式逐位或容差检查也有此效果",
+    ("specferry analyze output", "batch") => "逐行读取 JSON 张量或快照配对，路径相对清单",
+    ("specferry analyze output", "threads") => "本次离线分析复用的最大线程数，默认 1",
+    ("specferry analyze output", "kernel") => "自动选择或指定标量、NEON、AVX2、AVX-512 实现",
     ("specferry manage env", "check") => {
       "本机 EP 只比对内核，SoC 和 RK1828 编译链接最小程序，不运行、不保存结果"
     }
@@ -131,7 +139,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "of-operator") => "按算子筛选带标签任务",
     (_, "of-program") => "按程序筛选带标签任务",
     ("specferry analyze performance", "view") => {
-      "breakdown 读指定日志或队列中的唯一匹配记录，compare 比较两份文件或两个队列"
+      "breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间"
     }
     (_, "vary") => "两队列比较时允许变化的条件，可选 width、schedule，逗号分隔",
     ("specferry analyze coverage", "view") => {
@@ -188,7 +196,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "status") => "检查 --location 下记录的控制器或设备恢复状态",
     (_, "check-remote") => "显式查询远端最近一次编译，不重新提交",
     (_, "retry") => "为失败任务追加一次尝试，安全停机不重试",
-    (_, "test") => "离线工作区测试，默认本机 CPU",
+    (_, "test") => "离线工作区测试，默认在本机 CPU 上用 Release",
     (_, "filter") => "按测试名子串筛选本机离线测试，零匹配报错",
     (_, "check-format") => "只检查格式和行宽，不改文件",
     (_, "topic") => "命令路径、targets、profiles 或 experiments，省略时列顶层命令",
