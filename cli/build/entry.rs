@@ -25,10 +25,15 @@ fn main() -> std::io::Result<()> {
     .unwrap()
     .join("build/intermediate/cargo/release");
   let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-  if output.ancestors().nth(3) == Some(release.as_path())
-    && env::var("PROFILE").as_deref() == Ok("release")
-    && env::var("OPT_LEVEL").as_deref() == Ok("3")
-  {
+  if output.ancestors().nth(3) == Some(release.as_path()) {
+    // The published symlink already points here. Reject overrides before Cargo links the CLI.
+    if env::var("PROFILE").as_deref() != Ok("release")
+      || env::var("OPT_LEVEL").as_deref() != Ok("3")
+    {
+      return Err(std::io::Error::other(
+        "The default Release CLI requires opt-level=3. Use Debug or a separate target directory.",
+      ));
+    }
     println!("cargo:rustc-env=SPECFERRY_RELEASE_CLI=1");
   }
   Ok(())
