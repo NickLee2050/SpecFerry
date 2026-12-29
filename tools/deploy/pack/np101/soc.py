@@ -10,7 +10,6 @@ from tools.deploy.execute.np101.recovery_controls import FAULT
 from tools.deploy.execute.np101.soc import board_runner
 from tools.deploy.execute.np101.soc.board_runner import read_json, save, sha256, verify_bundle
 from tools.deploy.pack.opt.compiled import SDK_FILES
-from tools.deploy.pack.opt.compiled_model import load_model_package
 
 DRIVER_SHA256 = "4c9a6ca280791ec23b13759ebee67759dd8a40bdb465536ba0f1dff3f78449bc"
 SUPPORTED_DRIVER_SHA256 = {
@@ -247,6 +246,8 @@ def package_block_prefill(source, output, model, deployment):
 
 
 def prepare_bundle(binary, deployment, package, request, sdk, output, *, prefill_package=None):
+    from tools.deploy.pack.opt.compiled_model import load_model_package
+
     binary, deployment, package, request, sdk, output = map(
         lambda path: Path(path).resolve(), (binary, deployment, package, request, sdk, output)
     )

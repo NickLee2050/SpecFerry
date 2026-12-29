@@ -6,14 +6,14 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[5]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
 
 
 def main():
     from tools.deploy.execute.np101.soc.remote import collect, deploy, run
     from tools.deploy.pack.np101.config import resolve_preparation_arguments
     from tools.deploy.pack.np101.soc import prepare_bundle
+    from tools.deploy.programs import ROOT, SOC_RUNTIME
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -97,7 +97,7 @@ def main():
             from tools.deploy.pack.np101.qwen import prepare_bundle as prepare_qwen
 
             result = prepare_qwen(
-                args.binary or ROOT / "build/soc/bin/specferry_qwen_generate",
+                args.binary or SOC_RUNTIME / "specferry_qwen_generate",
                 args.deployment or ROOT / ".cache/np101/Qwen3.5-0.8B",
                 args.package,
                 args.request,
@@ -108,7 +108,7 @@ def main():
             )
         else:
             result = prepare_bundle(
-                args.binary or ROOT / "build/soc/bin/specferry_opt_graph_generate",
+                args.binary or SOC_RUNTIME / "specferry_opt_graph_generate",
                 args.deployment or ROOT / ".cache/np101/opt-350m",
                 args.package,
                 args.request,

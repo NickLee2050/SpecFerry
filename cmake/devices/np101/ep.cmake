@@ -1,6 +1,6 @@
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
    NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-  message(FATAL_ERROR "EP requires Linux x86_64; use a separate build/soc directory for SoC")
+  message(FATAL_ERROR "EP requires Linux x86_64; use a separate SoC build directory for SoC")
 endif()
 
 set(LJMICRO_SDK_INCLUDE_DIR "/usr/inc" CACHE PATH "EP SDK header root")

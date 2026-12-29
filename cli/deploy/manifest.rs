@@ -42,6 +42,14 @@ pub(super) fn files(root: &Path) -> Result<BTreeSet<String>> {
   Ok(names)
 }
 
+pub(crate) fn transfer_identity(dir: &Path) -> Result<String> {
+  let sums = dir.join(SUMS);
+  if !dir.symlink_metadata()?.is_dir() || !sums.symlink_metadata()?.is_file() {
+    return Err("Expected a remote package with a regular SHA256SUMS".into());
+  }
+  digest(&sums)
+}
+
 fn digest(path: &Path) -> Result<String> {
   let output = Command::new("sha256sum")
     .stdin(File::open(path)?)

@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.deploy.execute.np101.soc import board_runner as board
 from tools.deploy.execute.np101.soc import remote
 from tools.deploy.pack.np101.soc import request_options
+from tools.deploy.programs import HOST_SUPERVISOR
 
 
 class SocTests(unittest.TestCase):
@@ -26,9 +27,7 @@ class SocTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        supervisor = Path(
-            os.environ.get("SPECFERRY_TEST_SUPERVISOR", "build/host/bin/specferry_supervise")
-        ).resolve()
+        supervisor = Path(os.getenv("SPECFERRY_TEST_SUPERVISOR", HOST_SUPERVISOR)).resolve()
         patcher = patch.object(board, "SUPERVISOR_BINARY", supervisor)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -76,6 +75,15 @@ class SocTests(unittest.TestCase):
         board.save(self.root / "reference.json", metadata)
         with self.assertRaises(ValueError):
             request_options(self.root)
+
+    def test_deploy_help_without_reference_packages(self):
+        cli = Path(remote.__file__).with_name("cli.py")
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-B", str(cli), "deploy", "--help"],
+            cwd=self.root,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
 
     def test_board_script_uses_python39_and_only_standard_library(self):
         tree = ast.parse(Path(board.__file__).read_text(), feature_version=(3, 9))

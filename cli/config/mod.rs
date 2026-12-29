@@ -1,9 +1,10 @@
 //! Resolve checkout-local build settings without mutating the caller's environment.
 mod layout;
+pub(crate) use layout::inspect;
 mod rust_tools;
 
 use crate::common::{repository, Query, Report};
-use clap::{Args, ValueEnum};
+use clap::ValueEnum;
 use serde_json::json;
 use std::{
   collections::BTreeMap,
@@ -20,6 +21,27 @@ pub enum Target {
   Rk1828,
   Np101Ep,
   Np101Soc,
+}
+
+const SHARED_PATHS: &[&str] = &["rust_bin", "cargo_home"];
+
+impl Target {
+  pub(crate) fn path_keys(self) -> impl Iterator<Item = &'static str> {
+    let specific: &[&str] = match self {
+      Self::Host => &[],
+      Self::Rk1828 => &["sdk_include", "sdk_lib", "bindgen", "libclang"],
+      Self::Np101Ep => &["sdk_include", "sdk_lib"],
+      Self::Np101Soc => &[
+        "sdk_include",
+        "sdk_lib",
+        "toolchain",
+        "board_root",
+        "openssl_include",
+        "openssl_crypto",
+      ],
+    };
+    SHARED_PATHS.iter().chain(specific).copied()
+  }
 }
 
 impl fmt::Display for Target {
@@ -40,28 +62,21 @@ pub fn settings(root: &Path) -> Query<toml::Table> {
   }
 }
 
-#[derive(Args)]
 pub struct TargetArgs {
-  #[arg(value_enum,default_value_t=Target::Host)]
   pub target: Target,
-  /// Override one local path, e.g. --set sdk_include=/opt/rknn/include.
-  #[arg(long = "set", value_name = "KEY=PATH")]
   overrides: Vec<String>,
 }
 
-#[derive(Args)]
-pub struct Env {
-  #[command(flatten)]
-  pub config: TargetArgs,
-  /// Print quoted Bash/Zsh exports for this shell only.
-  #[arg(long, conflicts_with_all = ["json", "compact", "verbose", "limit"])]
-  pub shell: bool,
-}
-
-impl Env {
+impl TargetArgs {
+  pub fn new(adapter: &str, overrides: Vec<String>) -> Query<Self> {
+    Ok(Self {
+      target: Target::from_str(adapter, false)?,
+      overrides,
+    })
+  }
   pub fn exports(&self, root: &Path) -> Query<String> {
     let mut output = String::new();
-    for (key, path) in self.config.resolve(root)?.vars {
+    for (key, path) in self.resolve(root)?.vars {
       let value = path.to_str().ok_or_else(|| format!("Non-UTF-8 {key}"))?;
       if value.chars().any(char::is_control) {
         return Err(format!("Control character in {key}"));
@@ -73,21 +88,9 @@ impl Env {
   }
 }
 
-#[derive(Args)]
-pub struct Doctor {
-  #[command(flatten)]
-  config: TargetArgs,
-  /// Inspect output directories only. No recursion, device access or cleanup.
-  #[arg(long, conflicts_with_all = ["target", "overrides"])]
-  layout: bool,
-}
-
-impl Doctor {
-  pub fn doctor(&self, root: &Path) -> Query<Report> {
-    if self.layout {
-      return layout::inspect(root);
-    }
-    let mut report = self.config.env(root)?;
+impl TargetArgs {
+  pub fn check(&self, root: &Path) -> Query<Report> {
+    let mut report = self.env(root)?;
     report.errors = std::mem::take(&mut report.warnings);
     report.summary["ready"] = json!(report.errors.is_empty());
     Ok(report)
@@ -125,22 +128,13 @@ impl TargetArgs {
       .ok_or("Expected target configuration table")?;
     for pair in &self.overrides {
       let (key, value) = pair.split_once('=').ok_or("Expected --set KEY=PATH")?;
-      if !matches!(
-        key,
-        "cargo_home"
-          | "rust_bin"
-          | "sdk_include"
-          | "sdk_lib"
-          | "toolchain"
-          | "bindgen"
-          | "libclang"
-      ) {
-        return Err(format!("Unknown path setting {key}"));
+      if !self.target.path_keys().any(|name| name == key) {
+        return Err(format!("Unknown path setting {key} for {section}"));
       }
       table.insert(key.into(), toml::Value::String(value.into()));
     }
     let path = |key: &str| -> Query<Option<PathBuf>> {
-      let common = matches!(key, "cargo_home" | "rust_bin");
+      let common = SHARED_PATHS.contains(&key);
       let value = table.get(key).or_else(|| {
         if common {
           cfg.get("host")?.get(key)
@@ -161,13 +155,7 @@ impl TargetArgs {
     let mut missing = Vec::new();
     // Keep the compiled CLI ahead of any other checkout on PATH.
     let mut dirs = Vec::new();
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    if let Some(dir) = exe
-      .parent()
-      .filter(|p| p.starts_with(root.join("build/cargo")))
-    {
-      dirs.push(dir.to_path_buf());
-    }
+    dirs.push(root.join("build"));
     dirs.push(root.to_path_buf());
     let old = env::var_os("PATH");
     let inherited_path = Path::new(old.as_deref().unwrap_or_default());
@@ -207,16 +195,18 @@ impl TargetArgs {
     if let Some(home) = path("cargo_home")? {
       vars.insert("CARGO_HOME", home);
     }
-    let mut add = |name, key: &str, default: Option<PathBuf>, child: &str| -> Query<()> {
+    enum Required {
+      Directory,
+      File,
+      Contains(&'static str),
+    }
+    use Required::*;
+    let mut add = |name, key: &str, default: Option<PathBuf>, required: Required| -> Query<()> {
       if let Some(p) = path(key)?.or(default) {
-        let found = if child.is_empty() {
-          if self.target == Rk1828 {
-            p.is_file()
-          } else {
-            p.is_dir()
-          }
-        } else {
-          p.join(child).is_file()
+        let found = match required {
+          Directory => p.is_dir(),
+          File => p.is_file(),
+          Contains(child) => p.join(child).is_file(),
         };
         if !found {
           missing.push(format!("{key} ({})", p.display()));
@@ -234,14 +224,19 @@ impl TargetArgs {
           .map(PathBuf::from)
           .into_iter()
           .find(|d| d.join("rknn3_api.h").is_file());
-        add("RKNN3_INCLUDE_DIR", "sdk_include", include, "rknn3_api.h")?;
+        add(
+          "RKNN3_INCLUDE_DIR",
+          "sdk_include",
+          include,
+          Contains("rknn3_api.h"),
+        )?;
         add(
           "RKNN3_LIBRARY",
           "sdk_lib",
           Some("/usr/lib/librknn3_api.so".into()),
-          "",
+          File,
         )?;
-        add("BINDGEN", "bindgen", binary(&search, "bindgen"), "")?;
+        add("BINDGEN", "bindgen", binary(&search, "bindgen"), File)?;
         if let Some(p) = path("libclang")? {
           if !p.exists() {
             missing.push("libclang".into());
@@ -258,21 +253,34 @@ impl TargetArgs {
           "LJMICRO_SDK_INCLUDE_DIR",
           "sdk_include",
           ep.then(|| "/usr/inc".into()),
-          "acuity-ovxlib-dev/vsi_nn_pub.h",
+          Contains("acuity-ovxlib-dev/vsi_nn_pub.h"),
         )?;
         add(
           "LJMICRO_SDK_LIBRARY_DIR",
           "sdk_lib",
           ep.then(|| "/usr/lib/ljmicro".into()),
-          "",
+          Directory,
         )?;
         if !ep {
           add(
             "NP101_TOOLCHAIN_ROOT",
             "toolchain",
             None,
-            "bin/riscv64-unknown-linux-gnu-g++",
+            Contains("bin/riscv64-unknown-linux-gnu-g++"),
           )?;
+          // The vendor sysroot can provide OpenSSL. Allow explicit target paths if it does not.
+          if table.contains_key("board_root") {
+            add("NP101_BOARD_ROOT", "board_root", None, Directory)?;
+          }
+          if table.contains_key("openssl_include") || table.contains_key("openssl_crypto") {
+            add(
+              "NP101_OPENSSL_INCLUDE",
+              "openssl_include",
+              None,
+              Contains("openssl/evp.h"),
+            )?;
+            add("NP101_OPENSSL_CRYPTO", "openssl_crypto", None, File)?;
+          }
         }
         if ep && env::consts::ARCH != "x86_64" {
           missing.push("x86_64 host".into());
@@ -284,30 +292,28 @@ impl TargetArgs {
   }
 
   pub fn env(&self, root: &Path) -> Query<Report> {
-    let env = self.resolve(root)?;
-    let mut report = Report::new(&["variable", "value"]);
-    report.summary = json!({"target":self.target.to_string()});
-    for (key, path) in env.vars {
-      report.rows.push(json!({"variable":key,"value":path}));
-    }
-    report.warnings = env.missing;
-    Ok(report)
+    Ok(self.resolve(root)?.report(self.target))
   }
 }
 
-#[derive(Args)]
-pub struct Exec {
-  #[command(flatten)]
-  config: TargetArgs,
-  /// Local utility and arguments. No device admission is performed.
-  #[arg(last = true, required = true)]
-  argv: Vec<OsString>,
+impl Environment {
+  pub(crate) fn report(&self, target: Target) -> Report {
+    let mut report = Report::new(&["variable", "value"]);
+    report.summary = json!({"target":target.to_string()});
+    for (key, path) in &self.vars {
+      report.rows.push(json!({"variable":key,"value":path}));
+    }
+    report.warnings = self.missing.clone();
+    report
+  }
 }
-impl Exec {
-  pub fn run(&self, root: &Path) -> Query<Report> {
-    let mut command = Command::new(&self.argv[0]);
-    command.args(&self.argv[1..]).current_dir(root);
-    self.config.resolve(root)?.configure(&mut command);
+
+impl TargetArgs {
+  pub fn execute(&self, root: &Path, argv: &[OsString]) -> Query<Report> {
+    let (program, args) = argv.split_first().ok_or("Missing local command after --")?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(root);
+    self.resolve(root)?.configure(&mut command);
     let status = command.status().map_err(|e| e.to_string())?;
     if !status.success() {
       return Err(format!("Command failed: {status}"));
@@ -337,7 +343,12 @@ fn separate_platform_settings_and_override_precedence() {
   let soc = config.resolve(&root).unwrap();
   assert!(!soc.vars.contains_key("LJMICRO_SDK_LIBRARY_DIR"));
   assert_eq!(soc.vars["CARGO_HOME"], root.join("cached"));
+  config.overrides.push("openssl_include=include".into());
+  let partial = config.resolve(&root).unwrap();
+  assert!(partial.missing.iter().any(|key| key == "openssl_crypto"));
   config.target = Target::Np101Ep;
+  assert!(config.resolve(&root).is_err());
+  config.overrides.clear();
   config.overrides.push("sdk_lib=other".into());
   let mut command = Command::new("true");
   let original = env::var_os("CARGO_HOME");

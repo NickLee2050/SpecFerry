@@ -1,10 +1,41 @@
+mod formatting;
+mod sdk;
+pub use formatting::format;
+pub(crate) use sdk::check_sdk;
+
 use crate::common::{Query, Report};
 use crate::config::Environment;
 use crate::config::{Target, TargetArgs};
-use clap::{Args, ValueEnum};
+use clap::ValueEnum;
 use serde_json::json;
 use std::path::Path;
 use std::{fs, process::Command};
+
+#[test]
+fn soc_preview_uses_only_explicit_target_paths() {
+  let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+  let config = TargetArgs::new(
+    "np101-soc",
+    vec![
+      "board_root=snapshot".into(),
+      "openssl_include=snapshot/usr/include".into(),
+      "openssl_crypto=snapshot/usr/lib/libcrypto.so.1.1".into(),
+    ],
+  )
+  .unwrap();
+  let report = test(root, &config, true, None).unwrap();
+  let command = report.rows[0]["command"].as_str().unwrap();
+  for (key, path) in [
+    ("CMAKE_FIND_ROOT_PATH", "snapshot"),
+    ("OPENSSL_INCLUDE_DIR", "snapshot/usr/include"),
+    (
+      "OPENSSL_CRYPTO_LIBRARY",
+      "snapshot/usr/lib/libcrypto.so.1.1",
+    ),
+  ] {
+    assert!(command.contains(&format!("-D{key}={}", root.join(path).display())));
+  }
+}
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum Backend {
@@ -13,29 +44,33 @@ enum Backend {
   All,
 }
 
-#[derive(Args)]
-pub struct Build {
-  #[command(flatten)]
+struct Build {
   config: TargetArgs,
-  /// Rebuild only the checkout CLI in the debug profile.
-  #[arg(long, conflicts_with_all = ["backend", "debug", "target"])]
   cli: bool,
-  /// RK1828 builds only. The validated pair defaults to native Rust.
-  #[arg(long)]
   backend: Option<Backend>,
-  #[arg(long)]
-  debug: bool,
-  #[arg(long)]
   dry_run: bool,
 }
-#[derive(Args)]
-pub struct Test {
-  #[command(flatten)]
-  config: TargetArgs,
-  #[arg(long)]
-  dry_run: bool,
-  #[arg(long)]
-  offline: bool,
+
+pub fn program(
+  root: &Path,
+  name: &str,
+  adapter: &str,
+  implementation: Option<&str>,
+  preview: bool,
+) -> Query<Report> {
+  let config = TargetArgs::new(adapter, vec![])?;
+  if name == "cli" && (config.target != Target::Host || implementation.is_some()) {
+    return Err("The CLI requires native without --implementation".into());
+  }
+  Build {
+    config,
+    cli: name == "cli",
+    backend: implementation
+      .map(|s| Backend::from_str(s, false))
+      .transpose()?,
+    dry_run: preview,
+  }
+  .run(root)
 }
 
 struct Plan<'a> {
@@ -43,6 +78,39 @@ struct Plan<'a> {
   env: Environment,
   preview: bool,
   report: Report,
+}
+
+fn configure(env: &Environment, target: Target, dir: &Path, mode: &str) -> Command {
+  use Target::*;
+  let platform = match target {
+    Host => "host",
+    Rk1828 => "rk1828",
+    Np101Ep => "ep",
+    Np101Soc => "soc",
+  };
+  let mut configure = Command::new("cmake");
+  configure
+    .args(["-S", ".", "-B"])
+    .arg(dir)
+    .args(["-G", "Ninja"])
+    .arg(format!("-DSPECFERRY_TARGET={platform}"))
+    .arg(format!("-DCMAKE_BUILD_TYPE={mode}"));
+  if target == Np101Soc {
+    configure.arg("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/np101-riscv64.cmake");
+    for (key, var) in [
+      ("CMAKE_FIND_ROOT_PATH", "NP101_BOARD_ROOT"),
+      ("OPENSSL_INCLUDE_DIR", "NP101_OPENSSL_INCLUDE"),
+      ("OPENSSL_CRYPTO_LIBRARY", "NP101_OPENSSL_CRYPTO"),
+    ] {
+      // A reused Ninja tree must not retain paths from a previous board snapshot.
+      if let Some(path) = env.vars.get(var) {
+        configure.arg(format!("-D{key}={}", path.display()));
+      } else {
+        configure.arg(format!("-U{key}"));
+      }
+    }
+  }
+  configure
 }
 
 impl<'a> Plan<'a> {
@@ -68,6 +136,10 @@ impl<'a> Plan<'a> {
   }
 
   fn step(&mut self, job: &mut Command) -> Query<()> {
+    self.run(job).map(drop)
+  }
+
+  fn run(&mut self, job: &mut Command) -> Query<Vec<u8>> {
     let args = std::iter::once(job.get_program()).chain(job.get_args());
     let args = args.map(|arg| arg.to_str().ok_or("Non-UTF-8 build argument"));
     let command =
@@ -84,8 +156,9 @@ impl<'a> Plan<'a> {
         let stdout = String::from_utf8_lossy(&result.stdout);
         return Err(format!("{command}: {}\n{stdout}{stderr}", result.status));
       }
+      return Ok(result.stdout);
     }
-    Ok(())
+    Ok(vec![])
   }
 
   fn native(&mut self, target: Target, backend: Backend, debug: bool, test: bool) -> Query<()> {
@@ -96,26 +169,12 @@ impl<'a> Plan<'a> {
       (Rk1828, _) => "cpp",
       _ => "default",
     };
-    let dir = Path::new("build")
-      .join(target.to_string())
+    let config = Path::new(&target.to_string())
       .join(variant)
       .join(mode.to_ascii_lowercase());
-    let platform = match target {
-      Host => "host",
-      Rk1828 => "rk1828",
-      Np101Ep => "ep",
-      Np101Soc => "soc",
-    };
-    let mut configure = Command::new("cmake");
-    configure
-      .args(["-S", ".", "-B"])
-      .arg(&dir)
-      .args(["-G", "Ninja"])
-      .arg(format!("-DSPECFERRY_TARGET={platform}"))
-      .arg(format!("-DCMAKE_BUILD_TYPE={mode}"));
-    if target == Np101Soc {
-      configure.arg("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/np101-riscv64.cmake");
-    }
+    let dir = Path::new("build/intermediate/cmake").join(&config);
+    let runtime = Path::new("build/runtime").join(&config);
+    let mut configure = configure(&self.env, target, &dir, mode);
     let mut build = Command::new("cmake");
     build.arg("--build").arg(&dir);
     if target == Rk1828 {
@@ -127,6 +186,7 @@ impl<'a> Plan<'a> {
         build.args([
           "--target",
           "specferry_rk1828_gemma_session",
+          "specferry_rk1828_dense_generate",
           "specferry_rk1828_qwen4_generate",
         ]);
       }
@@ -140,7 +200,7 @@ impl<'a> Plan<'a> {
       let record = serde_json::to_vec_pretty(&json!({
         "target":target.to_string(),"backend":variant,"mode":mode,
         "cache":"CMakeCache.txt","commands":&self.report.rows[first_command..],
-        "artifacts":dir.join("bin")
+        "artifacts":runtime
       }))
       .map_err(|e| e.to_string())?;
       fs::write(self.root.join(&dir).join("build.json"), record).map_err(|e| e.to_string())?;
@@ -161,7 +221,7 @@ impl Build {
   pub fn run(&self, root: &Path) -> Query<Report> {
     let target = self.config.target;
     if self.backend.is_some() && target != Target::Rk1828 {
-      return Err("Only rk1828 supports --backend".into());
+      return Err("Only rk1828 supports --implementation".into());
     }
     let mut plan = Plan::new(&self.config, root, self.dry_run, !self.cli)?;
     if target == Target::Host {
@@ -169,52 +229,92 @@ impl Build {
       cargo.args(["build", "--offline", "--locked"]);
       if self.cli {
         plan.report.summary["target"] = json!("cli");
-        cargo.args(["-p", env!("CARGO_PKG_NAME"), "--target-dir", "build/cargo"]);
+        cargo.args([
+          "-p",
+          env!("CARGO_PKG_NAME"),
+          "--target-dir",
+          "build/intermediate/cargo",
+        ]);
         plan.step(&mut cargo)?;
         return Ok(plan.report);
       }
-      if !self.debug {
-        cargo.arg("--release");
-      }
+      cargo.arg("--release");
       plan.step(&mut cargo)?;
     }
     match self.backend.unwrap_or(Backend::Rust) {
       Backend::All => {
         for backend in [Backend::Cpp, Backend::Rust] {
-          plan.native(target, backend, self.debug, false)?;
+          plan.native(target, backend, false, false)?;
         }
       }
-      backend => plan.native(target, backend, self.debug, false)?,
+      backend => plan.native(target, backend, false, false)?,
     }
     Ok(plan.report)
   }
 }
 
-impl Test {
-  pub fn run(&self, root: &Path) -> Query<Report> {
-    let target = self.config.target;
-    if target == Target::Np101Soc && !self.dry_run {
-      return Err(
-        "Cross-built tests require supervised execution. Use --dry-run to inspect.".into(),
-      );
+pub fn test(
+  root: &Path,
+  config: &TargetArgs,
+  dry_run: bool,
+  filter: Option<&str>,
+) -> Query<Report> {
+  let target = config.target;
+  if let Some(name) = filter {
+    if target != Target::Host || name.trim().is_empty() || name.starts_with('-') {
+      return Err("Supply a native test name substring (not a flag) for --filter".into());
     }
-    let mut plan = Plan::new(&self.config, root, self.dry_run, target != Target::Host)?;
-    if matches!(target, Target::Host | Target::Rk1828) {
-      let mut cargo = Command::new("cargo");
-      cargo.args(["test", "--locked", "--offline"]);
-      if target == Target::Rk1828 {
-        cargo.args([
-          "-p",
-          "specferry-rk1828",
-          "--features",
-          "native-sdk,native-delta",
-        ]);
-      }
-      plan.step(&mut cargo)?;
-    }
-    if target != Target::Host {
-      plan.native(target, Backend::Rust, false, true)?;
-    }
-    Ok(plan.report)
   }
+  if target == Target::Np101Soc && !dry_run {
+    return Err("Cross-built tests require supervised execution. Use --dry-run to inspect.".into());
+  }
+  let mut plan = Plan::new(config, root, dry_run, target != Target::Host)?;
+  if matches!(target, Target::Host | Target::Rk1828) {
+    let mut cargo = Command::new("cargo");
+    cargo.args(["test", "--locked", "--offline"]);
+    if target == Target::Rk1828 {
+      cargo.args([
+        "-p",
+        "specferry-rk1828",
+        "--features",
+        "native-sdk,native-delta",
+      ]);
+    }
+    if let Some(name) = filter {
+      cargo.arg(name);
+    }
+    let output = plan.run(&mut cargo)?;
+    if !dry_run {
+      let count: u64 = String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(|line| {
+          line
+            .strip_prefix("test result: ok. ")?
+            .split_once(" passed;")?
+            .0
+            .parse::<u64>()
+            .ok()
+        })
+        .sum();
+      // RK1828 also runs CTest. Do not present Rust-only counts as the combined total.
+      let key = if target == Target::Host {
+        "passed"
+      } else {
+        "rust_passed"
+      };
+      plan.report.summary[key] = json!(count);
+      if count == 0 {
+        if let Some(name) = filter {
+          plan
+            .report
+            .errors
+            .push(format!("No tests ran for filter {name}"));
+        }
+      }
+    }
+  }
+  if target != Target::Host {
+    plan.native(target, Backend::Rust, false, true)?;
+  }
+  Ok(plan.report)
 }

@@ -7,10 +7,7 @@ fn affected(change: &str, row: &Value) -> bool {
   let model = row["model"].as_str().unwrap_or_default();
   let session = row["backend"] == "Session";
   match change {
-    "framework/devices/rk1828/graph.cpp"
-    | "framework/devices/rk1828/graph.hpp"
-    | "framework/devices/rk1828/graph/graph.cpp"
-    | "framework/devices/rk1828/graph/graph.hpp" => !session,
+    p if p.starts_with("framework/devices/rk1828/graph") => !session,
     p if p.starts_with("framework/devices/rk1828/session")
       || p.starts_with("framework/devices/rk1828/rust/session/")
       || p.ends_with("_session.rs")
@@ -34,10 +31,16 @@ fn affected(change: &str, row: &Value) -> bool {
     {
       !session && model.starts_with("Qwen4-")
     }
-    p if p.starts_with("framework/devices/rk1828/graph")
-      || p.starts_with("framework/models/text/rk1828/") =>
-    {
-      !session && model != "Qwen3.5-0.8B"
+    "framework/cli/rk1828_dense_generate.rs" | "framework/models/text/rk1828/runner.rs" => {
+      !session && (model == "Qwen3.5-9B" || model.starts_with("Gemma"))
+    }
+    "framework/models/text/rk1828/model/pipeline.rs" => !session && model == "Qwen3.5-9B",
+    "framework/cli/rk1828_gemma_generate.rs"
+    | "framework/models/gemma4/rk1828/mod.rs"
+    | "framework/models/text/rk1828/model/gemma.rs" => !session && model.starts_with("Gemma"),
+    "framework/models/gemma4/rk1828/unified.rs" => !session && model == "Gemma4-12B",
+    p if p.starts_with("framework/models/text/rk1828/") => {
+      !session && (model.starts_with("Gemma") || model == "Qwen3.5-9B")
     }
     p if p.starts_with("deployment:") => {
       p == format!(
@@ -115,6 +118,12 @@ mod tests {
     for (change, n) in [
       ("framework/devices/rk1828/graph.cpp", 122),
       ("framework/devices/rk1828/graph/graph.cpp", 122),
+      ("framework/devices/rk1828/graph/native.rs", 122),
+      ("framework/models/text/rk1828/model/pipeline.rs", 21),
+      ("framework/models/text/rk1828/mod.rs", 80),
+      ("framework/models/qwen4/rk1828/ops/delta/native.rs", 42),
+      ("framework/models/gemma4/rk1828/unified.rs", 19),
+      ("framework/inference/requests.rs", 150),
       ("framework/models/qwen4/rk1828/requests.rs", 21),
       ("framework/devices/rk1828/rust/models/qwen4/requests.rs", 21),
       ("deployment:Gemma4-E4B:SpecFerry:W8A16", 7),

@@ -9,7 +9,7 @@ target_include_directories(np101_data PUBLIC framework)
 target_link_libraries(np101_data PUBLIC OpenSSL::Crypto Threads::Threads)
 target_compile_options(np101_data PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(specferry_diagnostics framework/devices/np101/api/diagnostics.cpp)
+add_library(specferry_diagnostics framework/inference/sdk_timing.cpp)
 target_compile_features(specferry_diagnostics PUBLIC cxx_std_17)
 target_include_directories(specferry_diagnostics PUBLIC framework)
 target_compile_options(specferry_diagnostics PRIVATE -Wall -Wextra -Wpedantic)
@@ -37,6 +37,12 @@ add_library(specferry_supervision framework/supervision/process.cpp)
 target_compile_features(specferry_supervision PUBLIC cxx_std_17)
 target_include_directories(specferry_supervision PUBLIC framework)
 target_link_libraries(specferry_supervision PUBLIC Threads::Threads)
+# On GCC 8 the archive must follow the static libraries that use std::filesystem.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+  foreach(target np101_data specferry_diagnostics specferry_supervision)
+    target_link_libraries(${target} PUBLIC stdc++fs)
+  endforeach()
+endif()
 target_compile_options(specferry_supervision PRIVATE -Wall -Wextra -Wpedantic)
 option(SPECFERRY_RUST_SUPERVISOR "Use the Rust host process supervisor" OFF)
 if(SPECFERRY_RUST_SUPERVISOR)
@@ -48,15 +54,37 @@ if(SPECFERRY_RUST_SUPERVISOR)
     COMMAND "${SPECFERRY_CARGO}" build --offline --locked --release -p specferry-supervise
             --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
             --target-dir "${CMAKE_BINARY_DIR}/cargo"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPECFERRY_RUNTIME_DIR}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${CMAKE_BINARY_DIR}/cargo/release/specferry_supervise" "${CMAKE_BINARY_DIR}/bin"
-    BYPRODUCTS "${CMAKE_BINARY_DIR}/bin/specferry_supervise"
+            "${CMAKE_BINARY_DIR}/cargo/release/specferry_supervise" "${SPECFERRY_RUNTIME_DIR}"
+    BYPRODUCTS "${SPECFERRY_RUNTIME_DIR}/specferry_supervise"
     USES_TERMINAL VERBATIM)
 else()
   add_executable(specferry_supervise framework/cli/supervise.cpp)
   target_link_libraries(specferry_supervise PRIVATE specferry_supervision)
   target_compile_options(specferry_supervise PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(specferry_supervise PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
 endif()
+
+# Link an executable even when a cross toolchain normally checks only static libraries.
+function(specferry_check_sdk source)
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+  unset(SPECFERRY_SDK_LINKS CACHE)
+  if(CMAKE_VERSION VERSION_LESS 3.26)
+    check_cxx_source_compiles("${source}" SPECFERRY_SDK_LINKS)
+    set(error_log "${CMAKE_BINARY_DIR}/CMakeFiles/CMakeError.log")
+    if(NOT SPECFERRY_SDK_LINKS AND EXISTS "${error_log}")
+      file(STRINGS "${error_log}" sdk_errors REGEX "undefined reference|error:|cannot find")
+      list(JOIN sdk_errors "\n" sdk_link_log)
+    endif()
+  else()
+    check_cxx_source_compiles("${source}" SPECFERRY_SDK_LINKS OUTPUT_VARIABLE sdk_link_log)
+  endif()
+  if(NOT SPECFERRY_SDK_LINKS)
+    # Preserve symbols and version suffixes when CMake formats long linker messages.
+    string(REPLACE "\n" "\n  " sdk_link_log "${sdk_link_log}")
+    message(FATAL_ERROR "SDK cannot link for ${SPECFERRY_TARGET}\n  ${sdk_link_log}")
+  endif()
+endfunction()

@@ -10,7 +10,28 @@ fn duration(data: &Value, key: &str) -> Query<f64> {
     .ok_or_else(|| format!("Missing or invalid {key}"))
 }
 
-fn measurement(path: &Path, mode: &str, setup: &Value) -> Query<Value> {
+// Keep the historical "backend" column (execution mode) separate from the CLI target.
+fn identity(base: &Path, inferred: &'static str) -> Query<(&'static str, &'static str)> {
+  let mode = if base.ends_with("device") {
+    "ep"
+  } else if base.ends_with("board/native") {
+    "soc"
+  } else {
+    inferred
+  };
+  let platform = if base.join("platform.json").exists() {
+    read(&child(base, "platform.json")?)?
+  } else {
+    Value::Null
+  };
+  Ok(match platform["target"].as_str().unwrap_or(mode) {
+    "ep" | "np101-ep" => ("ep", "np101-ep"),
+    "soc" | "np101-soc" | "np101-soc-riscv64" => ("soc", "np101-soc"),
+    _ => ("unknown", "unknown"),
+  })
+}
+
+fn measurement(path: &Path, (mode, target): (&str, &str), setup: &Value) -> Query<Value> {
   let data = read(path)?;
   if data.get("tokens").is_some_and(|v| !v.is_array())
     || data.get("token_seconds").is_some_and(|v| !v.is_array())
@@ -60,6 +81,7 @@ fn measurement(path: &Path, mode: &str, setup: &Value) -> Query<Value> {
   }
   Ok(json!({
     "platform": "np101",
+    "target": target,
     "backend": mode,
     "source": path,
     "scope": data["scope"].as_str().unwrap_or("single"),
@@ -125,7 +147,7 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
       }
     }
   }
-  let (base, mut mode, records) = match groups.len() {
+  let (base, mode, records) = match groups.len() {
     0 if explicit && !path.ends_with("result.json") => {
       (run.to_owned(), "unknown", vec![path.to_owned()])
     }
@@ -148,10 +170,12 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
         let output = p["generated_tokens"]
           .as_u64()
           .ok_or("Missing summary token count")?;
+        let (mode, target) = identity(run, "unknown")?;
         report.rows.push(json!({
           "platform": "np101",
+          "target": target,
           "scope": "summary",
-          "backend": "unknown",
+          "backend": mode,
           "source": source,
           "runs": count,
           "output": output,
@@ -175,27 +199,14 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
       ))
     }
   };
-  if base.ends_with("device") {
-    mode = "ep";
-  }
-  if base.ends_with("board/native") {
-    mode = "soc";
-  }
-  if base.join("platform.json").exists() {
-    let platform = read(&child(&base, "platform.json")?)?;
-    mode = match platform["target"].as_str() {
-      Some("soc") => "soc",
-      Some("ep") => "ep",
-      _ => mode,
-    };
-  }
+  let identity = identity(&base, mode)?;
   let setup = if base.join("initialization.json").exists() {
     read(&child(&base, "initialization.json")?)?
   } else {
     Value::Null
   };
   for record in records {
-    match measurement(&record, mode, &setup) {
+    match measurement(&record, identity, &setup) {
       Ok(row) => report.rows.push(row),
       Err(e) => report.errors.push(format!("{}: {e}", record.display())),
     }

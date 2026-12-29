@@ -9,8 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.deploy.execute.np101.runner import add_run_arguments, run_check
-
-ROOT = Path(__file__).resolve().parents[3]
+from tools.deploy.programs import EP_RUNTIME
 
 
 def parse_args():
@@ -60,7 +59,7 @@ def main():
         "cache-append": "cache_append_check",
         "fp16-preservation": "fp16_preservation_check",
     }
-    binary = ROOT / "build/ep/tests" / ("np101_" + targets[args.case])
+    binary = EP_RUNTIME / ("np101_" + targets[args.case])
     arguments = [device]
     evaluate = None
     if args.case in ("lookup", "projection", "fp16-preservation"):

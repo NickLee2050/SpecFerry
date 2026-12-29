@@ -18,11 +18,11 @@ from tools.deploy.execute.np101.opt.request import resolve_selection, write_conf
 from tools.deploy.export.checkpoint import sha256
 from tools.deploy.export.opt.config import TOLERANCES
 from tools.deploy.pack.opt.compiled import load_ffn_package
+from tools.deploy.programs import EP_RUNTIME, ROOT
 from tools.reference.opt.model import load_model, source_record
 from tools.validate.arrays import compare_arrays
 from tools.validate.compiled import run_case
 
-ROOT = Path(__file__).resolve().parents[2]
 TURNS = (
     "Facts: Alice lives in Paris. Bob lives in Rome. Alice owns a red bicycle.\n"
     "Question: Based on these facts, where does Alice live?\nAnswer:",
@@ -200,8 +200,13 @@ def main():
     if args.prepare_only:
         return
     binary = args.output / "specferry_opt_graph_generate"
-    shutil.copy2(ROOT / "build/ep/bin/specferry_opt_graph_generate", binary)
-    write_json(args.output / "identities.json", dict(binary_sha256=sha256(binary)))
+    supervisor = args.output / "specferry_supervise"
+    for program in (binary, supervisor):
+        shutil.copy2(EP_RUNTIME / program.name, program)
+    write_json(
+        args.output / "identities.json",
+        dict(binary_sha256=sha256(binary), supervisor_sha256=sha256(supervisor)),
+    )
     report = run_case(
         dict(binary=binary, arguments=[str(args.model), str(args.output / "request"), "{output}"]),
         manifest["sdk"],

@@ -10,13 +10,14 @@ use std::{
 fn stop_and_release() {
   let dir = std::env::temp_dir().join(format!("specferry-guard-{}", std::process::id()));
   fs::create_dir(&dir).unwrap();
-  let mut child = Command::new(env!("CARGO_BIN_EXE_specferry_supervise"))
+  let supervisor = env!("CARGO_BIN_EXE_specferry_supervise");
+  let mut child = Command::new(supervisor)
     .arg(&dir)
     .args(["-1", "3", "300", ".", "--", "/bin/sleep", "5"])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .spawn()
-    .unwrap();
+    .unwrap_or_else(|error| panic!("Cannot start {supervisor}: {error}"));
   let mut initial = String::new();
   BufReader::new(child.stdout.take().unwrap())
     .read_line(&mut initial)

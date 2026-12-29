@@ -1,5 +1,5 @@
-#include "devices/np101/api/diagnostics.hpp"
 #include "inference/generation.hpp"
+#include "inference/sdk_timing.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -86,7 +86,7 @@ Generation generate_tokens(const GenerationPolicy &policy, const GenerationExecu
     if (on_phase) {
       on_phase(GenerationPhase::Reset);
     }
-    np101::SdkScope phase("phase", "reset");
+    SdkScope phase("phase", "reset");
     executor.reset();
   }
   result.consumed = prefix;
@@ -101,7 +101,7 @@ Generation generate_tokens(const GenerationPolicy &policy, const GenerationExecu
   }
   const auto start = std::chrono::steady_clock::now();
   {
-    np101::SdkScope phase("phase", "prefill");
+    SdkScope phase("phase", "prefill");
     if (executor.prefill) {
       executor.prefill({ids.begin() + prefix, ids.end()});
       result.consumed = ids.size();
@@ -117,7 +117,7 @@ Generation generate_tokens(const GenerationPolicy &policy, const GenerationExecu
   auto previous = start;
   for (unsigned index = 0; index < maximum_new_tokens; ++index) {
     const auto token = [&] {
-      np101::SdkScope phase("phase", index == 0 ? "prefill" : "decode");
+      SdkScope phase("phase", index == 0 ? "prefill" : "decode");
       return executor.predict();
     }();
     if (token < 0 || unsigned(token) >= policy.vocabulary) {
@@ -151,7 +151,7 @@ Generation generate_tokens(const GenerationPolicy &policy, const GenerationExecu
       on_phase(GenerationPhase::Decode);
     }
     {
-      np101::SdkScope phase("phase", "decode");
+      SdkScope phase("phase", "decode");
       executor.consume(token);
     }
     ++result.consumed;

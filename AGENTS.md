@@ -1,110 +1,115 @@
-# SpecFerry project constraints
+# SpecFerry 项目规范
 
-Read `.agents/AGENTS.local.md` when present for local machine selection and operator permissions. Without local instructions assume no standing privilege grant.
+先读本机 `.agents/AGENTS.local.md`（若有）。没有本机说明即无常设特权。显式用户要求和安全规则优先。
 
-## CLI-first workflow
+## 优先使用项目 CLI
 
-### During development
+### 开发期间
 
-- Use the repository’s `specferry` CLI first for supported work. When unsure, consult `specferry list --compact` or the relevant subcommand’s `--help`. See [workflows](docs/specferry.md) and the [command reference](docs/cli/reference.md).
-- Run `specferry` by name. Skip startup checks. If the CLI is missing or resolves to another checkout during authorized development, follow the [environment guide](docs/specferry.md#shells-editors-and-codex). Build with Cargo only if needed. In Codex, configure PATH on demand in this checkout's ignored `.codex/config.toml`. Preserve existing settings and use a process-local PATH if the session has not reloaded them. Never change user or system settings or initialize files for read-only work.
-- When a task needs a missing SpecFerry operation and code changes are in scope, implement the smallest usable version in the CLI first, even on first use. Prefer extending an existing command. Check the affected path and immediately use the updated binary for the task. Limit features, never error handling, correctness, permissions, device admission, supervision or recovery checks.
-- Use ordinary tools directly for basic shell operations, one-off inspection, CLI bootstrap or repair, and urgent recovery. If a safe implementation would materially delay or expand the task, use a safe fallback and briefly explain the gap. Respect read-only and analysis-only requests.
-- At task completion, report each CLI addition, an example invocation, what actually ran and known limits. Record these and any cleanup needed in `.cache/work/handoffs/cli-additions.md`. On reuse, update the entry briefly. Count retries and repeated queries within one task once.
-- After changing the command tree, regenerate the reference with `specferry list --format markdown > docs/cli/reference.md` using the updated binary.
+- 项目支持的构建、部署、队列、测试和分析都先用 `specferry`。只保留 `compile`、`bench`、`analyze`、`manage`、`help` 五个入口，不恢复旧语法。写或复用脚本前查 `specferry help commands --compact`、相关 `--help` 和 `specferry help profiles`。新组合先用 `--dry-run` 预览（若支持）。离线测试用 `specferry manage workspace --test`。
+- 命令直接写程序名，不加例行环境变量前缀。目标环境用 `specferry manage env --target TARGET --exec -- ...`。不为本地初始化常开交互式 Shell。无需每次检查 PATH。命令缺失或指向其他仓库时，获准开发后按[环境说明](docs/specferry.md#终端编辑器与-codex)处理，必要时才用 Cargo 构建。Codex 按需在本仓库忽略的 `.codex/config.toml` 中配置 PATH，保留原设置。当前会话 PATH 尚未更新时直接调用本仓库程序。只读任务不初始化，不改用户或系统配置。
+- 队列用 `manage queues` 和 `manage jobs`。先确认控制器、执行配置、合组能力和固定时限。区分提交、观察、实际执行。外部队列由原控制器管理，登记观察不会调度任务或复用已加载模型。预览、产物、历史释放标记都不能证明当前允许上板。参见[工作流](docs/cli/workflows.md)及[命令参考](docs/cli/reference.md)。
+- 遇到 CLI 不支持的步骤，先确认已有命令能否组合完成。获准改进 CLI 时可直接实现、验证并用于当前任务，否则采用安全替代方式，说明缺口和外部控制器的用途。基本 Shell 操作、单次检查、CLI 自举修复及紧急恢复可直接用常规工具。不得削弱权限、错误处理、正确性、设备检查、监护或恢复要求。
+- 新实验优先复用已有结果格式。缺少合适格式时按[实验报告约定](docs/cli/reports.md)记录公共信息，常规操作优先用 CLI，研究专用字段放扩展，保留原始附件。一次性探索可独立保存；不为每种临时格式开发解析器。
+- 汇报每个新增命令的示例、实际执行范围和已知限制，连同待整理内容写入 `.cache/work/handoffs/cli-additions.md`。复用时简记，同一任务的重试、反复查询只计一次。改命令树或参数说明时同步维护 `cli/discovery/manual/zh.rs`，再用新程序执行 `specferry help --format markdown > docs/cli/reference.md`。
 
-### Before opening a PR
+### 每轮对话结束时
 
-- Review each pending addition and decide whether to keep, refine, merge or remove it. Use the handoff and current context only. Do not collect telemetry or scan chat history.
-- Apply these criteria only when preparing the PR. Favor retention if three independent tasks use the feature, two platforms or modules share complex logic, the same mistake has caused rework twice, or the feature avoids substantial recurring cost or safety or correctness risk. These are guidelines. Low use alone does not justify removal.
-- Record the decision and reason in the handoff. Document retained commands in the public guide and keep the generated reference current.
+每轮判断是否发现值得加入 TODO 的常用缺失功能，或能简化现有 CLI 工作流的改动。有建议时，在最终回复末尾用一两句说明具体操作、建议和预期收益，区分已实现、已有待办与新建议。无建议时直接省略整个段落。不为此扫描历史或凑建议。是否加入 TODO 或动工按用户授权处理。
 
-## Implementation
+### 每次 PR 前
 
-- Keep inference code under `framework/` and reserve top-level `cli/` for the unified `specferry` command. Never put a bin directory or generated outputs under source, test or tool directories. Use out-of-tree builds and direct caches outside code.
-- Follow the [workspace layout](docs/workspace.md) for every new output. Keep builds under `build/`, offline logs under `.cache/reports/<purpose>-<id>/`, RK1828 runs under `.cache/rk1828/` and NP101 runs under `.cache/runs/`. Keep local plans, handoffs and superseded instructions in `.cache/work/{plans,handoffs,archive}/`.
-- After changing output paths or organizing local files, and before a PR, run `specferry doctor --layout`. Investigate reported entries without deleting them automatically. Preserve active paths, CMake trees, recovery markers and existing evidence. Update the layout guide and checker together when changing conventions.
-- Check new or renamed modules and import-path changes for name collisions with the standard library, dependencies and vendor SDKs. Include temporary helpers, remote build scripts and child processes. Keep helper directories off inherited search paths. Before a batch run, use the worker's actual interpreter, working directory and environment to verify that affected imports resolve to their intended locations.
-- Use Ninja's default build parallelism. Do not pass `--parallel`/`-j` or set a parallelism override by default; apply an explicit limit only for a concrete resource constraint.
-- Use descriptive names, focused functions, explicit ownership/errors and comments for non-obvious decisions. Separate logical blocks; never trade readability for fewer lines.
-- Use the minimum verification needed for the decision. Reuse validated code, deployment records and existing evidence. Avoid repeated hashing, recursive file inventories, duplicate comparisons and broad test matrices. Prefer a targeted check of the changed inputs or outputs. Expand checks only for a concrete discrepancy, material uncertainty or explicit acceptance requirement. Preserve mandatory deployment integrity, correctness, device safety and recovery checks.
-- Limit source lines to 100 characters. Use the repository formatters first. Check remaining long lines with `bash tools/format/check-width.sh`, including strings, macros and build scripts.
-- C++ uses the repository LLVM clang-format style with two spaces and braces on all control statements. Rust uses the root `rustfmt.toml` with two spaces. Run `cargo fmt --all` at the workspace root and `rustfmt --edition 2021` for standalone Rust tools.
-- Python uses Conda `SpecFerry` (3.12) and Ruff with four-space indentation. Run `tools/format/python.py` for safe fixes/imports and `--check` before delivery. Declare dependencies in `environment.yml` and requirements files. Do not use venvs.
-- Headers own declaration/definition dependencies. `.cpp` includes its matching header and implementation dependencies, without repeating that header's direct includes. SDK callers include SDK headers unless their matching header does. Remove unused includes; sort quoted project/SDK/third-party/platform headers case-sensitively before a separate standard-header group, without prioritizing the matching header.
+以目标分支的实际差异、交接和当前上下文为准，按影响范围检查并简记结果及未验证项。不采集遥测、不扫描聊天历史。
 
-## RK3588 disk space
+1. **目录与职责。** 运行 `specferry manage workspace`。检查目录归属、依赖方向和重复逻辑。公共代码不依赖实验目录，硬件差异留在适配层，相关的实现、测试及说明一起检查。
+2. **实验与 CLI。** 审查新增实验、临时脚本、报告字段和常用命令，决定保留、合并、改进或退出维护。三次独立使用、两个模块或平台共用、同类错误两次返工或明显的成本及安全风险，均值得考虑纳入公共实现。只在含义、单位、验证方法稳定后提升为公共字段。低频不能单独决定删除。
+3. **规则与文档。** 核对持久化规则的适用范围、授权、时效和冲突，区分本机约定与通用规则。合并重复说明，检查 TODO、示例、链接、用户指南和生成的命令参考；保留复现条件与失败记录。
+4. **文件清理。** 检查构建目录、缓存、临时文件和脚本。保留复现所需脚本，避免把机器配置和产物提交入库。只清理有权删除且已确认无任务依赖的文件，存疑项列明。
+5. **跨平台与分支。** 分别对照目标分支和受影响的活跃平台分支，检查同名文件、构建依赖、配置及旧报告兼容性。交叉修改用隔离副本做必要的合并及最小测试。无法核实的分支说明原因，不直接覆盖另一平台的改动。
 
-- Use the configured offline compilation host. Keep compiler scratch separate from persistent packages. Require a complete persistent package and verified board copy before deployment. Keep transfers outside formal timing.
-- Keep checkpoints, partial downloads, resumable metadata and retained deployments on persistent storage.
-- At the start of each coding or experiment round, check free space on the actual output filesystems with `df`. Budget peak additional writes including staging, extraction and copies before large transfers or builds. Keep the existing 4 GiB board-test reserve. Count shared filesystems once. Check sizes of specific candidates only when needed.
-- Prefer staging one model at a time and keeping large intermediates off the board. In a fresh per-run directory, separate disposable scratch from evidence at creation. Reclaim only this task's explicitly disposable, unused intermediates or staging copies after verifying their source is retained. Never follow links outside scratch. Preserve outputs needed to reproduce results, including failed runs.
-- Treat pre-existing files, ignored caches, untracked code, model packages, deployment records, reference tensors, logs and recovery markers as protected by default. Age, size, a cache name or the ability to rebuild is insufficient permission to delete. If more space is needed, report specific candidates, expected savings and recovery sources for approval before moving or removing protected data. Continue work that fits.
+## 实现
 
-## Measurement
+- **构建与清理。** `build/` 顶层只留 `specferry`、`runtime/`、`intermediate/`。同一配置复用 Cargo 和 CMake/Ninja 增量构建，不按实验、日期或重试次数另开目录。实验用 `.cache/build/`，队列先固定所需版本再允许覆盖。成功验收且无运行、排队、传输或复现依赖时，只清本任务登记的临时副本。常规构建不执行 clean，不自动清空共享缓存。详见[构建目录](docs/workspace.md#构建目录)。
 
-- When a large test or queue is likely to outlast a reasonable interactive wait, plan and run it in the background. Use judgment based on total expected duration and workload. No fixed time threshold applies. Keep supervision, safety limits, automatic fault stops, resource release and durable status, results and error logs independent of the chat. Once startup is confirmed, report the scope, estimated completion time and where to check progress, then end the turn. Leave follow-up to the user. Do not wait, poll, schedule check-ins or start further work unless explicitly requested.
-- Time representative repeated work. Keep setup, explicit IO and logging outside individual graph timings. Include all required computation, transfers, synchronization and state changes in request latency. Report setup and reset separately.
-- State model, precision, context capacity, actual input/output counts and scope. For N generated tokens report N / generation wall time and, for N > 1, post-first-token Decode (N − 1) / (wall time − TTFT) in tok/s. TTFT is time to first token. Separate replays and forecasts from generation measurements.
-- Treat IO and hidden-state movement as hypotheses. Completion waits include execution. Bracket new tracing with the same workload off/on/off and prefer in-memory aggregation over per-call logs or syscall tracing.
-- Use the [RK1828 measurement contract](docs/rk1828/deployment/inference-roadmap.md#measurement-contract) or [NP101 baselines](docs/np101-status.md) for platform-specific comparisons.
+- 推理代码放 `framework/`，统一命令放 `cli/`。按[目录约定](docs/workspace.md)分离源码和产物。源码、测试和工具目录禁放 `bin` 和生成物。树外构建用 `build/`。`.cache/` 下的 `reports/<用途>-<编号>/` 存离线日志，`rk1828/`、`runs/` 分存 RK1828、NP101 记录，`work/{plans,handoffs,archive}/` 存方案、交接、过期说明。调整输出路径、整理本地文件后及 PR 前运行 `specferry manage workspace`，逐项调查，不自动删除。保留活动路径、CMake 树、恢复标记和证据。规范与检查器同步修改。
+- 新建、改名、改导入路径时，检查与标准库、依赖及厂商 SDK 重名的情况，覆盖临时工具、远端脚本及子进程。辅助目录不进继承的搜索路径。批量执行前在实际工作进程的解释器、目录和环境中核对导入来源。
+- Ninja 用默认并行度。仅有具体资源限制时设置 `--parallel`、`-j` 或环境覆盖。命名清楚，函数职责单一，明确所有权和错误，按逻辑分段，非显然决策写注释。按改动做必要验证，复用可信证据，避免反复哈希、递归盘点、重复对照与无目的遍测。出现差异、实质疑点或明确验收要求再扩大范围。保留部署完整性、正确性、安全和恢复检查。
+- 源码每行最多 100 字符。先格式化，再用 `bash tools/format/check-width.sh` 查字符串、宏和构建脚本等。C++ 用仓库 LLVM 风格，缩进两空格，控制语句加大括号。头文件自含声明和定义依赖。`.cpp` 包含对应头和实现所需依赖，不重复其直接包含项。调用 SDK 须引相应头，除非配套头已引。移除无用头，带引号的项目、SDK、第三方和平台头统一按大小写敏感排序，不特排同名头，再空行列标准库。
+- Rust 按根目录 `rustfmt.toml` 缩进两空格，根目录运行 `cargo fmt --all`，独立工具用 `rustfmt --edition 2021`。Python 用 Conda `SpecFerry` 3.12、Ruff 和四空格缩进。依赖写入 `environment.yml` 和 requirements 文件，不用 venv。`tools/format/python.py` 安全修复并整理导入，交付前加 `--check`。
 
-## RK1828 engineering and research
+<a id="rk3588-disk-space"></a>
 
-- Follow the [benchmark tiers](docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier). Start with the smallest relevant check, then test one model and a representative transfer case. Reserve the full matrix for release review or changes with broad impact. Record what ran and what was reused. Iteration targets never waive correctness, formal timing, device supervision or release requirements.
-- Prioritize independent SpecFerry engineering. Before each RK1828 optimization response, consider the [llm.npu methods](TODO.md#llmnpu-methods-to-revisit) from Xu et al. End each series or next-step recommendation with a brief verdict and supporting observation. Skip unchanged verdicts in progress updates.
-- While a new bottleneck, reproducible phenomenon or promising idea remains, investigate it first. When a completed series yields none, prioritize one matching adaptation, then reassess. A failed setup or blocked device alone does not establish a plateau. Respect analysis-only and other scope limits.
+## 离线编译与存储
 
-## SDK, device and memory
+- RK1828 例行编译只用 fpga03，fpga02 仅灾备。工作进程设好最终 HOME 和库路径后、导入 RKNN3 前执行[工具链检查](docs/rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)，环境改变后重查。新 HOME 可能解出不兼容的 Clang，须实际通过 RISC-V 编译和链接。保留原解包，不改系统库。
+- 每轮编码或实验先用 `df` 查实际输出文件系统，共用盘只计一次。大规模传输或构建先算暂存、解包和副本写入峰值，板测保留 4 GiB，按需查具体大小。尽量一次暂存一个模型，大中间文件放板外。权重、断点下载及元数据、保留部署均持久化。编译临时区与正式包分开，部署前保证持久包完整、板端副本已核验。传输不计正式用时。
+- 每个编译任务含后台任务自带清理。新建独立目录，创建时分开登记临时文件与证据。成功导出并验证持久包、保留输入和复现资料、确认传输及其他使用者结束后，才自动清掉本任务明确可重建且不用的中间文件和冗余暂存副本。NVMe、共享内存及家目录同规。记录释放量、跳过项及清理错误。不跟随符号链接，不按年龄、大小或名称清理。
+- 默认保护已有文件、忽略的缓存、未跟踪代码、模型包、部署记录、参考张量、日志、报告、恢复标记、失败或未完任务及存疑资料。空间不足时列明候选、预期节省量及恢复来源，获准后才移动或删除。继续能容纳的工作。
 
-### Shared safeguards
+## 测量
 
-- Use only operator-authorized privileges. Local access rules never override supervision or recovery requirements.
-- SDHCI hardware-interrupt timeouts, EXT4 errors and block IO errors also stop board work, even without a literal `I/O error` message. They are outside the isolated SoC NP-hang retry exception; preserve incomplete deployments and resolve storage integrity before resuming.
-- Prefer fixed tensor bindings and buffer reuse. Resolve semantics from `demo/ref_op_api_guide.md`, `demo/main.c` and installed headers; an operator listing does not specify parameters or prove hardware execution. Undocumented interfaces require missing necessary semantics or substantial predictable documented-interface cost, with explanation and validation before adoption; diagnostic success alone does not justify a default.
+- **安排队列。** 先满足依赖和安全要求，独立任务中将较容易引发故障的放在最后。停用配置不得排队。调整计划时只改待执行项，保留正在运行的工作，安全停机或用户明确要求中止时除外。
+- **从失败处恢复。** 先核实进程和产物状态。保留仍有效的成功分段，只重做失败或受改动影响的部分，再检查因依赖失败而跳过的任务。中断的生成从已验证的完整初态重新开始。恢复调度不能解除设备停机。
+- **SpecFerry 和 RKNN3 LLM Session 混合编译或执行的整条路径仅供诊断。** 即使只混用计时外一层，也不得据此计算或估计收益、排名、计入任一后端覆盖率，或拼接多次计时、扣除一方开销推算另一方速度。可用 Session 排错、看状态、验证假设，单存原始时间和输出。优化收益只比较条件相同的纯 SpecFerry 前后结果。独立纯 Session 可作外部参照。即使显示 `llm-session`、`matched`、`executed`，也要查实际路径。见[字段](docs/specferry.md#解读状态字段)和[测量约定](docs/rk1828/deployment/inference-roadmap.md#measurement-contract)。
+- 已知孤立错误（如确认输出全零）仅判该例失败，留证，排除无效结果，只跳过依赖项。分别报告失败及跳过原因，继续本队列及下游独立任务。用过设备后，须先完成退出、延迟释放、健康、内核及必要的已知正常对照检查。退出码不足以证明安全。硬件、驱动、存储或监护故障、卡死、意外崩溃、对照失败、未释放、原因未知或缺安全证据，立即停用受影响设备，保留停机标记，按平台恢复。
+- 预计交互等待过长就放后台，按实际负载判断。独立监护、故障停机、资源释放，持久保存状态、结果和错误日志。确认启动后报告范围、预计完成时间和查询方式。普通模式下，除非用户要求继续，随后结束本轮，不轮询、不安排提醒、不继续其他工作。
+- **Persistent Mode。** 可按任务预计耗时、进度和风险定期查看队列，优先读状态摘要，避免频繁轮询。可并行推进任何已获授权且不干扰队列的工作，不限于离线任务。确保不影响运行中及待执行任务的资源、依赖、计时、监护和释放。无法确认时推迟可能冲突的工作。仍须遵守设备独占及停机规则，定期查询不能代替独立监护。
+- 单图计时排除准备、显式 IO 与日志。请求计时包含必要计算、传输、同步及状态变化，加载与重置另列。报告模型、精度、编译容量、实际输入输出和测量范围。生成 N 个 token，总吞吐为 N/生成历时，N>1 时首个 token 后 Decode 为 (N−1)/(历时−TTFT)，单位 tok/s，TTFT 为首个 token 等待时间。回放、预测与真实生成分列。
+- IO 和隐藏状态搬运是否有瓶颈须验证，等待完成包含执行时间。新增跟踪用同负载关/开/关对照，优先内存汇总，少用逐调用日志和系统调用跟踪。平台比较按 [RK1828 约定](docs/rk1828/deployment/inference-roadmap.md#measurement-contract)或 [NP101 基线](docs/np101-status.md)。
 
-### RK3588 and RK1828
+<a id="rk1828-engineering-and-research"></a>
 
-- Before board work follow the [supervision and recovery requirements](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work). Use a fresh controller, one board owner and fixed budgets. Preserve all existing holds.
-- RK3588 with RK1828 cards (user instruction, 2026-12-13): keep the factory 8 MiB default contiguous memory allocator (CMA) pool. Reuse warmed devices and fixed buffers. Do not count the separate 32 MiB pool or aggregate `CmaFree` toward that pool. Card DDR and per-core RKNN3 workspace have separate budgets. Defer tuning until a required workload demonstrably cannot run with stock settings and verified fallback. Obtain explicit approval for boot changes.
-- Permit automatic DMA fallback only during supervised, untimed first use of one RK1828 transfer proxy at a time. For the known 64-page CMA allocation failures, preserve the kernel timeline and counter delta. Require all fourteen 256 KiB mappings, proxy evidence of pool-external buffers, bitwise W8 replay, expected owners, healthy cards, clean PCIe and storage, delayed memory release and a separate warm replay with no new warnings. Stop on any other fault or incomplete evidence. Recheck after reboot or proxy restart. During warm runs and formal tests stop immediately on any new allocation warning or `cma_alloc_fail` increase.
-- **RK1828.** Retain the graph loader's 1 GiB limit per weight file. Budget simultaneous allocations per card and workspace per core for the chosen placement. Include resident graphs, weights, KV, IO, SDK copies and temporary peaks, counting shared backing once only when verified. Check host memory separately. Use available DDR and verified headroom before launch. Do not probe by allocating until failure.
-- **RK1828 Qwen4 layers 4–7 resident replay only.** Allow up to 2 GiB of application constants across M1 and one wide bank (M4 or M8) together. Keep the 1 GiB nonconstant limit for this replay. Enforce both limits before opening graphs in a fresh supervised runner. This allowance does not qualify full-model placement or supersede any device hold.
+## RK1828 工程与研究
 
-### NP101 SoC and EP
+- **按决策价值选实验。** 先说明哪种结果会改变下一步选择，再权衡预期收益、设备风险、Token 和编测成本。优先复用证据、看摘要、做最小对照。额外结果不再影响选择时停止扩测，保留必要的正确性和安全检查。
+- **主动换方案。** 在授权范围内，受阻时根据已有证据尝试其他输入、切分、算子表达或对照方法。没有新证据不反复重试。记录负结果、适用范围、最小复现和重新探索的条件，一种实现失败不能否定整个方向。
+- **按原精度排错。** 未经用户批准，不得通过混用精度或局部升精度绕过数值异常。保留原配置、误差和诊断耗时。可独立测其他精度或用高精度参考定位问题，不能替代原配置验收。既定的权重、激活、输出头、KV 和递归状态精度分别记录。
+- 按[局部、扩大、整模三级验证](docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)，先用一种合适精度和一条能判断问题的请求，优先已验证的 W6A16。复用条件匹配的对照，包括纯 Session。设备独占且稳定时各测一次筛选。有干扰、差距小、结果不一致、检查状态或给出正式结论时复测，标注样本数。输出或状态不符只记诊断时间，先查首次分歧。不得简化安全检查。
+- 优先自主优化 SpecFerry。每次回复 RK1828 优化问题前考虑 Xu 等的 [llm.npu 方法](TODO.md#llmnpu-methods-to-revisit)。一系列工作结束或建议下一步时简述是否借鉴及证据。过程更新不重复相同判断。有新瓶颈、可复现现象或可行设想就先研究。完整探索后均无新发现，再选一个匹配方法试验并复评。准备失败或设备受阻不足以说明达到极限。遵守仅分析等范围要求。
 
-- **NP101 only.** Cap application const/nonconst tensor payload separately at 1 GiB, counting shared backing once and temporary peaks. The explicitly selected SoC Qwen complete-M8 prefill profile may use 1408 MiB const. Its nonconst limit remains 1 GiB and all other NP101 model defaults remain unchanged (user authorization, 2026-11-13). Never change `is_const` to bypass limits. Preserve larger-allocation evidence. Do not run above-limit models or ordinary probes. Only authorized v106 synthetic capacity/integrity probes may use `--probe-limit` up to 4096 MiB. After rejection retain and scan all written blocks. SDK workspace/copies and physical addresses are unknown. Logical offsets do not establish physical addresses.
-- SoC model payload checksums run at deployment, not every experiment startup (user instruction). Runtime requires a matching deployment record and unchanged file metadata; preserve structural/port/source/budget checks, and SDK identity. Archived FFN Verify-cache bundles require their original runner and executable. Changed deployments need full verification again. This trades per-launch detection of silent, metadata-preserving payload corruption for lower startup cost; EP retains startup hashes.
-- Preserve `vsi_nn_AddNode` initialization: set public fields individually; never zero/replace `nn_param` or overwrite/free `pool.local`.
-- Pinned v105 Contexts share the process shader-slot table. Release the last old Context before rebuilding; another live Context does not isolate this budget. Parallel Verify remains unvalidated.
-- SoC OPT formal runs have separate fixed budgets: model preparation (loading/Setup/Verify/warmup) ≤240 seconds, then ≤300 seconds for the complete post-ready workload. A private readiness pipe starts the second budget once; requests cannot restart it. Legacy/unphased diagnostics and EP keep the ≤300-second total-child limit. Never extend a running deadline. On expiry, terminate and retain evidence/gates. Post-exit observation is 10 seconds for SoC and 45 seconds for EP (user instruction); release checks remain mandatory. SoC observation can miss the historically recorded ~33-second delayed recovery Oops, so re-read the complete kernel before the next run.
-- Qwen SoC runs may explicitly select up to 600 seconds for the complete post-ready workload (user authorization, 2026-11-06/07). The default remains 300 seconds; preparation remains ≤240 seconds, observation remains 10 seconds, and OPT/unphased/EP limits are unchanged. Select the budget before launch; preserve timed-out evidence when retrying.
-- Before every NP101 run, read and follow `docs/np101-recovery.md` and the local incident ledger at `.cache/recovery/incidents.md` (including its linked archive for the relevant device state). If local records are unavailable, do not infer recovery; establish the current state from markers, full kernel/resource checks and operator confirmation. Record each device fault independently with boot IDs, exact SDK/kernel timeline, evidence, established cause versus hypotheses and next-run avoidance. Terminate the faulted run and preserve the recovery marker; follow the ledger for incomplete runs. Correct output or automatic recovery does not clear the gate.
-- SoC has standing authorization to retry an isolated NP hang without another user confirmation or power cycle once the failed process exits, owners/pools are released and the delayed check has no further fault. Preserve exact historical fault occurrences and all incident markers. Stop and investigate after three consecutive hang failures of the same experiment (count the initial failure; renaming or shortening repeats does not reset the count). Successful complete acceptance resets the streak, not the incident history. A stuck process, unreleased resources or other new kernel faults stops board work immediately. EP recovery rules remain unchanged.
-- The former repository convolution implementation, cached copies and conv/recovery entry points were deleted by user instruction. Do not restore or rebuild them; historical successes do not revoke this prohibition. Incident evidence remains. Replacement controls require agreement; do not silently substitute vendor convolution. Preserve the recovery marker until agreed checks pass. Clearing a recovery gate requires a user-confirmed NP101 board power cycle, agreed controls, numerical/execution/release/kernel checks and delayed checks (SoC ≥10 seconds, EP ≥45 seconds); bounded SoC retries above do not require another power cycle and do not clear the gate. Passing controls covers only the checked workload scope. Frozen old OPT and vendor convolution have also failed on confirmed cold boots; follow the latest ledger state before any retry.
-- Host cold restart and a changed host boot ID are not required (user instruction, 2026-10-15). Preserve full kernel logs; acknowledge only exact previously recorded fault occurrences after confirmed recovery or under the SoC retry rule, and reject all new faults in the running child. Before intentional selection-hang reproduction, remind the user to power-cycle NP101; a host warm restart alone did not establish recovery. Other explicitly authorized diagnostics may proceed.
-- The EP exploration phase is closed for the documented accepted OPT and Qwen configurations. Preserve those baselines; reopen optional investigations only for a concrete requirement or new evidence.
+## SDK、设备与内存
 
-## Model scope
+### 共同约束
 
-- In user-facing reports, use the family and tested size, e.g. Qwen3.5-9B, Gemma4-14B-A4B and Qwen4-9B-A3B. Keep community names, base models and exact checkpoint IDs in reproducibility records. Explain lineage when relevant to the question.
-- OPT-350M on RK1828, Gemma4-8B-A4B, Qwen4-5B-Dense and Qwen3.5-9B-A2.6B are retired. Keep their [historical evidence](docs/rk1828/models/model-portfolio.md#retired-models) and fault markers. Exclude them from new RK1828 builds and tests.
-- The original draft language model (DLM) download configuration enables only `facebook/opt-350m`. Keep other downloads commented until their phase. OPT is archived on RK1828. Use the [RK1828 roadmap](docs/rk1828/deployment/inference-roadmap.md) for ongoing Qwen work with existing artifacts. Preserve the Qwen3.5 implementation, cached checkpoint and regression evidence.
-- Exclude all Llama generations and known derivatives from recommendations, downloads and experiments unless explicitly reversed. The unrelated `llama.cpp` software is allowed.
-- Household endpoints primarily serve one request. Prioritize single-request decode, internal movement and utilization; do not add token guessing inside this initial speculative-inference draft model. Cross-endpoint batching is deferred to the household edge server.
-- Separate reusable operators/storage from model composition. Adapters own names, checkpoint paths and ordering; shared NP101 code takes explicit dimensions, tensor contracts and precision policies. Do not claim unvalidated configurations.
-- Follow checkpoint generation policy; resolve omitted fields with the pinned reference library. Sampling requires explicit overrides, recorded effective policy and rejection of unsupported settings without silent substitution.
+- 只用明确授权的权限。本机授权不能免除监护和恢复。SDHCI 硬件中断超时、EXT4 或块 IO 错误即使没有 `I/O error` 字样也停板，保留未完成部署，解决存储完整性问题后再继续。不得按孤立 SoC NP 卡死重试。
+- 优先固定张量绑定和缓冲区复用。以 `demo/ref_op_api_guide.md`、`demo/main.c` 和已安装头文件确认语义。算子列表不能证明参数或硬件执行。仅在文档缺必要语义或公开方案可预见成本很高时考虑未公开接口，解释并验证后再用，诊断成功不足以设为默认。
 
-### Original DLM milestone
+<a id="rk3588-and-rk1828"></a>
 
-- The first milestone requires hardware evidence for complete DLM prompt processing, embedding, all decoders, state/KV updates, final normalization, LM head and greedy selection. CPU reference/partial offload are debugging stages; tokenization, dispatch, initialization and text display may stay on host. SDK success/software-model execution is insufficient.
-- Exclude quantization research, training, MLIR, custom ISA and low-level mapping optimization from this milestone. Preserve reference precision in sensitive state operations and verify device support.
+### RK3588 与 RK1828
 
-## Records and commits
+- 上板前按[监护与恢复要求](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work)，用新控制器独占设备，保留全部停机标记。按任务预设预算，严格执行硬件、驱动、SDK、加载器、用户限制及故障禁令。根据证据可自主调整经验默认值，无需仅为超过默认值请求批准。运行中禁止调预算。
+- 按主机、每卡可用 DDR 和每核工作区分别算峰值。考虑编译容量、实际历史、图宽、精度、KV 布局、放置、常驻图与权重、IO、SDK 副本及加载临时量。证实共用底层存储后才去重。短请求也可能分配满容量，小模型长上下文同样重算。记录瓶颈、假设、余量和决策。未知项从有限小例测起，禁止分配到失败。
+- 每核 512 MiB 和单层探针总指令 6 MiB 是历史复核参考，分查单任务和总指令量，单卡余量与核预算分开。单权重文件保留加载器 1 GiB 上限。仅 Qwen4 第 4–7 层常驻回放，M1 与一个宽图组（M4 或 M8）合计常量 ≤2 GiB，非常量张量 ≤1 GiB。新监护进程开图前检查两项，不能外推到整模或解除停机。
+- 按 2026-12-13 用户要求保留出厂连续内存分配器（CMA）默认池 8 MiB，不计独立 32 MiB 池或汇总 `CmaFree`。复用热设备及固定缓冲区。必要任务在原配置和已验证替代方式下都无法运行才考虑调整，改启动配置须明确批准。
+- DMA 自动回退仅限受监护且不计时的首次启用，每次只启动一个传输代理。已知 64 页 CMA 分配失败须保存内核时间线与计数增量，确认 14 个 256 KiB 映射齐全、代理证实缓冲区来自池外、W8 回放逐位一致、持有者符合预期、卡健康、PCIe 和存储正常、延迟释放通过，再独立热测且无新告警。其他故障或缺证据即停。重启系统或代理后重查。热测和正式测试中新增分配告警或 `cma_alloc_fail` 增长立即停。
 
-- Use plain, specific language in replies, plans and reports. Say what changed, what was checked, what happened and what remains uncertain. Avoid workplace jargon and vague shorthand such as “回归” or “归因”. Name the behavior retested or the evidence for a cause. Keep precise technical terms when they convey necessary meaning.
-- Keep technical documentation, code comments, CLI help and errors in English. Provide Chinese research summaries, a bilingual README and Chinese local handoffs. Explain unfamiliar terms at first use or link to a glossary. Preserve vendor originals and immutable historical evidence in their original language; provide an English summary/index instead of editing evidence. Do not maintain duplicate full-language editions without an explicit need.
-- Use functional names in code, fixtures, outputs and published documents. Avoid conversational task codes. Update imports, tests and docs together when renaming.
-- Keep reusable findings in [NP101 status](docs/np101-status.md) or the relevant [RK1828 study](docs/rk1828/deployment/inference-roadmap.md). Keep open work, dependencies and acceptance in [TODO](TODO.md). Link to results instead of copying tables or run diaries. Keep model selection in conversation and describe expected and actual behavior neutrally.
-- Preserve original logs, timelines and immutable evidence under ignored cache paths. Use descriptive aliases in published documents. Record device incidents in `.cache/recovery/incidents.md` and publish reusable recovery rules.
-- Commit messages use a single subject starting with square-bracket tags, matching repository history: `[NP101] Optimize OPT inference`, `[Docs] Consolidate validation conclusions`. Use an imperative English summary; do not substitute `type(scope): ...`. Reserve `[WIP][Area] ...` for unfinished work.
+### NP101 SoC 与 EP
+
+- NP101 应用的常量和非常量张量各限 1 GiB，共用存储只计一次，计入临时峰值。仅显式选择的 SoC Qwen 完整 M8 Prefill 常量可达 1408 MiB（2026-11-13），非常量仍限 1 GiB。禁止改 `is_const` 绕过、运行超限模型或普通探针。保留大分配证据。仅获准的 v106 合成容量与完整性探针可设 `--probe-limit` 至 4096 MiB。拒绝分配后保留并扫描所有写入块。SDK 工作区、副本及物理地址未知，逻辑偏移不能证明物理地址。
+- 按用户要求 SoC 部署时校验载荷，运行时比对部署记录和文件元数据，保留结构、端口、来源、预算、SDK 身份检查。改部署需完整重验。这会漏检元数据不变的静默损坏。EP 仍在启动时哈希。归档的 FFN Verify 缓存包须用原执行器和程序。
+- `vsi_nn_AddNode` 后逐字段设置公开参数，不清零或覆盖 `nn_param`，不覆盖或释放 `pool.local`。固定 v105 的 Context 共用进程着色器槽表，重建前释放最后一个旧 Context。另建活跃 Context 无法隔离额度，并行 Verify 未验证。
+- SoC OPT 正式准备（加载、Setup、Verify、预热）≤240 s，就绪后全部请求合计 ≤300 s。私有就绪管道只启动第二段计时一次，不能随请求重置。SoC Qwen 默认相同，可事先显式放宽第二段至 600 s（2026-11-06/07）。旧式未分段诊断及 EP 子进程总计 ≤300 s。禁止运行中延期。超时终止，重试时保留证据和标记。退出后 SoC 观察 10 s、EP 45 s，均须查释放。SoC 曾约 33 s 后出现恢复 Oops，下次运行前重读完整内核记录。
+- 每次运行前读并遵循 [NP101 恢复规则](docs/np101-recovery.md)、`.cache/recovery/incidents.md` 及对应状态的链接归档。缺本机记录时须依据标记、完整内核与资源检查和用户确认判断，不能推定恢复。每次故障单记启动 ID、SDK 和内核完整时间线、已知原因、假设与规避方法。终止故障运行并保留标记。未完成运行按台账处理。输出正确或自动恢复均不解禁。
+- 仅 SoC 孤立 NP 卡死可在进程退出、持有者及池释放、延迟检查无新故障后免再次确认和断电重试。保留每次故障及标记。同一实验连续三次卡死含首次即停查，改名、缩短不清零。完整验收成功仅重置连续计数。进程不退、资源未释放或新内核故障立即停板。EP 不适用。
+- 用户已删除原卷积实现、缓存和 conv/recovery 入口，禁止恢复、重建或擅换厂商卷积，保留历史证据。冷启动后旧版 OPT 和厂商卷积也曾失败，重试前查最新台账。解禁须用户确认 NP101 板断电重启、完成双方约定的对照及数值、执行、释放、内核与延迟检查（SoC ≥10 s，EP ≥45 s）。有限重试不解禁，对照仅覆盖所测范围。
+- 用户 2026-10-15 已免主机冷重启及启动 ID 变化要求。保留完整内核日志，仅确认恢复或满足 SoC 重试规则时才可认定精确匹配的旧故障，拒绝子进程运行期间的新故障。故意复现选词卡死前提醒用户断电重启 NP101，主机热重启未恢复过该故障。其他已授权诊断可继续。
+- 已验收的 OPT、Qwen EP 探索结束，保留基线。仅有新证据或具体需要才重开可选研究。
+
+## 模型范围
+
+- 面向用户用系列和实测规模，如 Qwen3.5-9B、Gemma4-14B-A4B、Qwen4-9B-A3B。复现记录保留社区名称、基础模型及准确检查点 ID，有关时说明来源。
+- RK1828 已淘汰 OPT-350M、Gemma4-8B-A4B、Qwen4-5B-Dense 和 Qwen3.5-9B-A2.6B。保留[史料](docs/rk1828/models/model-portfolio.md#retired-models)及故障标记，不再编测。NP101 原草稿语言模型（DLM）下载器仅启用 `facebook/opt-350m`，其他下载到相应阶段才取消注释。保留 Qwen3.5 实现、检查点及测试记录。RK1828 见[模型清单](docs/rk1828/models/model-portfolio.md)。
+- 未明确撤销前，推荐、下载和实验排除全部 Llama 及已知衍生模型。无关软件 `llama.cpp` 可用。按[现行计划](TODO.md#rk1828-model-comparison)优先单请求自回归，不在草稿模型内加 token 猜测。依次重置的测试可复用加载。跨终端批处理留给家庭边缘服务器。
+- 通用算子及存储与模型组装分离。适配器负责名称、检查点路径和顺序。NP101 公共实现显式传入维度、张量约定与精度策略。不声称支持未验证配置。沿用检查点生成规则，缺失项按固定参考库解析。采样须显式覆盖并记录生效值，不支持则拒绝，禁止静默替换。
+
+### 原始 DLM 里程碑
+
+首阶段须用硬件证据覆盖完整输入、嵌入、所有解码层、状态与 KV 更新、最终归一化、输出头及贪心选词。分词、调度、初始化、显示可留主机。CPU 参考和部分卸载仅供调试，SDK 成功或软件仿真不足。敏感状态保持参考精度并验证设备支持。本阶段不涉及量化研究、训练、MLIR、自定义指令和底层映射优化。
+
+## 文档、记录和提交
+
+- **所有新写及维护的项目文档一律用简体中文，不论 Git 是否跟踪。** 包括 README、自动生成的文档、方案、交接、报告、归档及忽略目录中的文档。只维护一份中文正文，首次解释生词或链接术语表。保留命令、参数、标识符、复现输入、原始输出、数据字段和专有名称的原文。厂商原件与不可变证据不改，另写中文索引或摘要。代码注释、终端帮助和错误消息沿用英文。
+- 用具体、简洁的语言写回复、计划和报告。区分改动、检查、观察与不确定项。避免职场套话及“回归”“归因”等含糊说法，准确技术术语可用。代码、样例、输出与公开文档按功能命名，不用对话任务代号。改名同步更新导入、测试与文档。
+- 可复用结果写入 [NP101 状态](docs/np101-status.md)或[对应 RK1828 研究](docs/rk1828/deployment/inference-roadmap.md)，待办、依赖及验收放 [TODO](TODO.md)。链接已有结果，避免复制表格或流水账。模型选型留在讨论中，中性描述预期与实际。原日志、时间线和不可变证据保留在忽略的缓存路径，公开文档用描述性别名。设备事故记入 `.cache/recovery/incidents.md`，公开可复用恢复规则。
+- 提交主题仅一行，沿用方括号标签加英文祈使句，如 `[NP101] Optimize OPT inference`、`[Docs] Consolidate validation conclusions`。不用 `type(scope): ...`，未完成工作才用 `[WIP][Area] ...`。

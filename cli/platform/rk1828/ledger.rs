@@ -1,4 +1,5 @@
 use crate::common::{child, Query, Report};
+use crate::experiments::provenance;
 use crate::platform::LEDGER;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -15,10 +16,58 @@ fn number(name: &str, raw: &str) -> Query<Value> {
 }
 
 fn parse(headers: &csv::StringRecord, record: &csv::StringRecord, reviewed: bool) -> Query<Value> {
-  let mut row = json!({"platform":"rk1828","timing":"generation"});
+  let mut row = json!({"platform":"rk1828","target":"rk1828","timing":"generation"});
   for (name, raw) in headers.iter().zip(record.iter()) {
+    // Do not import derived claims (including legacy ratios) from an arbitrary TSV.
+    if !matches!(
+      name,
+      "model"
+        | "backend"
+        | "decoder"
+        | "input"
+        | "capacity"
+        | "path"
+        | "cap"
+        | "output"
+        | "stop"
+        | "runs"
+        | "scope"
+        | "source"
+        | "request_id"
+        | "timing"
+        | "profile"
+        | "compile_backend"
+        | "execution_backend"
+        | "segments"
+        | "quality"
+        | "release"
+        | "numerics"
+        | "deployment"
+        | "width"
+        | "placement"
+        | "policy"
+        | "timing_valid"
+        | "ttft_s"
+        | "wall_s"
+        | "output_tok_s"
+        | "decode_tok_s"
+        | "ttft_range_s"
+        | "wall_range_s"
+        | "output_range_tok_s"
+        | "decode_range_tok_s"
+        | "prepare_s"
+        | "host_setup_s"
+        | "session_setup_s"
+        | "reset_s"
+        | "first_decode_s"
+    ) {
+      continue;
+    }
     row[name] = match name {
-      "input" | "output" | "capacity" | "runs" | "cap" if !raw.is_empty() => {
+      "segments" if !raw.is_empty() => {
+        serde_json::from_str(raw).map_err(|e| format!("Invalid segments: {e}"))?
+      }
+      "input" | "output" | "capacity" | "runs" | "cap" | "width" if !raw.is_empty() => {
         json!(raw.parse::<u64>().map_err(|_| format!("Invalid {name}"))?)
       }
       _ if name.ends_with("_s") && !name.contains("range") => number(name, raw)?,
@@ -54,6 +103,12 @@ fn parse(headers: &csv::StringRecord, record: &csv::StringRecord, reviewed: bool
     if n == 1 {
       row["decode_tok_s"] = Value::Null;
     }
+    if !reviewed && row["runs"] == 1 {
+      row["output_tok_s"] = json!(n as f64 / wall);
+      row["decode_tok_s"] = json!(specferry_inference::metrics::decode_rate(
+        n as usize, first, wall
+      ));
+    }
     // The published ledger requires a verified family fixture for each request.
     // Arbitrary TSVs must supply their own request identity.
     if reviewed && row["request_id"].is_null() {
@@ -64,6 +119,7 @@ fn parse(headers: &csv::StringRecord, record: &csv::StringRecord, reviewed: bool
       ));
     }
   }
+  provenance::ledger(&mut row, reviewed);
   Ok(row)
 }
 
@@ -76,10 +132,9 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
   if !path.is_file() {
     return Err("Expected a TSV file".into());
   }
-  let reviewed = path
-    .ancestors()
-    .nth(4)
-    .is_some_and(|root| crate::common::repository(root) && root.join(LEDGER) == path);
+  let reviewed = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .parent()
+    .is_some_and(|root| root.join(LEDGER) == path);
   let (mut reader, headers) = open(&path)?;
   for (i, record) in reader.records().enumerate() {
     match record

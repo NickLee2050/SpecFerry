@@ -11,10 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
 from tools.deploy.execute.np101.device import write_json
 from tools.deploy.execute.np101.qwen3_5.request import prepare_reference, prepare_request
 from tools.deploy.export.checkpoint import sha256
+from tools.deploy.programs import EP_RUNTIME, ROOT
 from tools.validate.compiled import run_case
 from tools.validate.qwen3_5.generation import evaluate_generation
-
-ROOT = Path(__file__).resolve().parents[5]
 
 
 def parse_arguments():
@@ -118,7 +117,7 @@ def main():
 
     result = run_case(
         dict(
-            binary=ROOT / "build/ep/bin/specferry_qwen_generate",
+            binary=EP_RUNTIME / "specferry_qwen_generate",
             arguments=[
                 str(args.model.resolve()),
                 str(args.compiled_mixers.resolve()),
