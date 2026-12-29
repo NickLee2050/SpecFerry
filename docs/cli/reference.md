@@ -271,6 +271,9 @@
       --of-artifact <ARTIFACT>  含证据目录的产物或已完成的编译任务名  [别名 --artifact]
       --in-queue <QUEUE>  按名称读取已登记观察的板测队列  [别名 --queue]
       --view <VIEW>  [可选 tokens, error, numerics]
+      --batch <BATCH>  逐行读取 JSON 张量或快照配对，路径相对清单
+      --threads <THREADS>  本次离线分析复用的最大线程数，默认 1
+      --kernel <KERNEL>  自动选择或指定标量、NEON、AVX2、AVX-512 实现  [可选 auto, scalar, avx2, avx512, neon]
       --reference <REFERENCE>
       --snapshots  比较两扁平目录中的同名张量，按扩展名推断类型
       --actual <ACTUAL>

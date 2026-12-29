@@ -898,7 +898,7 @@ fn tensor_snapshots_check_names_signed_zero_and_late_failures() {
 
 #[test]
 fn tensor_acceptance_handles_block_boundary_and_signed_zero() {
-  let dir = Scratch::new("validation");
+  let dir = Scratch::new("tensor-validation");
   let reference = dir.0.join("reference");
   let actual = dir.0.join("actual");
   let run = |args: &[&str], exit| {
@@ -945,6 +945,139 @@ fn tensor_acceptance_handles_block_boundary_and_signed_zero() {
   run(&[], 1);
   fs::write(&actual, [0]).unwrap();
   run(&[], 1);
+}
+
+#[test]
+fn tensor_batch_orders_results_and_isolates_bad_files_across_snapshots() {
+  let tree = Scratch::new("tensor-batch");
+  let dir = &tree.0;
+  let path = dir.join("pairs.jsonl");
+  let mut words = vec![1f32; 16392];
+  let write = |name: &str, values: &[f32]| {
+    let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+    fs::write(dir.join(name), bytes).unwrap();
+  };
+  write("expected.bin", &words);
+  words[16384] = 1.125;
+  words[16391] = 1.25;
+  write("actual.bin", &words);
+  write("nan", &[f32::NAN]);
+  write("short", &[1.]);
+  for name in ["a", "b"] {
+    fs::create_dir(dir.join(name)).unwrap();
+    write(&format!("{name}/hidden.f32"), &[0., 2.]);
+    write(&format!("{name}/state.f32"), &[3.]);
+  }
+  write("b/hidden.f32", &[-0., 2.]);
+  let lines = [
+    json!({"id":"same","reference":"expected.bin","actual":"expected.bin","dtype":"f32"}),
+    json!({"id":"late","reference":"expected.bin","actual":"actual.bin","dtype":"f32",
+      "rtol":0.125, "elements":16392}),
+    json!({"id":"missing","reference":"absent","actual":"actual.bin","dtype":"f32"}),
+    json!({"id":"state","reference":"a","actual":"b","snapshots":true,"bitwise":true}),
+    json!({"id":"nan","reference":"nan","actual":"nan","dtype":"f32"}),
+    json!({"id":"wrong-size","reference":"expected.bin","actual":"short","dtype":"f32"}),
+    json!({"id":"rows","reference":"expected.bin","actual":"actual.bin","dtype":"f32",
+      "row_elements":8196,"atol":0.25}),
+    json!({"id":"overflow","reference":"short","actual":"short","dtype":"f32",
+      "elements":u64::MAX}),
+    json!({"id":"same-again","reference":"a","actual":"b","snapshots":true,"atol":0.}),
+  ];
+  let manifest = lines
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+  fs::write(&path, manifest).unwrap();
+  let run = |threads, kernel| {
+    query(
+      dir,
+      &[
+        "analyze",
+        "output",
+        "--batch",
+        path.to_str().unwrap(),
+        "--threads",
+        threads,
+        "--kernel",
+        kernel,
+      ],
+      1,
+    )
+  };
+  let scalar = run("1", "scalar");
+  let pool = run("4", "auto");
+  assert_eq!(scalar["rows"], pool["rows"]);
+  assert_eq!(scalar["messages"], pool["messages"]);
+  assert_eq!(pool["summary"]["failed"], 6);
+  let rows = pool["rows"].as_array().unwrap();
+  assert_eq!(rows.len(), lines.len());
+  for (row, line) in rows.iter().zip(lines) {
+    assert_eq!(row["id"], line["id"]);
+  }
+  assert_eq!(rows[1]["first_failed_index"], 16391);
+  assert_eq!(rows[1]["max_abs_error"], 0.25);
+  assert_eq!(rows[1]["failed_elements"], 1);
+  assert!(rows[2]["error"].as_str().unwrap().contains("absent"));
+  assert_eq!(rows[3]["first_failed_tensor"], "hidden.f32");
+  assert_eq!(rows[3]["rows"][0]["first_failed_index"], 0);
+  assert_eq!(rows[4]["error"], "Nonfinite difference at element 0");
+  assert!(rows[5]["error"].is_string());
+  assert_eq!(rows[6]["rows"][1]["max_abs_error"], 0.25);
+  assert!(rows[7]["error"].is_string());
+  assert_eq!(rows[8]["passed"], true);
+  assert_eq!(rows[8]["identical_tensors"], 1);
+}
+
+#[test]
+fn tensor_batch_requires_unambiguous_inputs_and_preserves_diagnostic_exits() {
+  let tree = Scratch::new("tensor-batch-policy");
+  tree.write("expected", "A");
+  tree.write("actual", "B");
+  let input = tree.0.join("pairs.jsonl");
+  let run = |args: &[&str], status| {
+    let mut command = vec!["analyze", "output", "--batch", input.to_str().unwrap()];
+    command.extend_from_slice(args);
+    query(&tree.0, &command, status)
+  };
+  let valid = json!({"id":"q","reference":"expected","actual":"actual","dtype":"u8"});
+  fs::write(&input, valid.to_string()).unwrap();
+  assert_eq!(run(&[], 0)["rows"][0]["diagnostic"], true);
+  assert_eq!(run(&["--check"], 1)["rows"][0]["passed"], false);
+  run(&["--threads", "0"], 2);
+  run(&["--atol", "100"], 2);
+  run(
+    &[
+      "--reference",
+      "expected",
+      "--actual",
+      "actual",
+      "--dtype",
+      "u8",
+    ],
+    2,
+  );
+  for invalid in [
+    String::new(),
+    format!("{valid}\n{valid}"),
+    json!({"id":"q","reference":"expected","actual":"actual"}).to_string(),
+    json!({"id":"q","reference":"expected","actual":"actual","dtype":"u8",
+      "bitwise":true,"rtol":0.0})
+    .to_string(),
+    json!({"id":"q","reference":"a","actual":"b","snapshots":true,"dtype":"f32"}).to_string(),
+    json!({"id":"q","reference":"a","actual":"b","dtype":"f32","atoll":0.01}).to_string(),
+  ] {
+    fs::write(&input, invalid).unwrap();
+    assert_eq!(run(&[], 1)["total"], 0);
+  }
+  // The exact tolerance is one binary64 step above a rounded decimal significand / 1e16.
+  let boundary = 0.9007199254740993f64;
+  fs::write(tree.0.join("expected"), 0f64.to_le_bytes()).unwrap();
+  fs::write(tree.0.join("actual"), boundary.to_le_bytes()).unwrap();
+  let pair = json!({"id":"exact","reference":"expected","actual":"actual","dtype":"f64",
+    "atol":boundary});
+  fs::write(&input, pair.to_string()).unwrap();
+  assert_eq!(run(&[], 0)["rows"][0]["max_abs_error"], boundary);
 }
 
 #[test]

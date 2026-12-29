@@ -7,7 +7,7 @@ use super::{
 use crate::experiments::{accept, record, timing, validation};
 use crate::{
   common::{Query, Report},
-  scheduler,
+  scheduler, validate,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -190,6 +190,18 @@ pub struct Output {
   run: Observed,
   #[arg(long,value_parser=["tokens","error","numerics"])]
   view: Option<String>,
+  /// Compare a JSONL list of tensor or snapshot pairs, with paths relative to the list.
+  #[arg(long, conflicts_with_all=[
+    "reference", "actual", "job", "artifact", "queue", "dtype", "elements", "row_elements",
+    "bitwise", "snapshots", "atol", "rtol",
+  ])]
+  batch: Option<PathBuf>,
+  /// Maximum comparison threads (default 1). Limited by available CPUs, memory and files.
+  #[arg(long)]
+  threads: Option<std::num::NonZeroUsize>,
+  /// Floating-point comparison kernel. Auto detects available CPU features.
+  #[arg(long)]
+  kernel: Option<validate::Kernel>,
   #[arg(long, requires = "actual")]
   reference: Option<PathBuf>,
   /// Compare flat directories of matching tensors. Infer each dtype from its file extension.
@@ -198,7 +210,7 @@ pub struct Output {
   #[arg(long, requires = "reference")]
   actual: Option<PathBuf>,
   #[arg(long, requires = "reference")]
-  dtype: Option<crate::validate::Dtype>,
+  dtype: Option<validate::Dtype>,
   /// Require exactly this many values in each tensor.
   #[arg(long, requires = "reference")]
   elements: Option<u64>,
@@ -212,8 +224,52 @@ pub struct Output {
   #[arg(long, requires = "reference")]
   bitwise: bool,
   /// Fail on unequal values. Explicit bitwise or tolerance checks also enforce this.
-  #[arg(long, requires = "reference")]
+  #[arg(long)]
   check: bool,
+}
+
+impl Output {
+  fn compare(&self) -> Query<Report> {
+    if !self.run.queue.is_empty()
+      || self.source.job.is_some()
+      || self.source.artifact.is_some()
+      || self.view.as_deref() == Some("tokens")
+    {
+      return Err("Raw tensor comparisons require explicit paths only".into());
+    }
+    let mut comparator = validate::Comparator::new(
+      self.threads.map_or(1, |n| n.get()),
+      self.kernel.unwrap_or(validate::Kernel::Auto),
+    )
+    .map_err(error)?;
+    if let Some(batch) = &self.batch {
+      return comparator.batch(batch, self.check).map_err(error);
+    }
+    let reference = self.reference.as_ref().ok_or("Missing --reference")?;
+    let actual = self.actual.as_ref().ok_or("Missing --actual")?;
+    let atol = self.atol.unwrap_or_default();
+    let rtol = self.rtol.unwrap_or_default();
+    let mut report = if self.snapshots {
+      comparator.snapshots(reference, actual, atol, rtol, self.bitwise)
+    } else {
+      comparator.tensor(&validate::Validate {
+        expected: reference.clone(),
+        actual: actual.clone(),
+        dtype: self.dtype.ok_or("Missing --dtype")?,
+        elements: self.elements,
+        row_elements: self.row_elements,
+        atol,
+        rtol,
+        bitwise: self.bitwise,
+      })
+    }
+    .map_err(error)?;
+    validate::apply_check(
+      &mut report,
+      self.check || self.bitwise || self.atol.is_some() || self.rtol.is_some(),
+    );
+    Ok(report)
+  }
 }
 
 fn evidence(root: &Path) -> PathBuf {
@@ -235,6 +291,14 @@ impl Analyze {
     )
   }
   pub fn validate_arguments(&self) -> Query<()> {
+    if let Self::Output(output) = self {
+      if output.reference.is_none()
+        && output.batch.is_none()
+        && (output.check || output.threads.is_some() || output.kernel.is_some())
+      {
+        return Err("--check, --threads and --kernel require --reference or --batch".into());
+      }
+    }
     if let Self::Performance {
       metrics: m,
       view,
@@ -326,49 +390,10 @@ impl Analyze {
         }
       }
       Self::Output(a) => {
-        let (path, attempt) = a.source.bench(&a.run.select(root)?)?;
-        if let Some(reference) = &a.reference {
-          if !a.run.queue.is_empty()
-            || a.source.job.is_some()
-            || a.source.artifact.is_some()
-            || a.view.as_deref() == Some("tokens")
-          {
-            return Err("Raw tensor comparisons require explicit paths only".into());
-          }
-          let actual = a.actual.as_ref().ok_or("Missing --actual")?;
-          let mut report = if a.snapshots {
-            crate::validate::snapshots(
-              reference,
-              actual,
-              a.atol.unwrap_or_default(),
-              a.rtol.unwrap_or_default(),
-              a.bitwise,
-            )
-          } else {
-            crate::validate::Validate {
-              expected: reference.clone(),
-              actual: actual.clone(),
-              dtype: a.dtype.ok_or("Missing --dtype")?,
-              elements: a.elements,
-              row_elements: a.row_elements,
-              atol: a.atol.unwrap_or_default(),
-              rtol: a.rtol.unwrap_or_default(),
-              bitwise: a.bitwise,
-            }
-            .run()
-          }
-          .map_err(error)?;
-          if !a.check
-            && !a.bitwise
-            && a.atol.is_none()
-            && a.rtol.is_none()
-            && report.summary["passed"] == false
-          {
-            report.warnings.append(&mut report.errors);
-            report.summary["diagnostic"] = json!(true);
-          }
-          return Ok(report);
+        if a.reference.is_some() || a.batch.is_some() {
+          return a.compare();
         }
+        let (path, attempt) = a.source.bench(&a.run.select(root)?)?;
         let dir = evidence(&path);
         if dir.join("accuracy").is_file() && a.view.as_deref() != Some("tokens") {
           return history::accuracy(&dir);

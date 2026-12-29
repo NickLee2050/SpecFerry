@@ -1,18 +1,31 @@
 //! Stream raw tensors in fixed-size blocks. Never load two full model outputs.
+mod batch;
+mod kernel;
+mod pool;
 mod qwen_history;
+
+pub use kernel::Kernel;
+pub use pool::Comparator;
 
 use crate::common::Report;
 use clap::ValueEnum;
+use kernel::{Decoder, TILE};
+use pool::Reference;
+use serde::Deserialize;
 use serde_json::json;
 use specferry_inference::{fp16, Result};
 use std::{
   collections::BTreeSet,
   fs::{self, File},
   io::Read,
+  os::unix::fs::OpenOptionsExt,
   path::{Path, PathBuf},
 };
 
-#[derive(ValueEnum, Clone, Copy)]
+const BLOCK: usize = 65536;
+
+#[derive(ValueEnum, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
 pub enum Dtype {
   F16,
   Bf16,
@@ -23,6 +36,20 @@ pub enum Dtype {
   I16,
   I32,
   U32,
+}
+
+struct Buffers {
+  expected: Vec<u8>,
+  actual: Vec<u8>,
+}
+
+impl Buffers {
+  fn new() -> Self {
+    Self {
+      expected: vec![0; BLOCK],
+      actual: vec![0; BLOCK],
+    }
+  }
 }
 
 impl Dtype {
@@ -49,6 +76,7 @@ impl Dtype {
   }
 }
 
+#[derive(Clone)]
 pub struct Validate {
   pub expected: PathBuf,
   pub actual: PathBuf,
@@ -58,6 +86,13 @@ pub struct Validate {
   pub atol: f64,
   pub rtol: f64,
   pub bitwise: bool,
+}
+
+pub fn apply_check(report: &mut Report, check: bool) {
+  if !check && report.summary["passed"] == false {
+    report.warnings.append(&mut report.errors);
+    report.summary["diagnostic"] = json!(true);
+  }
 }
 
 #[derive(Default)]
@@ -131,7 +166,8 @@ fn tensor_files(dir: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Compare corresponding tensors. A truncated snapshot must never pass as a common subset.
-pub fn snapshots(
+fn snapshots(
+  comparator: &mut Comparator,
   expected: &Path,
   actual: &Path,
   atol: f64,
@@ -144,12 +180,13 @@ pub fn snapshots(
     return Err(format!("Tensor {name} exists in only one snapshot").into());
   }
   if qwen_history::recognizes(&names) {
-    return qwen_history::compare(expected, actual, names, atol, rtol, bitwise);
+    return qwen_history::compare(comparator, expected, actual, names, atol, rtol, bitwise);
   }
-  compare_tensors(expected, actual, names, atol, rtol, bitwise)
+  compare_tensors(comparator, expected, actual, names, atol, rtol, bitwise)
 }
 
 fn compare_tensors(
+  comparator: &mut Comparator,
   expected: &Path,
   actual: &Path,
   names: BTreeSet<String>,
@@ -168,29 +205,36 @@ fn compare_tensors(
     "cosine",
   ]);
   let (mut elements, mut failed, mut identical, mut rejected) = (0u64, 0u64, 0usize, 0usize);
-  for name in names {
+  let mut jobs = Vec::with_capacity(names.len());
+  for name in &names {
     let suffix = name
       .rsplit_once('.')
       .ok_or_else(|| format!("Missing dtype in {name}"))?
       .1;
     let dtype = Dtype::from_str(suffix, false).map_err(|_| format!("Unknown dtype in {name}"))?;
-    let mut row = Validate {
-      expected: expected.join(&name),
-      actual: actual.join(&name),
+    jobs.push(Validate {
+      expected: expected.join(name),
+      actual: actual.join(name),
       dtype,
       elements: None,
       row_elements: None,
       atol,
       rtol,
       bitwise,
-    }
-    .run()
-    .map_err(|e| format!("{name}: {e}"))?
-    .summary;
-    elements += row["elements"].as_u64().ok_or("Missing tensor size")?;
-    failed += row["failed_elements"]
-      .as_u64()
-      .ok_or("Missing error count")?;
+    });
+  }
+  for (name, result) in names.into_iter().zip(comparator.run(&jobs)?) {
+    let mut row = result.map_err(|e| format!("{name}: {e}"))?.summary;
+    elements = elements
+      .checked_add(row["elements"].as_u64().ok_or("Missing tensor size")?)
+      .ok_or("Tensor element count overflow")?;
+    failed = failed
+      .checked_add(
+        row["failed_elements"]
+          .as_u64()
+          .ok_or("Missing error count")?,
+      )
+      .ok_or("Tensor failure count overflow")?;
     identical += usize::from(row["identical"] == true);
     rejected += usize::from(row["passed"] == false);
     row["file"] = json!(name);
@@ -217,21 +261,45 @@ fn compare_tensors(
   Ok(report)
 }
 
+fn open_tensor(path: &Path) -> Result<(File, fs::Metadata)> {
+  // Reject pipes and devices without waiting indefinitely for a writer.
+  let file = File::options()
+    .read(true)
+    .custom_flags(libc::O_NONBLOCK)
+    .open(path)
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+  let metadata = file.metadata()?;
+  if !metadata.is_file() {
+    return Err(format!("Expected a regular tensor file at {}", path.display()).into());
+  }
+  Ok((file, metadata))
+}
+
 impl Validate {
-  pub fn run(&self) -> Result<Report> {
+  fn run(
+    &self,
+    decoder: Decoder,
+    buffers: &mut Buffers,
+    cache: Option<&Reference>,
+  ) -> Result<Report> {
     if [self.atol, self.rtol]
       .iter()
       .any(|v| !v.is_finite() || *v < 0.)
     {
       return Err("Expected finite nonnegative tolerances".into());
     }
-    let expected = File::open(&self.expected)?;
-    let actual = File::open(&self.actual)?;
-    let size = expected.metadata()?.len();
-    if size != actual.metadata()?.len() {
+    let (mut expected, metadata) = open_tensor(&self.expected)?;
+    let (actual, observed) = open_tensor(&self.actual)?;
+    let size = metadata.len();
+    if size != observed.len() {
       return Err("Empty, truncated or mismatched tensor sizes".into());
     }
-    self.compare(expected, actual, size)
+    if let Some(cache) = cache {
+      let bytes = cache.read(&mut expected, metadata)?;
+      self.compare(bytes, actual, size, decoder, buffers, Some(cache))
+    } else {
+      self.compare(expected, actual, size, decoder, buffers, None)
+    }
   }
 
   fn compare(
@@ -239,6 +307,9 @@ impl Validate {
     mut expected: impl Read,
     mut actual: impl Read,
     mut remaining: u64,
+    decoder: Decoder,
+    buffers: &mut Buffers,
+    cache: Option<&Reference>,
   ) -> Result<Report> {
     let width = self.dtype.width();
     if remaining == 0
@@ -247,7 +318,10 @@ impl Validate {
     {
       return Err("Empty, truncated or mismatched tensor sizes".into());
     }
-    let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+    let Buffers {
+      expected: a,
+      actual: b,
+    } = buffers;
     let mut index = 0;
     let mut identical = true;
     let mut total = TensorErrors::default();
@@ -272,36 +346,65 @@ impl Validate {
       actual.read_exact(&mut b[..n])?;
       let equal = a[..n] == b[..n];
       identical &= equal;
-      // Unused KV capacity is often entirely +0. Keep signed zero and nonfinite checks.
-      static ZERO: [u8; 65536] = [0; 65536];
-      if self.row_elements.is_none() && equal && a[..n] == ZERO[..n] {
-        index += (n / width) as u64;
-        remaining -= n as u64;
-        continue;
-      }
-      for (x, y) in a[..n].chunks_exact(width).zip(b[..n].chunks_exact(width)) {
-        let (reference, value) = (self.dtype.decode(x), self.dtype.decode(y));
-        let err = (reference - value).abs();
-        if !err.is_finite() {
-          return Err(format!("Nonfinite difference at element {index}").into());
+      remaining -= n as u64;
+      if self.row_elements.is_none() && equal {
+        // Unused KV capacity is often entirely +0, even after an earlier mismatch.
+        static ZERO: [u8; BLOCK] = [0; BLOCK];
+        if a[..n] == ZERO[..n] {
+          index += (n / width) as u64;
+          continue;
         }
-        let failed = (self.bitwise && x != y) || err > self.atol + self.rtol * reference.abs();
-        total.observe(index, reference, value, failed);
-        if let Some(size) = self.row_elements {
-          let column = index % size;
-          row.observe(column, reference, value, failed);
-          if column + 1 == size {
-            report.rows.push(json!({
-              "row":index/size, "failed_elements":row.failed, "first_failed_column":row.first,
-              "max_abs_error":row.distances.max_error,"relative_l2":row.distances.relative_l2(),
-              "cosine":row.distances.cosine(),
-            }));
-            row = TensorErrors::default();
+        // Until the first different byte, all three sums have the exact same terms.
+        // A finite sum proves every operand is finite. On overflow or NaN/Inf, replay
+        // this block through the full checks to preserve the earliest failing index.
+        if identical {
+          let d = &mut total.distances;
+          let block = (index * width as u64 / BLOCK as u64) as usize;
+          let norm = || decoder.norm(self.dtype, &a[..n], d.norm);
+          let norm = match cache {
+            Some(reference) => reference.norm(block, norm),
+            None => norm(),
+          };
+          if norm.is_finite() {
+            d.norm = norm;
+            d.actual_norm = norm;
+            d.dot = norm;
+            index += (n / width) as u64;
+            continue;
           }
         }
-        index += 1;
       }
-      remaining -= n as u64;
+      let mut left = [0.; TILE];
+      let mut right = [0.; TILE];
+      for (x, y) in a[..n].chunks(width * TILE).zip(b[..n].chunks(width * TILE)) {
+        let count = x.len() / width;
+        decoder.decode(self.dtype, x, &mut left[..count]);
+        decoder.decode(self.dtype, y, &mut right[..count]);
+        for k in 0..count {
+          let (reference, value) = (left[k], right[k]);
+          let err = (reference - value).abs();
+          if !err.is_finite() {
+            return Err(format!("Nonfinite difference at element {index}").into());
+          }
+          let bytes = k * width..(k + 1) * width;
+          let failed = (self.bitwise && x[bytes.clone()] != y[bytes])
+            || err > self.atol + self.rtol * reference.abs();
+          total.observe(index, reference, value, failed);
+          if let Some(size) = self.row_elements {
+            let column = index % size;
+            row.observe(column, reference, value, failed);
+            if column + 1 == size {
+              report.rows.push(json!({
+                "row":index/size, "failed_elements":row.failed, "first_failed_column":row.first,
+                "max_abs_error":row.distances.max_error,"relative_l2":row.distances.relative_l2(),
+                "cosine":row.distances.cosine(),
+              }));
+              row = TensorErrors::default();
+            }
+          }
+          index += 1;
+        }
+      }
     }
     let TensorErrors {
       failed,
@@ -327,6 +430,114 @@ impl Validate {
 }
 
 #[test]
+fn identical_prefix_keeps_exact_norm_and_full_error_statistics() {
+  let length = BLOCK / 4 * 3 + 5;
+  let mut job = Validate {
+    expected: PathBuf::new(),
+    actual: PathBuf::new(),
+    dtype: Dtype::F32,
+    elements: Some(length as u64),
+    row_elements: None,
+    atol: 0.125,
+    rtol: 0.,
+    bitwise: false,
+  };
+  let values: Vec<_> = (0..length).map(|i| (i % 29) as f32 / 11. - 1.).collect();
+  let a: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+  let mut observed = values.clone();
+  let boundary = BLOCK / 4;
+  for changes in [false, true] {
+    if changes {
+      observed[boundary] += 0.0625;
+      observed[boundary + 3] -= 0.5;
+    }
+    let b: Vec<_> = observed.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut original = Distances::default();
+    for (&x, &y) in values.iter().zip(&observed) {
+      original.add(x.into(), y.into());
+    }
+    for kernel in [
+      Kernel::Scalar,
+      Kernel::Auto,
+      Kernel::Avx2,
+      Kernel::Avx512,
+      Kernel::Neon,
+    ] {
+      let Ok(decoder) = kernel.select() else {
+        continue;
+      };
+      for rows in [None, job.elements] {
+        job.row_elements = rows;
+        let r = job
+          .compare(
+            &a[..],
+            &b[..],
+            a.len() as u64,
+            decoder,
+            &mut Buffers::new(),
+            None,
+          )
+          .unwrap();
+        assert_eq!(r.summary["identical"], !changes);
+        assert_eq!(r.summary["failed_elements"], usize::from(changes));
+        assert_eq!(
+          r.summary["first_failed_index"],
+          json!(changes.then_some(boundary + 3))
+        );
+        assert_eq!(r.summary["relative_l2"], json!(original.relative_l2()));
+        assert_eq!(r.summary["cosine"], json!(original.cosine()));
+        assert_eq!(r.summary["max_abs_error"], original.max_error);
+        if rows.is_some() {
+          assert_eq!(r.rows[0]["cosine"], r.summary["cosine"]);
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn identical_nonfinite_and_overflowing_squares_use_full_checks() {
+  let mut job = Validate {
+    expected: PathBuf::new(),
+    actual: PathBuf::new(),
+    dtype: Dtype::F64,
+    elements: None,
+    row_elements: None,
+    atol: 0.,
+    rtol: 0.,
+    bitwise: true,
+  };
+  let run = |v: &Validate, bytes: &[u8]| {
+    v.compare(
+      bytes,
+      bytes,
+      bytes.len() as u64,
+      Kernel::Auto.select().unwrap(),
+      &mut Buffers::new(),
+      None,
+    )
+  };
+  let r = run(&job, &f64::MAX.to_le_bytes()).unwrap();
+  assert_eq!(r.summary["passed"], true);
+  assert!(r.summary["cosine"].is_null());
+  let r = run(&job, &(-0f64).to_le_bytes()).unwrap();
+  assert!(r.summary["relative_l2"].is_null());
+  for (dtype, word) in [
+    (Dtype::F64, f64::NAN.to_le_bytes().to_vec()),
+    (Dtype::F32, f32::INFINITY.to_le_bytes().to_vec()),
+    (Dtype::F16, 0xfc00u16.to_le_bytes().to_vec()),
+    (Dtype::Bf16, 0x7fc1u16.to_le_bytes().to_vec()),
+  ] {
+    job.dtype = dtype;
+    let index = BLOCK / word.len() + 7;
+    let mut bytes = vec![0x11; BLOCK * 2];
+    bytes[index * word.len()..(index + 1) * word.len()].copy_from_slice(&word);
+    let message = run(&job, &bytes).err().unwrap().to_string();
+    assert_eq!(message, format!("Nonfinite difference at element {index}"));
+  }
+}
+
+#[test]
 fn compare_rows_across_read_boundaries() {
   let mut comparison = Validate {
     expected: PathBuf::new(),
@@ -343,7 +554,16 @@ fn compare_rows_across_read_boundaries() {
   y[29999] = 2;
   y[60000] = 3;
   y[65536] = 7;
-  let run = |v: &Validate| v.compare(&x[..], &y[..], 90000);
+  let run = |v: &Validate| {
+    v.compare(
+      &x[..],
+      &y[..],
+      90000,
+      Kernel::Auto.select().unwrap(),
+      &mut Buffers::new(),
+      None,
+    )
+  };
   let r = run(&comparison).unwrap();
   assert_eq!(r.rows.len(), 3);
   assert_eq!(r.rows[0]["failed_elements"], 0);

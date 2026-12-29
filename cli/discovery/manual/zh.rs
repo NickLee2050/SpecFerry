@@ -102,6 +102,9 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     ("specferry analyze grouping", "budget") => "每个模拟进程预留的总秒数",
     ("specferry analyze ledger", "in-queue") => "已核对的别名和队列目录，按选择顺序重复",
     ("specferry analyze output", "check") => "不一致就失败，显式逐位或容差检查也有此效果",
+    ("specferry analyze output", "batch") => "逐行读取 JSON 张量或快照配对，路径相对清单",
+    ("specferry analyze output", "threads") => "本次离线分析复用的最大线程数，默认 1",
+    ("specferry analyze output", "kernel") => "自动选择或指定标量、NEON、AVX2、AVX-512 实现",
     ("specferry manage env", "check") => {
       "本机 EP 只比对内核，SoC 和 RK1828 编译链接最小程序，不运行、不保存结果"
     }
