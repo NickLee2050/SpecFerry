@@ -43,6 +43,29 @@ Python 测试覆盖包、来源及端口完整性，生成策略与 token 数、
 启用 `BUILD_TESTING` 后 EP、SoC 另有依赖 SDK 的数据和请求检查。
 交叉编译的测试不注册为主机执行。CPU 测试均不打开 NP101。
 
+### 离线复核 NP101 Qwen 快照
+
+对已封存的完整生成记录，用[配对函数](../tools/validate/qwen3_5/batch_pairs.py)
+从 `request.json` 和 `reference.json` 读取重复次数、容量、类型和形状，检查每份文件的字节数。
+它逐头截取已消费位置的键值缓存（KV），在临时目录写入可见部分和配对清单，退出 `with` 后清理。
+下例中的 `fixture` 是参考目录，`device` 是含 `measured.0.*.bin` 的目录，两者都是 `Path`。
+
+```python
+import subprocess
+
+from tools.validate.qwen3_5.batch_pairs import snapshot_batch
+
+with snapshot_batch(fixture, device) as manifest:
+    subprocess.run(
+        ["specferry", "analyze", "output", "--batch", manifest, "--json"],
+        check=True,
+        timeout=60,
+    )
+```
+
+超差时 CLI 输出报告并返回非零状态。该命令仅复核独立张量。
+token、停止原因、消费位置、重置、被遮挡的旧槽、未写槽和资源释放仍由原平台验收程序检查。
+
 ## 显式设备检查
 
 NP101 设备检查须显式启用，CTest 不运行这些程序。按下方配置构建时，
