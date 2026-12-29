@@ -1,6 +1,7 @@
 //! Offline packaging only. Verification here does not admit a device run.
 mod manifest;
 mod session;
+pub(crate) use manifest::transfer_identity;
 
 use crate::common::Report;
 use clap::Subcommand;

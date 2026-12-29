@@ -299,7 +299,7 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         ..
       } => {
         if let Some(p) = package {
-          stage(root, t, p)?;
+          stage(root, job, p)?;
         }
         for p in files {
           if !p.is_file() {
@@ -416,8 +416,8 @@ fn cli_snapshot(root: &Path, job: &Job) -> std::path::PathBuf {
     .join("specferry")
 }
 
-fn stage(root: &Path, t: &Task, path: &Path) -> Query<()> {
-  let parent = t.origin.as_ref().ok_or("Missing producer")?;
+fn stage(root: &Path, consumer: &Job, path: &Path) -> Query<()> {
+  let parent = consumer.task.origin.as_ref().ok_or("Missing producer")?;
   let state = store::read(root)?;
   let job = state.find(parent)?;
   if job.state != "done" || !matches!(job.task.executor, Executor::Remote { .. }) {
@@ -434,14 +434,106 @@ fn stage(root: &Path, t: &Task, path: &Path) -> Query<()> {
   let key = data["summary"]["package"]
     .as_str()
     .ok_or("Missing package identity")?;
+  if key != job.package_key() || data["incomplete"] != false {
+    return Err("Conflicting producer report".into());
+  }
   let relative = path.strip_prefix(root).map_err(error)?;
   if !relative.starts_with(".cache/deploy") {
     return Err("Invalid deployment path".into());
   }
   output_dir(root, relative.parent().ok_or("No parent")?).map_err(error)?;
-  // Only the verified, atomically published destination may reach the supervisor.
-  crate::remote::fetch(root, key, path)?;
-  Ok(())
+  let (current, previous) = consumer
+    .attempts
+    .split_last()
+    .ok_or("No benchmark attempt")?;
+  let identity = json!({"producer":job.id,"package":key,"destination":relative});
+  let history = previous.iter().rev().map(|a| a.location.as_path());
+  stage_verified(path, identity, &current.location, history, || {
+    crate::remote::fetch(root, key, path).map(drop)
+  })
+}
+
+fn stage_verified<'a>(
+  path: &Path,
+  mut identity: serde_json::Value,
+  current: &Path,
+  previous: impl Iterator<Item = &'a Path>,
+  fetch: impl FnOnce() -> Query<()>,
+) -> Query<()> {
+  // Keep the receipt outside the immutable package, even if a later check fails.
+  const RECEIPT: &str = "staged-package.json";
+  let mut prior = None;
+  for dir in previous {
+    match fs::read(dir.join(RECEIPT)) {
+      Ok(bytes) => {
+        prior = Some(serde_json::from_slice::<serde_json::Value>(&bytes).map_err(error)?);
+        break;
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+      Err(e) => return Err(error(e)),
+    }
+  }
+  let reuse = path.try_exists().map_err(error)?;
+  if reuse {
+    if prior.is_none() {
+      return Err("Existing deployment has no verified receipt for this job".into());
+    }
+  } else {
+    fetch()?;
+  }
+  identity["manifest_sha256"] = json!(crate::deploy::transfer_identity(path).map_err(error)?);
+  if prior.is_some_and(|record| record != identity) {
+    return Err("Deployment no longer matches the verified package".into());
+  }
+  if reuse {
+    crate::deploy::verify(path).map_err(error)?;
+  }
+  storage::atomic(
+    &current.join(RECEIPT),
+    &serde_json::to_vec(&identity).map_err(error)?,
+  )
+  .map_err(error)
+}
+
+#[test]
+fn retry_reuses_only_the_original_verified_package() {
+  let root = std::env::temp_dir().join(format!("sf-retry-{}", super::now()));
+  let source = root.join("source");
+  let path = root.join("deploy");
+  let first = root.join("first");
+  let retry = root.join("retry");
+  fs::create_dir(&root).unwrap();
+  for dir in [&source, &first, &retry] {
+    fs::create_dir(dir).unwrap();
+  }
+  let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  model\n";
+  fs::write(source.join("model"), b"abc").unwrap();
+  fs::write(source.join("SHA256SUMS"), sums).unwrap();
+  let id = json!({"producer":"p","package":"model-r2","destination":"deploy"});
+  stage_verified(&path, id.clone(), &first, std::iter::empty(), || {
+    crate::deploy::stage(&source, &path)
+      .map(drop)
+      .map_err(error)
+  })
+  .unwrap();
+  let check = |identity, previous: Vec<&Path>| {
+    stage_verified(&path, identity, &retry, previous.into_iter(), || {
+      panic!("refetched")
+    })
+  };
+  assert!(check(id.clone(), vec![]).is_err());
+  assert!(check(json!({"producer":"other"}), vec![&first]).is_err());
+  check(id.clone(), vec![&root.join("failed-before-fetch"), &first]).unwrap();
+  fs::write(path.join("model"), b"bad").unwrap();
+  assert!(check(id.clone(), vec![&first])
+    .unwrap_err()
+    .contains("Digest mismatch"));
+  fs::write(path.join("model"), b"abc").unwrap();
+  fs::write(path.join("SHA256SUMS"), sums.replace("model", "./model")).unwrap();
+  assert!(check(id, vec![&first])
+    .unwrap_err()
+    .contains("no longer matches"));
+  fs::remove_dir_all(root).unwrap();
 }
 
 fn native_gemm() -> Query<Report> {
