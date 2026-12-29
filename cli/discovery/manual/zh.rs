@@ -98,7 +98,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     ("specferry analyze ledger", "in-queue") => "已核对的别名和队列目录，按选择顺序重复",
     ("specferry analyze output", "check") => "不一致就失败，显式逐位或容差检查也有此效果",
     ("specferry manage env", "check") => {
-      "探测本机 SDK 时编译并链接最小程序，不运行、不保存探测结果"
+      "本机 EP 只比对内核，SoC 和 RK1828 编译链接最小程序，不运行、不保存结果"
     }
     ("specferry manage env", "retire") => "在本机停用所选目标，不改变运行中的任务",
     ("specferry manage models", "retire") => "对指定目标停用，省略目标时全部停用",

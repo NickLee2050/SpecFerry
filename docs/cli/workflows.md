@@ -58,7 +58,7 @@ specferry bench model --name qwen4-9b-a3b --workload dinner-96 --target rk1828 -
 
 `manage models --name NAME --retire` 在本地停用模型，可用 `--target TARGET` 限定目标。`manage env --target TARGET --retire` 停用整个目标。`--dry-run` 预览，同范围 `--restore` 移除 `.specferry/retired.toml` 的限制。项目排除项、文件、历史和运行中任务不变，调度器启动前复查。
 
-`manage env` 的 `--show` 读已有记录，`--check` 在可信仓库中对本地设备目标做[SDK 编译链接检查](../specferry.md#构建环境及离线测试)，`--init` 补缺，`--refresh` 更新通过项并标记失效旧值。[手动设置](../../.specferry/local.example.toml)分开保存。NP101 恢复记录用 `manage env --target np101-soc --location RUN --show`，上板由独立监护执行。
+`manage env` 的 `--show` 读已有记录，`--check` [按目标检查](../specferry.md#构建环境及离线测试)本地 EP 主机内核或 SoC、RK1828 的 SDK 链接，`--init` 补缺，`--refresh` 更新通过项并标记失效旧值。[手动设置](../../.specferry/local.example.toml)分开保存。NP101 恢复记录用 `manage env --target np101-soc --location RUN --show`，上板由独立监护执行。
 
 ## 提交、查询与控制
 

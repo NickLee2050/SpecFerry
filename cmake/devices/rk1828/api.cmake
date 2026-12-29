@@ -9,6 +9,10 @@ if(SPECFERRY_CHECK_SDK)
   specferry_check_sdk("
 #include <rknn3_api.h>
 int main() {
+  auto volatile shape = &rknn3_set_shape;
+  auto volatile sync = &rknn3_mem_sync_range;
+  auto volatile close_session = &rknn3_session_destroy;
+  if (!shape || !sync || !close_session) return 1;
   rknn3_context context{};
   rknn3_init_extend options{};
   if (rknn3_init(&context, &options)) return 1;

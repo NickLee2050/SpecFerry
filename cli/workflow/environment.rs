@@ -5,6 +5,7 @@ use super::{
 use crate::{
   common::storage,
   common::{output_dir, Query, Report},
+  platform::np101,
 };
 use clap::{ArgGroup, Args};
 use serde_json::{json, Value};
@@ -35,7 +36,7 @@ pub struct Environment {
   /// Read configured values and previous observations offline (default).
   #[arg(long)]
   show: bool,
-  /// Probe now. Local SDK targets compile and link a test without running it.
+  /// Check the local EP kernel or compile and link an SDK test for local SoC and RK1828 targets.
   #[arg(long)]
   check: bool,
   /// Replace successful observations, flag stale ones.
@@ -68,6 +69,14 @@ fn observe(root: &Path, host: &str, adapter: &str, check: bool) -> Query<Value> 
     crate::remote::Action::Inspect.run(root)?
   } else {
     let target = crate::config::TargetArgs::new(adapter, vec![])?;
+    if check && target.target == crate::config::Target::Np101Ep {
+      let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").map_err(error)?;
+      let release = release.trim_end_matches('\n');
+      np101::check_ep_kernel(std::env::consts::ARCH, release)?;
+      record["kernel_release"] = json!(release);
+      record["scope"] = json!("EP host kernel only");
+      return Ok(record);
+    }
     if check && target.target != crate::config::Target::Host {
       let env = target.resolve(root)?;
       if !env.missing.is_empty() {
@@ -241,7 +250,9 @@ impl Environment {
       let mut detail = data[&t].clone();
       if probe && self.dry_run {
         status = "preview";
-        impact = if self.check && self.host == "local" && adapter != "host" {
+        impact = if self.check && self.host == "local" && adapter == "np101-ep" {
+          format!("Would check for x86_64 kernel {} only", np101::EP_KERNEL)
+        } else if self.check && self.host == "local" && adapter != "host" {
           "Would compile and link an SDK test without running it".into()
         } else {
           format!("Would check {}", self.host)
@@ -251,7 +262,9 @@ impl Environment {
         match observe(root, &self.host, adapter, self.check) {
           Ok(result) => {
             status = "checked";
-            if result["sdk_link"] == "passed" {
+            if result["kernel_release"].is_string() {
+              impact = format!("EP kernel {} matches (driver not tested)", np101::EP_KERNEL);
+            } else if result["sdk_link"] == "passed" {
               impact = "SDK compile and link passed (not executed)".into();
             }
             detail = result;
@@ -279,7 +292,7 @@ impl Environment {
           "recorded"
         }
       }
-      if self.host == "local" {
+      if self.host == "local" && !(self.check && adapter == "np101-ep") {
         if let Some(table) = manual.get(adapter).and_then(|v| v.as_table()) {
           let target = crate::config::TargetArgs::new(adapter, vec![])?.target;
           for key in target.path_keys() {

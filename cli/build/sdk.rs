@@ -54,6 +54,8 @@ fn probe(root: &Path, env: &Environment, target: Target, dir: &Path) -> Query<()
 
 fn diagnostic(stderr: &str) -> String {
   let lines = || stderr.lines().map(str::trim).filter(|s| !s.is_empty());
+  // Different relocations can report the same missing symbol at different addresses.
+  let mut seen = std::collections::HashSet::new();
   let mut causes: Vec<_> = lines()
     .filter(|s| {
       s.contains("undefined reference")
@@ -61,12 +63,23 @@ fn diagnostic(stderr: &str) -> String {
         || s.contains("cannot find")
         || s.contains("undefined symbol")
     })
+    .filter(|s| seen.insert(s.find("undefined reference").map_or(*s, |i| &s[i..])))
     .take(4)
     .collect();
   if causes.is_empty() {
     causes = lines().take(4).collect();
   }
   format!("SDK compile/link check failed: {}", causes.join(" "))
+}
+
+#[test]
+fn linker_summary_keeps_distinct_missing_symbols() {
+  let output = diagnostic(
+    "0: undefined reference to a\n1: undefined reference to a\n\
+    2: undefined reference to b\n3: undefined reference to b\n4: undefined reference to c",
+  );
+  assert_eq!(output.matches("undefined reference").count(), 3);
+  assert!(output.contains("reference to c"));
 }
 
 #[test]

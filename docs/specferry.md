@@ -234,7 +234,17 @@ specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
 specferry compile program --name runtime --target rk1828 --implementation all --dry-run
 ```
 
-在可信仓库中，`manage env --check` 对本地 `np101-ep`、`np101-soc`、`rk1828` 先查依赖，再用正式构建的 CMake 配置编译、链接一个最小程序。NP101 检查 SDK 和 OpenSSL，SoC 用目标交叉编译器，RK1828 检查 RKNN3 的初始化和释放符号。测试目录位于 `.cache/build/`，完成后清理，不执行生成的程序，不打开设备。可用逗号分隔多个目标，任一失败则命令返回非零。`--dry-run` 只预览。
+在可信仓库中执行 `specferry manage env --target TARGET --check`。多个目标可用逗号分隔，任一失败则返回非零。`--dry-run` 只预览。
+
+| 本机目标 | 检查范围 |
+|---|---|
+| `np101-ep` | 在安装 EP 驱动的 x86_64 主机运行，内核发行号须完整匹配当前 galcore 模块对应的 `5.15.0-67-generic`。不加载驱动，不判断 SDK 可用性。正式构建仍检查链接 |
+| `np101-soc` | 用目标交叉编译器检查 SDK 与 OpenSSL 链接。没有 EP 内核限制，不检查或修改板端镜像 |
+| `rk1828` | 在 ARM64 主机检查 RKNN3 初始化、释放、形状切换、范围同步和 Session 释放符号 |
+
+本地链接检查沿用正式构建的 CMake 配置，临时目录位于 `.cache/build/`，完成后清理，不运行测试程序或打开设备。
+`--compile-host fpga03 --check` 只查远端存储与传输工具。RK1828 模型导出前另在实际工作进程环境用
+`check_toolchain.sh` 编译并链接 RISC-V 测试文件，本地 ARM64 检查不能替代这一步。
 
 若出现 `undefined reference` 且含 `GLIBC_2.29` 等版本号，检查 SDK 所需的目标库与链接器实际选择的库是否匹配。不要替换系统库。通过仅说明所测符号能够链接，不保证完整模型或设备可用。`--show`、`--init`、`--refresh` 不执行链接测试。
 
