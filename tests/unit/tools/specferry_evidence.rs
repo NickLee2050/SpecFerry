@@ -3,6 +3,72 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 #[test]
+fn paired_policies_require_post_release_review_and_matching_inputs() {
+  let d = Scratch::new("paired-policies");
+  d.write("CMakeLists.txt", "");
+  d.write("tools/benchmark/fixture", "");
+  let root = ".cache/rk1828/policies";
+  let put = |name: &str, data: &str| d.write(&format!("{root}/{name}"), data);
+  for name in [
+    "control/begin",
+    "evidence/controller.log",
+    "evidence/finished",
+    "evidence/released",
+  ] {
+    put(name, "1");
+  }
+  put("evidence/plan", "qa-a\nqa-b\n");
+  let q = json!({"slot":1,"tag":"continued","cap":1,"ids":[42,43],"history":"retain"});
+  let a = json!({"slot":1,"tag":"continued","cap":1,"input_ids":[42,43],"ids":[3],
+    "history":"retain","reused_tokens":1,"new_prefill_tokens":1,"same_input":true,
+    "same_output":true,"answer":"ok","stop":"eos","ttft_s":0.2,"wall_s":0.2});
+  let mut pair = json!({"accepted":true,"final":false,"identical":[{
+    "input_ids":true,"ids":true,"stop":true,"cap":true,"answer":true,
+    "history":true,"reused_tokens":true,"new_prefill_tokens":true
+  }]});
+  for (field, key) in [("baseline", "qa-a"), ("candidate", "qa-b")] {
+    for marker in ["pass", "release", "released", "status"] {
+      put(&format!("qualify/results/{key}/{marker}"), "0");
+    }
+    let policy = format!("--{key}");
+    let data = json!({"batch":key,"flags":[policy],"answer_check":true,"accepted":true,"rows":[{
+      "tag":"continued","valid":true,"answer":"ok","reused":1,"new":1,"input":2,
+      "first_id":3,"output":1,"cap":1,"stop":"eos","status":"checkpoint",
+      "checkpoint_rows":1,"ttft_s":0.2,"wall_s":0.2}]});
+    put(
+      &format!("evidence/{key}-comparison.json"),
+      &data.to_string(),
+    );
+    pair[field] = data;
+    put(&format!("evidence/{key}/requests.jsonl"), &q.to_string());
+    put(&format!("evidence/{key}/answers.jsonl"), &a.to_string());
+    put(
+      &format!("evidence/{key}/command.json"),
+      &json!(["runner", policy]).to_string(),
+    );
+  }
+  let invoke = |args: &[&str]| query(&d.0, args, 0);
+  let done = || invoke(&["manage", "jobs", "--in-queue", "check"])["summary"]["done"].clone();
+  put("evidence/qa-policy-comparison.json", &pair.to_string());
+  invoke(&["manage", "queues", "--name", "check", "--observe", root]);
+  assert_eq!(done(), 0);
+  pair["final"] = json!(true);
+  put(
+    "evidence/qa-policy-final-comparison.json",
+    &pair.to_string(),
+  );
+  assert_eq!(done(), 2);
+  put("evidence/qa-a/command.json", r#"["runner","--qa-b"]"#);
+  assert_eq!(done(), 0);
+  put("evidence/qa-a/command.json", r#"["runner","--qa-a"]"#);
+  put(
+    "evidence/qa-b/answers.jsonl",
+    &a.to_string().replace("43", "44"),
+  );
+  assert_eq!(done(), 0);
+}
+
+#[test]
 fn target_identity_survives_summary_coverage_and_cross_target_comparison() {
   let d = Scratch::new("target-identity");
   let sample = r#"{"tokens":[1],"total_seconds":1,"first_token_seconds":1}"#;
