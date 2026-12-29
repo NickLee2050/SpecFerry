@@ -34,8 +34,7 @@ fn modes(case: &str) -> Result<(&'static [&'static str], usize)> {
   }
 }
 
-pub(super) fn cases(path: &Path, budget: u32) -> Query<Vec<Request>> {
-  let text = fs::read_to_string(path).map_err(error)?;
+pub(super) fn cases(text: &str, budget: u32) -> Query<Vec<Request>> {
   let mut lines = text.lines();
   if lines.next() != Some("tag\tcase\tseconds") {
     return Err("Expected TSV header: tag, case, seconds".into());

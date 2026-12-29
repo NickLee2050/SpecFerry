@@ -330,6 +330,33 @@ prefill_seconds=10
   }
 
   #[test]
+  fn registered_plan_uses_checkout_paths_for_inputs_and_preview() {
+    let root = fixture("checkout");
+    let config = Schedule::new("qwen35-9b-w4-c2048", "grouped").unwrap();
+    let plan = format!("released=['evidence/accepted.json']\n{SEED}");
+    let text = format!("tokenizer='tokens'\n{plan}\ndialogue='turn.toml'\n");
+    let inputs = super::super::input_files(&text, "source", &root).unwrap();
+    let bound = super::super::parse_file(&text, &root).unwrap();
+    assert_eq!(bound.tokenizer, Some(root.join("tokens")));
+    assert_eq!(bound.requests[1].dialogue, Some(root.join("turn.toml")));
+    assert_eq!(bound.released, [root.join("evidence/accepted.json")]);
+    assert_eq!(
+      inputs,
+      [
+        root.join("evidence/accepted.json"),
+        root.join("tokens/chat_template.jinja"),
+        root.join("tokens/tokenizer.json"),
+        root.join("turn.toml"),
+      ]
+    );
+    // A readable but invalid record distinguishes the selected checkout from a missing file.
+    fs::write(&inputs[0], "{}").unwrap();
+    let err = config.run_text(&root, &plan).err().unwrap();
+    assert!(err.contains("matching, released"), "{err}");
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
   fn m64_always_uses_channel_and_requires_grouped_plan() {
     let profile = "qwen35-9b-w4-c2048-m64";
     let root = fixture("m64");
@@ -359,7 +386,7 @@ prefill_seconds=10
       let root = fixture("rate");
       let _lock = Dispatch::open(&root, [("one", "grouped")].into_iter()).unwrap();
       let config = Schedule::new("qwen35-9b-w4-c2048", "grouped").unwrap();
-      let plan = Plan::parse(SEED, &config).unwrap().unwrap();
+      let plan = Plan::parse(SEED, &config, &root).unwrap().unwrap();
       let rows = plan.requests().unwrap();
       let job = Launch {
         name: "one".into(),
@@ -452,10 +479,13 @@ prefill_seconds=10
       SEED.replace("budget_s=500", "budget_s=950"),
       SEED.replace("ids=[110]", "ids=[110]\nwait_seconds=10"),
     ] {
-      assert!(Plan::parse(&text, &config).is_err(), "{text}");
+      assert!(
+        Plan::parse(&text, &config, Path::new("")).is_err(),
+        "{text}"
+      );
     }
     let wrong = Schedule::new("qwen35-9b-w4", "grouped").unwrap();
-    assert!(Plan::parse(SEED, &wrong).is_err());
-    assert!(super::super::input_files(SEED, "other").is_err());
+    assert!(Plan::parse(SEED, &wrong, Path::new("")).is_err());
+    assert!(super::super::input_files(SEED, "other", Path::new("")).is_err());
   }
 }

@@ -158,8 +158,8 @@ pub struct Schedule {
   output: Option<PathBuf>,
 }
 
-pub(crate) fn preview(table: &Path, profile: &str, mode: &str) -> Query<Report> {
-  Schedule::new(profile, mode)?.run(table)
+pub(crate) fn preview(root: &Path, text: &str, profile: &str, mode: &str) -> Query<Report> {
+  Schedule::new(profile, mode)?.run_text(root, text)
 }
 impl Schedule {
   fn new(profile: &str, mode: &str) -> Query<Self> {
@@ -181,7 +181,8 @@ pub(crate) fn supervised(
   profile: &str,
   mode: &str,
   supervisor: &Path,
-  table: &Path,
+  root: &Path,
+  requests: &str,
   run: &Path,
   deployment: &str,
   lock: std::fs::File,
@@ -195,7 +196,7 @@ pub(crate) fn supervised(
     output: Some(run.into()),
     ..Schedule::new(profile, mode)?
   }
-  .run(table)
+  .run_text(root, requests)
 }
 
 #[derive(Clone)]
@@ -333,6 +334,12 @@ impl Schedule {
   }
 
   pub(super) fn run(&self, path: &Path) -> Query<Report> {
+    // Standalone bench requests accepts a file, without a selected checkout.
+    let text = std::fs::read_to_string(path).map_err(|e| format!("Request plan: {e}"))?;
+    self.run_text(Path::new(""), &text)
+  }
+
+  fn run_text(&self, root: &Path, text: &str) -> Query<Report> {
     let binding = self.profile.binding();
     if binding.independent {
       if self.mode != Mode::Independent {
@@ -342,17 +349,16 @@ impl Schedule {
         return Err("Use bench model with a registered artifact and trusted supervisor".into());
       }
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("Request plan: {e}"))?;
-    let plan = planned::Plan::parse(&text, self)?;
+    let plan = planned::Plan::parse(text, self, root)?;
     if self.profile == Profile::Qwen35Pipeline && plan.is_none() {
       return Err("M64 pipeline requires a grouped TOML request plan".into());
     }
     let mut rows = if let Some(p) = &plan {
       p.requests()?
     } else if binding.replay {
-      prefill::cases(path, self.budget.get())?
+      prefill::cases(text, self.budget.get())?
     } else {
-      requests(&text, self.profile.capacity(), self.budget.get())?
+      requests(text, self.profile.capacity(), self.budget.get())?
     };
     if self.profile == Profile::Qwen4Dialogue
       && (self.mode != Mode::Grouped

@@ -39,6 +39,8 @@ pub(super) struct Options {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Dialogue {
+  #[serde(skip)]
+  checkout: Option<PathBuf>,
   task: String,
   split: String,
   source: String,
@@ -65,6 +67,14 @@ struct Rendered {
 }
 
 impl Dialogue {
+  pub(crate) fn from_plan(path: &Path, root: &Path) -> Query<Self> {
+    let mut script = Self::read(path)?;
+    if !root.as_os_str().is_empty() {
+      script.checkout = Some(root.to_owned());
+    }
+    Ok(script)
+  }
+
   pub(crate) fn read(path: &Path) -> Query<Self> {
     // TOML's full error message contains the source line. Keep private text off stderr.
     let script: Self = toml::from_str(&fs::read_to_string(path).map_err(error)?)
@@ -106,7 +116,7 @@ impl Dialogue {
     }
     let users: Vec<_> = self.turns.iter().map(|t| &t.user).collect();
     let request = json!({"users":users, "answers":answers, "show_answers":show_answers});
-    let turns: Vec<Rendered> = tokenize(tokenizer, request)?;
+    let turns: Vec<Rendered> = tokenize_at(tokenizer, request, self.checkout.as_deref())?;
     let invalid = turns.last().is_some_and(|turn| turn.invalid.is_some());
     if (invalid && turns.len() != answers.len())
       || (!invalid && turns.len() != self.turns.len())
@@ -128,9 +138,20 @@ pub(super) fn tokenize<T: DeserializeOwned>(
   tokenizer: &Path,
   request: serde_json::Value,
 ) -> Query<T> {
+  tokenize_at(tokenizer, request, None)
+}
+
+fn tokenize_at<T: DeserializeOwned>(
+  tokenizer: &Path,
+  request: serde_json::Value,
+  checkout: Option<&Path>,
+) -> Query<T> {
   let mut command = Command::new("python3");
   if std::env::var_os("SPECFERRY_TOKENIZER_LIB").is_none() {
-    if let Ok(root) = crate::common::locate(None) {
+    if let Some(root) = checkout
+      .map(Path::to_owned)
+      .or_else(|| crate::common::locate(None).ok())
+    {
       let settings =
         crate::config::settings(&root).map_err(|_| "Invalid local project settings")?;
       if let Some(dir) = settings

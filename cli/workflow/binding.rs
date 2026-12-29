@@ -98,6 +98,7 @@ impl Task {
       supervisor,
       deployment,
       profile,
+      requests,
       files,
       signatures,
       ..
@@ -108,7 +109,10 @@ impl Task {
         .as_deref()
         .ok_or("Missing artifact identity")?;
       let row = &db.0["artifacts"][key];
+      // The submitted file list pins plan references even if the queue is opened elsewhere.
+      let inputs = crate::bench::input_files(requests, deployment, root)?;
       if row["deployment"] != *deployment
+        || !files.ends_with(&inputs)
         || row["profile"] != *profile
         || row["status"] == "retired"
         || trusted_supervisor(root, key)? != *supervisor
@@ -442,14 +446,13 @@ impl Task {
     );
     let requests =
       std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    for input in crate::bench::input_files(&requests, &deployment)? {
-      let file = root.join(input);
+    for file in crate::bench::input_files(&requests, &deployment, root)? {
       signatures.push(check_file(&file)?);
       files.push(file);
     }
     signatures.push(Some(signature(&supervisor)?));
     let mode = s.mode.as_deref().unwrap_or("grouped");
-    let preview = crate::bench::preview(&path, profile, mode)?.summary;
+    let preview = crate::bench::preview(root, &requests, profile, mode)?.summary;
     Ok(Executor::Schedule {
       preview: Some(preview),
       profile: profile.to_owned(),

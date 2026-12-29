@@ -110,7 +110,9 @@ M128 图且未执行 M128。该入口已做离线预览，实机需单独登记�
 离线预览对话时加 `--m1-tail-only 2`。按[工作流](workflows.md#编译与设备执行的条件)
 登记产物和支持 `--request-channel` 的监护程序，产物设置中写 `tokens-per-pass = [128]`。
 下例用 `qwen35-rows` 代指产物键。将 `deployment` 换成该产物的准确部署标识，
-`tokenizer` 指向已核验的分词器目录。计划内路径从仓库根目录起算。
+`tokenizer` 指向已核验的分词器目录。`bench model` 登记的计划中，`tokenizer`、`dialogue` 和
+`released` 的相对路径都从选定的仓库根目录起算，绝对路径保持不变。预览、执行与重试使用同一份
+请求内容和登记的输入路径。直接使用 `bench requests` 指定单个文件时，相对路径仍从调用目录起算。
 
 把下例保存到私有目录 `.cache/rk1828/dialogue-demo/requests.toml`。没有合格旧记录时，
 先用改写首问独立生成至多 6 个 token。随后在同一次加载中重置状态，重跑完整首问，

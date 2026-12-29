@@ -66,15 +66,25 @@ struct Slot {
   forecast_input: usize,
 }
 
-fn parse_file(text: &str) -> Query<Plan> {
-  toml::from_str(text).map_err(|e| format!("Invalid request plan: {}", e.message()))
+fn parse_file(text: &str, root: &Path) -> Query<Plan> {
+  let mut plan: Plan =
+    toml::from_str(text).map_err(|e| format!("Invalid request plan: {}", e.message()))?;
+  for path in plan.released.iter_mut().chain(&mut plan.tokenizer).chain(
+    plan
+      .requests
+      .iter_mut()
+      .filter_map(|slot| slot.dialogue.as_mut()),
+  ) {
+    *path = root.join(&*path);
+  }
+  Ok(plan)
 }
 
-pub(crate) fn input_files(text: &str, deployment: &str) -> Query<Vec<PathBuf>> {
+pub(crate) fn input_files(text: &str, deployment: &str, root: &Path) -> Query<Vec<PathBuf>> {
   if !is_plan(text) {
     return Ok(Vec::new());
   }
-  let p = parse_file(text)?;
+  let p = parse_file(text, root)?;
   if p.deployment != deployment {
     return Err("Plan deployment differs from the artifact".into());
   }
@@ -94,7 +104,7 @@ fn is_plan(text: &str) -> bool {
 }
 
 impl Plan {
-  pub(super) fn parse(text: &str, config: &Schedule) -> Query<Option<Self>> {
+  pub(super) fn parse(text: &str, config: &Schedule, root: &Path) -> Query<Option<Self>> {
     if !is_plan(text) {
       return Ok(None);
     }
@@ -105,7 +115,7 @@ impl Plan {
     {
       return Err("Live plans require a grouped Qwen3.5-9B W4 C2048 profile".into());
     }
-    let mut p = parse_file(text)?;
+    let mut p = parse_file(text, root)?;
     p.m64_pipeline = config.profile == Profile::Qwen35Pipeline;
     identifier(&p.deployment)?;
     if config
@@ -146,7 +156,7 @@ impl Plan {
           if !conversations.insert(r.conversation.clone()) || r.history != "reset" {
             return Err("Start each new conversation once with reset".into());
           }
-          let script = Dialogue::read(path)?;
+          let script = Dialogue::from_plan(path, root)?;
           let prompt = script.prompt(tok, &[])?;
           declared = script.preview(tok)?;
           prior_caps = 0;
