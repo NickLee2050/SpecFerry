@@ -8,6 +8,7 @@ pub(super) use paired::compare_queues;
 mod replay;
 pub(super) mod stage_trace;
 mod supervised;
+pub(super) mod timeline;
 mod turnaround;
 use super::{error, identifier};
 use crate::common::{child, Query, Report};

@@ -39,7 +39,8 @@ pub enum Analyze {
     metrics: Metrics,
     /// Breakdown prefers measurements, then one released diagnostic trace (--tag to select).
     /// Compare two observed queues in baseline,candidate order with --in-queue.
-    #[arg(long,value_parser=["summary","breakdown","compare"],default_value="summary")]
+    /// Timeline measures controller work and overlap on one monotonic clock.
+    #[arg(long,value_parser=["summary","breakdown","compare","timeline"],default_value="summary")]
     view: String,
     #[command(flatten)]
     run: Observed,
@@ -416,7 +417,23 @@ impl Analyze {
         recompute,
         reference,
       } => {
-        if *recompute {
+        if view == "timeline" {
+          if m.backend.is_some()
+            || m.precision.is_some()
+            || m.input.is_some()
+            || m.model.is_some()
+            || m.operator.is_some()
+            || m.program.is_some()
+            || !m.targets.is_empty()
+            || m.source.job.is_some()
+            || m.source.artifact.is_some()
+          {
+            return Err(
+              "Select one controller with --location or --in-queue and optional --tag".into(),
+            );
+          }
+          history::timeline::read_spans(&run.select(root)?, m.tag.as_deref())
+        } else if *recompute {
           let path = run.select(root)?;
           if m.backend.is_some()
             || m.precision.is_some()

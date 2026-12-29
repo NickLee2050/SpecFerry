@@ -254,7 +254,7 @@
       --features  按执行路径拆分覆盖情况，validation 按功能统计各级通过数/实测数
       --tag <TAG>  请求标签或工作流任务组
       --format <FORMAT>  [默认 table]  [可选 markdown, table]
-      --view <VIEW>  breakdown 读指定日志或队列中的唯一匹配记录，compare 比较两份文件或两个队列  [默认 summary]  [可选 summary, breakdown, compare]
+      --view <VIEW>  breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间  [默认 summary]  [可选 summary, breakdown, compare, timeline]
       --in-queue <QUEUE>  按名称读取已登记观察的板测队列  [别名 --queue]
       --recompute  用原始计时及张量重算已释放的共享专家回放
       --reference <REFERENCE>  模型包不在运行目录时显式指定 FP32 回放参考

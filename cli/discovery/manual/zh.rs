@@ -139,7 +139,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "of-operator") => "按算子筛选带标签任务",
     (_, "of-program") => "按程序筛选带标签任务",
     ("specferry analyze performance", "view") => {
-      "breakdown 读指定日志或队列中的唯一匹配记录，compare 比较两份文件或两个队列"
+      "breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间"
     }
     (_, "vary") => "两队列比较时允许变化的条件，可选 width、schedule，逗号分隔",
     ("specferry analyze coverage", "view") => {
