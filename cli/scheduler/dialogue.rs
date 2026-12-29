@@ -3,6 +3,9 @@ use crate::workflow::history::read;
 use serde_json::Value;
 use std::path::Path;
 
+#[path = "dialogue/sequence.rs"]
+mod sequence;
+
 fn lines(root: &Path, name: &str) -> Option<Vec<Value>> {
   read(root, name)
     .ok()?
@@ -175,6 +178,54 @@ fn comparison(root: &Path, name: &str) -> Option<Value> {
   serde_json::from_str(&raw).ok()
 }
 
+fn finalized(root: &Path, group: &str, mut interim: Value) -> Option<Value> {
+  for file in ["finished", "released"] {
+    if read(root, &format!("evidence/{file}"))
+      .ok()?
+      .trim()
+      .is_empty()
+    {
+      return None;
+    }
+  }
+  if !interim["final"].as_bool()? {
+    // The controller must preserve the interim report and separately confirm its contents.
+    interim["final"] = Value::Bool(true);
+    if interim != comparison(root, &format!("{group}-final"))? {
+      return None;
+    }
+  }
+  Some(interim)
+}
+
+fn pipeline_flags(root: &Path, job: &str) -> Option<Vec<String>> {
+  let command = read(root, &format!("evidence/{job}/command.json")).ok()?;
+  let args: Vec<String> = serde_json::from_str(&command).ok()?;
+  let mut ranges = args
+    .iter()
+    .enumerate()
+    .filter(|(_, arg)| matches!(arg.as_str(), "--pipeline" | "--request-channel"));
+  let (begin, first) = ranges.next()?;
+  let (end, last) = ranges.next()?;
+  if first != "--pipeline" || last != "--request-channel" || ranges.next().is_some() {
+    return None;
+  }
+  if args[..begin].iter().chain(&args[end + 1..]).any(|s| {
+    matches!(
+      s.as_str(),
+      "--all64" | "--adaptive-widths" | "--reset-policies"
+    )
+  }) {
+    return None;
+  }
+  Some(args[begin + 1..end].to_vec())
+}
+
+fn history_matches(query: &Value, answer: &Value, reused: u64) -> bool {
+  query["history"] == answer["history"]
+    && query["history"] == if reused == 0 { "reset" } else { "retain" }
+}
+
 // A checkpoint comparison embeds both per-job reports. Its rows use tags, not slot numbers.
 fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Value>> {
   let requests = lines(root, &format!("evidence/{job}/requests.jsonl"))?;
@@ -201,7 +252,7 @@ fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Valu
       || !tags.insert(q["tag"].as_str()?)
       || q["tag"] != r["tag"]
       || q["ids"] != a["input_ids"]
-      || q["history"].as_str()? != a["history"]
+      || !history_matches(q, a, history)
       || !measured(r, a)
       || r[if policy { "valid" } else { "correct" }] != true
       || r["answer"].as_str()? != a["answer"]
@@ -219,10 +270,14 @@ fn checkpoint_answers(root: &Path, job: &str, report: &Value) -> Option<Vec<Valu
     reused |= history > 0;
   }
   if policy {
-    let command = read(root, &format!("evidence/{job}/command.json")).ok()?;
-    let args: Vec<String> = serde_json::from_str(&command).ok()?;
-    let flags: Vec<String> = serde_json::from_value(report["flags"].clone()).ok()?;
-    if flags.is_empty() || !args.windows(flags.len()).any(|v| v == flags) {
+    let flags = pipeline_flags(root, job)?;
+    let orders = flags
+      .iter()
+      .filter(|s| matches!(s.as_str(), "--all64" | "--adaptive-widths"));
+    if orders.count() != 1
+      || flags.iter().any(|s| s == "--reset-policies")
+      || report["flags"] != serde_json::to_value(&flags).ok()?
+    {
       return None;
     }
     return reused.then_some(answers);
@@ -240,29 +295,8 @@ fn checkpoint_pair(root: &Path, key: &str, plan: &str, report: &Value) -> Option
   let prefix = key.rsplit_once('-')?.0;
   let policy = report.get("flags").is_some();
   let pair = if policy {
-    // A controller may have saved an interim pair before the final device check.
-    // Only a separate post-release review can finalize such a report.
-    let mut interim = comparison(root, &format!("{prefix}-policy"))?;
-    if interim["final"] != true {
-      if interim["final"] != false {
-        return None;
-      }
-      let final_pair = comparison(root, &format!("{prefix}-policy-final"))?;
-      interim["final"] = Value::Bool(true);
-      if interim != final_pair {
-        return None;
-      }
-    }
-    for file in ["finished", "released"] {
-      if read(root, &format!("evidence/{file}"))
-        .ok()?
-        .trim()
-        .is_empty()
-      {
-        return None;
-      }
-    }
-    interim
+    let group = format!("{prefix}-policy");
+    finalized(root, &group, comparison(root, &group)?)?
   } else {
     comparison(root, prefix)?
   };
@@ -376,6 +410,8 @@ pub(super) fn review(root: &Path, key: &str, name: &str, plan: &str, mismatches:
   }
   let verified = if name != key {
     group(root, name, plan, &report)
+  } else if report.get("reset_policies").is_some() {
+    sequence::review(root, key, report)
   } else if report.get("reused_checkpoint").is_some()
     || (report.get("flags").is_some() && report.get("answer_check").is_some())
   {

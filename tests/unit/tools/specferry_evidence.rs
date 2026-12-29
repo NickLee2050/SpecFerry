@@ -30,7 +30,11 @@ fn paired_policies_require_post_release_review_and_matching_inputs() {
     for marker in ["pass", "release", "released", "status"] {
       put(&format!("qualify/results/{key}/{marker}"), "0");
     }
-    let policy = format!("--{key}");
+    let policy = if key == "qa-a" {
+      "--all64"
+    } else {
+      "--adaptive-widths"
+    };
     let data = json!({"batch":key,"flags":[policy],"answer_check":true,"accepted":true,"rows":[{
       "tag":"continued","valid":true,"answer":"ok","reused":1,"new":1,"input":2,
       "first_id":3,"output":1,"cap":1,"stop":"eos","status":"checkpoint",
@@ -44,7 +48,7 @@ fn paired_policies_require_post_release_review_and_matching_inputs() {
     put(&format!("evidence/{key}/answers.jsonl"), &a.to_string());
     put(
       &format!("evidence/{key}/command.json"),
-      &json!(["runner", policy]).to_string(),
+      &json!(["runner", "--pipeline", policy, "--request-channel"]).to_string(),
     );
   }
   let invoke = |args: &[&str]| query(&d.0, args, 0);
@@ -58,12 +62,126 @@ fn paired_policies_require_post_release_review_and_matching_inputs() {
     &pair.to_string(),
   );
   assert_eq!(done(), 2);
-  put("evidence/qa-a/command.json", r#"["runner","--qa-b"]"#);
+  for flags in [
+    vec!["--adaptive-widths"],
+    vec!["--all64", "--reset-policies", "adaptive"],
+    vec!["--all64", "--all64"],
+    vec!["--all64", "--adaptive-widths"],
+  ] {
+    let mut cmd = vec!["runner", "--pipeline"];
+    cmd.extend(flags);
+    cmd.push("--request-channel");
+    put("evidence/qa-a/command.json", &json!(cmd).to_string());
+    assert_eq!(done(), 0);
+  }
+  put(
+    "evidence/qa-a/command.json",
+    r#"["runner","--pipeline","--all64","--request-channel"]"#,
+  );
+  for job in ["qa-a", "qa-b"] {
+    for (file, entry) in [("requests", &q), ("answers", &a)] {
+      put(
+        &format!("evidence/{job}/{file}.jsonl"),
+        &entry.to_string().replace("retain", "reset"),
+      );
+    }
+  }
   assert_eq!(done(), 0);
-  put("evidence/qa-a/command.json", r#"["runner","--qa-a"]"#);
+  for job in ["qa-a", "qa-b"] {
+    put(&format!("evidence/{job}/requests.jsonl"), &q.to_string());
+    put(&format!("evidence/{job}/answers.jsonl"), &a.to_string());
+  }
+  assert_eq!(done(), 2);
   put(
     "evidence/qa-b/answers.jsonl",
     &a.to_string().replace("43", "44"),
+  );
+  assert_eq!(done(), 0);
+}
+
+#[test]
+fn single_load_requires_matching_reset_order_and_post_release_records() {
+  let d = Scratch::new("single-load");
+  d.write("CMakeLists.txt", "");
+  d.write("tools/benchmark/fixture", "");
+  let root = ".cache/rk1828/single-load";
+  let put = |name: &str, data: &str| d.write(&format!("{root}/{name}"), data);
+  for name in [
+    "control/begin",
+    "evidence/controller.log",
+    "evidence/finished",
+    "evidence/released",
+  ] {
+    put(name, "1");
+  }
+  put("evidence/plan", "choices\n");
+  for marker in ["pass", "release", "released", "status"] {
+    put(&format!("qualify/results/choices/{marker}"), "0");
+  }
+  let policies = ["all64", "adaptive", "all64"];
+  let mut requests = String::new();
+  let mut answers = String::new();
+  let mut groups = Vec::new();
+  for (i, policy) in policies.iter().enumerate() {
+    let mut q = json!({"slot":i+1,"policy":policy,"tag":i.to_string(),"cap":1,"history":"reset"});
+    let mut a = q.clone();
+    q["ids"] = json!([7]);
+    for (key, value) in json!({"input_ids":[7],"ids":[2],"answer":"ok","stop":"eos",
+        "same_input":true,"same_output":true,"new_prefill_tokens":1,"reused_tokens":0,
+        "wall_s":0.1,"ttft_s":0.1})
+    .as_object()
+    .unwrap()
+    {
+      a[key] = value.clone();
+    }
+    requests.push_str(&format!("{q}\n"));
+    answers.push_str(&format!("{a}\n"));
+    groups.push(json!({"valid":true,"policy":policy,"rows":[{
+      "slot":i+1,"tag":q["tag"],"cap":1,"status":"reset","answer":"ok","input":1,
+      "reused":0,"new":1,"first_id":2,"stop":"eos","output":1,"ttft_s":0.1,"wall_s":0.1,
+      "checkpoint_save_s":0.01,"checkpoint_restore_s":0.0,"valid":true,"differences":[]
+    }]}));
+  }
+  put("evidence/choices/requests.jsonl", &requests);
+  put("evidence/choices/answers.jsonl", &answers);
+  put(
+    "evidence/choices/command.json",
+    &json!([
+      "runner",
+      "--pipeline",
+      "--adaptive-widths",
+      "--reset-policies",
+      policies.join(","),
+      "--request-channel"
+    ])
+    .to_string(),
+  );
+  let log = "qualify/results/choices/stdout.log";
+  put(
+    log,
+    "reset_policy=all64\nreset_policy=adaptive\nreset_policy=all64\n",
+  );
+  let mut report = json!({"accepted":true,"batch":"choices","executed":3,"planned":3,
+    "groups":groups,"reset_policies":policies,"budget_stop":false,
+    "final":false,"reproducible":true});
+  put("evidence/choices-comparison.json", &report.to_string());
+  query(
+    &d.0,
+    &["manage", "queues", "--name", "check", "--observe", root],
+    0,
+  );
+  let done =
+    || query(&d.0, &["manage", "jobs", "--in-queue", "check"], 0)["summary"]["done"].clone();
+  assert_eq!(done(), 0);
+  report["final"] = json!(true);
+  put(
+    "evidence/choices-final-comparison.json",
+    &report.to_string(),
+  );
+  assert_eq!(done(), 1);
+  put(
+    log,
+    "reset_policy=all64\nreset_policy=all64\nreset_policy=all64\n",
   );
   assert_eq!(done(), 0);
 }
