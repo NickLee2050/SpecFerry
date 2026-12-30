@@ -1,4 +1,4 @@
-//! CLI cross-build support. No CLI or board dependency.
+//! Shared by the external bootstrap and runtime builder. No CLI or board dependency.
 use std::{
   fs, io,
   os::unix::fs::DirBuilderExt,

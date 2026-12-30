@@ -18,6 +18,8 @@ name = "queries"
 path = "../tests/unit/tools/specferry_cli.rs"
 
 [dependencies]
+onnx-protobuf = "0.2.3"
+protobuf = "=3.4.0"
 clap = { version = "4.5", features = ["derive"] }
 csv = "1.3"
 serde = { version = "1", features = ["derive"] }

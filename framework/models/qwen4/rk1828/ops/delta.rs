@@ -1,23 +1,13 @@
-#[cfg(any(
-  not(feature = "native-delta"),
-  all(test, feature = "delta-reference-test")
-))]
-#[cfg_attr(feature = "delta-reference-test", allow(dead_code))]
-mod legacy;
-#[cfg(not(feature = "native-delta"))]
-pub use legacy::{DeltaM1, DeltaTeam};
-
-#[cfg(feature = "native-delta")]
 mod native;
-#[cfg(feature = "native-delta")]
 pub use native::{DeltaM1, DeltaTeam};
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/models/qwen4/rk1828/delta_m1.rs"]
+mod reference;
+
+#[cfg(test)]
 mod tests {
-  #[cfg(feature = "delta-reference-test")]
-  use super::legacy::DeltaM1 as Reference;
-  #[cfg(not(feature = "delta-reference-test"))]
-  use super::DeltaM1 as Reference;
+  use super::reference::Reference;
   use super::{DeltaM1, DeltaTeam};
 
   #[test]
@@ -31,21 +21,9 @@ mod tests {
     };
     let weights = values(32960);
     let mut input = values(12352);
-    let same = |left: &[f32], right: &[f32]| {
-      assert_eq!(left.len(), right.len());
-      assert!(left
-        .iter()
-        .zip(right)
-        .all(|(a, b)| a.to_bits() == b.to_bits()));
-    };
     for (count, silu) in [(2, false), (4, false), (4, true)] {
       let team = DeltaTeam::for_decode(count).unwrap().unwrap();
-      let mut original = if silu {
-        Reference::qwen35_9b(&weights)
-      } else {
-        Reference::new(&weights)
-      }
-      .unwrap();
+      let mut original = Reference::new(&weights, silu);
       let mut candidate = if silu {
         DeltaM1::qwen35_9b(&weights)
       } else {
@@ -56,15 +34,31 @@ mod tests {
       let mut actual = vec![42.0; 4096];
       assert!(team.advance(&mut candidate, &[], &mut actual).is_err());
       assert!(actual.iter().all(|&v| v == 42.0));
-      for _ in 0..3 {
+      for step in 1..=3 {
         input.rotate_left(1);
-        original.advance(&input, &mut expected).unwrap();
+        original.advance(&input, &mut expected);
         team.advance(&mut candidate, &input, &mut actual).unwrap();
-        same(&expected, &actual);
-        let (taps, recurrent) = original.snapshot().unwrap();
         let (other_taps, other_recurrent) = candidate.snapshot().unwrap();
-        same(&taps, &other_taps);
-        same(&recurrent, &other_recurrent);
+        for (kind, left, right) in [
+          ("convolution", &original.taps, &other_taps),
+          ("recurrent", &original.state, &other_recurrent),
+          ("output", &expected, &actual),
+        ] {
+          assert_eq!(left.len(), right.len());
+          if let Some((i, (a, b))) = left
+            .iter()
+            .zip(right)
+            .enumerate()
+            .find(|(_, (a, b))| a.to_bits() != b.to_bits())
+          {
+            panic!(
+              "threads={count} silu={silu} step={step} {kind}[{i}]: {a:?} vs {b:?} \
+               ({:08x} vs {:08x})",
+              a.to_bits(),
+              b.to_bits()
+            );
+          }
+        }
       }
     }
   }

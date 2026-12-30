@@ -3,11 +3,24 @@
 use super::{Graph, Port, Region, TensorLayout};
 use crate::sdk::*;
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
+// Resolve every graph call to a host fixture when testing the library. Never
+// open a device to execute synthetic model files, even with a real SDK linked.
+#[cfg(test)]
+#[path = "../../../../tests/unit/devices/rk1828/qwen_sdk.rs"]
+mod mock;
+#[cfg(test)]
+use mock::{
+  rknn3_create_mem, rknn3_destroy, rknn3_destroy_mem, rknn3_init, rknn3_load_model_from_path,
+  rknn3_mem_sync, rknn3_mem_sync_range, rknn3_model_init, rknn3_query, rknn3_run, rknn3_set_shape,
+};
+
+#[path = "fixed.rs"]
+pub(crate) mod fixed;
 #[path = "layout.rs"]
 mod layout;
 use layout::{check_region, compact, packing, row_bytes, same_layout, same_shape};
@@ -36,22 +49,6 @@ pub(super) struct Handle {
   outputs: Ports,
   allocations: Vec<*mut rknn3_tensor_mem>,
   remaining: u64,
-}
-
-fn check(status: i32, operation: &str) -> Result<(), String> {
-  if status == RKNN3_SUCCESS as i32 {
-    Ok(())
-  } else {
-    Err(format!("{operation} returned {status}"))
-  }
-}
-
-fn name(attr: &rknn3_tensor_attr) -> Result<&[u8], String> {
-  // c_char can be signed. The name must terminate within the SDK array.
-  let bytes = unsafe { std::slice::from_raw_parts(attr.name.as_ptr().cast(), attr.name.len()) };
-  CStr::from_bytes_until_nul(bytes)
-    .map(CStr::to_bytes)
-    .map_err(|e| e.to_string())
 }
 
 impl Handle {
@@ -195,11 +192,11 @@ impl Handle {
     ports.attributes.insert(0, query_ports()?);
     for index in 0..count as usize {
       let attr = &ports.attributes[0][index];
-      let key = name(attr)?;
+      let key = tensor_name(attr)?;
       if attr.aligned_size == 0
         || ports.attributes[0][..index]
           .iter()
-          .any(|a| name(a).ok() == Some(key))
+          .any(|a| tensor_name(a).ok() == Some(key))
       {
         return Err("Invalid or duplicate port".into());
       }
@@ -208,7 +205,7 @@ impl Handle {
         size = size.max(reserve);
       }
       if let Some(other) = ports.attributes.get(1).map(|list| &list[index]) {
-        if key != name(other)?
+        if key != tensor_name(other)?
           || attr.core_id != other.core_id
           || attr.dtype != other.dtype
           || other.aligned_size == 0
@@ -293,7 +290,7 @@ impl Handle {
     let attrs = &ports.attributes[self.shape.get().unwrap_or(0)];
     let index = attrs
       .iter()
-      .position(|attr| name(attr).ok() == Some(key.as_bytes()))
+      .position(|attr| tensor_name(attr).ok() == Some(key.as_bytes()))
       .ok_or_else(|| format!("Missing graph port {key}"))?;
     Ok(Binding {
       index,

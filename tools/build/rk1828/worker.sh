@@ -29,12 +29,26 @@ mkdir "$result"
 cd "$work/source"
 echo "fpga03 $(rustc -V) target=$target jobs=$CARGO_BUILD_JOBS" >&2
 start=$SECONDS
-[[ $kind == cli ]] || exit 2
-flags=()
-if [[ $profile == release ]]; then flags+=(--release); fi
-cargo build --offline --locked -p specferry --bin specferry --target "$target" \
-  --target-dir "$work/cargo" "${flags[@]}" --message-format=json-render-diagnostics \
-  > "$result/messages.jsonl"
-cp "$work/cargo/$target/$profile/specferry" "$result/"
+if [[ $kind == cli ]]; then
+  flags=()
+  if [[ $profile == release ]]; then flags+=(--release); fi
+  cargo build --offline --locked -p specferry --bin specferry --target "$target" \
+    --target-dir "$work/cargo" "${flags[@]}" --message-format=json-render-diagnostics \
+    > "$result/messages.jsonl"
+  cp "$work/cargo/$target/$profile/specferry" "$result/"
+else
+  [[ $kind == rust ]] || exit 2
+  tree="$work/cmake/$kind/$profile"
+  cmake -S . -B "$tree" -G Ninja -DCMAKE_BUILD_TYPE="${profile^}" \
+    -DSPECFERRY_TARGET=rk1828 -DBUILD_TESTING=OFF -DSPECFERRY_CHECK_SDK=ON \
+    -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+    -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_COMPILER_TARGET=aarch64-linux-gnu \
+    -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+    -DCMAKE_SYSROOT="$sdk/sysroot" -DRKNN3_INCLUDE_DIR="$sdk/include" \
+    -DRKNN3_LIBRARY="$sdk/librknn3_api.so" -DSPECFERRY_RUST_TARGET="$target"
+  cmake --build "$tree" --target specferry_rk1828_runtime
+  mapfile -t runners < cmake/devices/rk1828/runners.txt
+  for binary in "${runners[@]}"; do cp "$tree/bin/$binary" "$result/"; done
+fi
 echo "fpga03 build_seconds=$((SECONDS-start))"
 tar -C "$result" -cf - . >&3

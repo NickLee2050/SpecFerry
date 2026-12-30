@@ -6,13 +6,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-/// PCIe addresses in the order used by four-card text package manifests.
-pub const FOUR_CARD_ORDER: [&str; 4] = [
-  "0000:01:00.0",
-  "0001:11:00.0",
-  "0002:21:00.0",
-  "0003:31:00.0",
-];
+#[path = "card_order.rs"]
+mod card_order;
+pub use card_order::FOUR_CARD_ORDER;
 
 pub fn asset(root: &Path, name: &str) -> Result<PathBuf> {
   let path = Path::new(name);

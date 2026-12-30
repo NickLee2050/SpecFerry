@@ -21,120 +21,65 @@ int main() {
   cmake_pop_check_state()
 endif()
 
-add_library(rk1828_graph framework/devices/rk1828/graph/graph.cpp)
-target_compile_features(rk1828_graph PUBLIC cxx_std_17)
-target_include_directories(rk1828_graph PUBLIC framework)
-target_include_directories(rk1828_graph SYSTEM PUBLIC ${RKNN3_INCLUDE_DIR})
-target_link_libraries(rk1828_graph PUBLIC ${RKNN3_LIBRARY})
-target_compile_options(rk1828_graph PRIVATE -Wall -Wextra -Wpedantic)
-
-add_executable(specferry_rk1828_qwen_generate framework/cli/rk1828_qwen_generate.cpp
-               framework/models/qwen3_5/rk1828/generate.cpp)
-target_link_libraries(specferry_rk1828_qwen_generate PRIVATE rk1828_graph specferry_generation)
-target_compile_options(specferry_rk1828_qwen_generate PRIVATE -Wall -Wextra -Wpedantic)
-set_target_properties(specferry_rk1828_qwen_generate PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
-
-option(SPECFERRY_BUILD_RK1828_RUST "Build the Rust RK1828 runners" OFF)
-option(SPECFERRY_NATIVE_RKNN3 "Use direct Rust RKNN3 graphs and sessions" OFF)
-if(SPECFERRY_NATIVE_RKNN3)
-  set(SPECFERRY_BUILD_RK1828_RUST ON)
-  find_program(SPECFERRY_BINDGEN bindgen HINTS ENV BINDGEN_DIR REQUIRED)
-  set(rk1828_features --features native-sdk,native-delta)
-else()
-  add_library(rk1828_session framework/devices/rk1828/session/session.cpp)
-  target_link_libraries(rk1828_session PUBLIC rk1828_graph specferry_generation)
-  target_compile_options(rk1828_session PRIVATE -Wall -Wextra -Wpedantic)
-
-  foreach(adapter IN ITEMS qwen gemma qwen_segmented)
-    set(session_cli specferry_rk1828_${adapter}_session)
-    add_executable(${session_cli} framework/cli/rk1828_${adapter}_session.cpp)
-    target_link_libraries(${session_cli} PRIVATE rk1828_session)
-    target_compile_options(${session_cli} PRIVATE -Wall -Wextra -Wpedantic)
-    set_target_properties(${session_cli} PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
-  endforeach()
-  target_sources(specferry_rk1828_gemma_session PRIVATE framework/models/gemma4/rk1828/session.cpp)
-endif()
-
-add_library(rk1828_qwen_mixed
-            framework/models/qwen3_5/rk1828/mixed/deployment.cpp
-            framework/models/qwen3_5/rk1828/mixed/graphs.cpp
-            framework/models/qwen3_5/rk1828/mixed/plan.cpp
-            framework/models/qwen3_5/rk1828/mixed/runtime.cpp)
-target_link_libraries(rk1828_qwen_mixed PUBLIC rk1828_graph specferry_generation Threads::Threads)
-target_compile_options(rk1828_qwen_mixed PRIVATE -Wall -Wextra -Wpedantic)
-
-add_executable(specferry_rk1828_qwen_mixed framework/cli/rk1828_qwen_mixed.cpp)
-target_link_libraries(specferry_rk1828_qwen_mixed PRIVATE rk1828_qwen_mixed)
-target_compile_options(specferry_rk1828_qwen_mixed PRIVATE -Wall -Wextra -Wpedantic)
-set_target_properties(specferry_rk1828_qwen_mixed PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
-
-add_library(rk1828_qwen4_delta framework/models/qwen4/rk1828/delta_m1.cpp)
-target_link_libraries(rk1828_qwen4_delta PRIVATE Threads::Threads)
-target_compile_features(rk1828_qwen4_delta PUBLIC cxx_std_17)
-target_include_directories(rk1828_qwen4_delta PUBLIC framework)
-target_compile_options(rk1828_qwen4_delta PRIVATE -Wall -Wextra -Wpedantic)
-
-add_executable(specferry_rk1828_qwen4_state tools/validate/rk1828/qwen4_state.cpp)
-target_link_libraries(specferry_rk1828_qwen4_state PRIVATE rk1828_graph)
-target_compile_options(specferry_rk1828_qwen4_state PRIVATE -Wall -Wextra -Wpedantic)
-set_target_properties(specferry_rk1828_qwen4_state PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
-
-if(SPECFERRY_BUILD_RK1828_RUST)
-  find_program(SPECFERRY_CARGO cargo REQUIRED)
-  find_program(SPECFERRY_RUSTC rustc REQUIRED)
-  set_target_properties(rk1828_graph rk1828_qwen4_delta PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  if(NOT SPECFERRY_NATIVE_RKNN3)
-    add_library(specferry_rk1828_bridge SHARED
-               framework/models/qwen4/rk1828/delta_m1_c_api.cpp)
-    target_sources(specferry_rk1828_bridge PRIVATE framework/devices/rk1828/graph/graph_c_api.cpp)
-    target_link_libraries(specferry_rk1828_bridge PRIVATE rk1828_graph rk1828_qwen4_delta)
-    target_compile_options(specferry_rk1828_bridge PRIVATE -Wall -Wextra -Wpedantic)
-    set_target_properties(specferry_rk1828_bridge PROPERTIES
-                          LIBRARY_OUTPUT_DIRECTORY "${SPECFERRY_RUNTIME_DIR}")
-    set(bridge_target specferry_rk1828_bridge)
+if(SPECFERRY_RK1828_SDK_ONLY)
+  if(NOT SPECFERRY_CHECK_SDK)
+    message(FATAL_ERROR "SDK-only configuration requires SPECFERRY_CHECK_SDK")
   endif()
-
-  set(rk1828_rust_manifest "${CMAKE_SOURCE_DIR}/framework/devices/rk1828/Cargo.toml")
-  set(rk1828_cargo_target "${CMAKE_BINARY_DIR}/cargo")
-  function(specferry_rk1828_runner runner)
-    add_custom_target(${runner} ${ARGN}
-      COMMAND "${CMAKE_COMMAND}" -E env
-              "RUSTC=${SPECFERRY_RUSTC}"
-              "BINDGEN=${SPECFERRY_BINDGEN}" "RKNN3_INCLUDE_DIR=${RKNN3_INCLUDE_DIR}"
-              "RKNN3_LIBRARY=${RKNN3_LIBRARY}"
-              "SPECFERRY_RK1828_BRIDGE_DIR=${SPECFERRY_RUNTIME_DIR}"
-              "${SPECFERRY_CARGO}" build --offline --locked ${SPECFERRY_CARGO_FLAGS}
-              --bin "${runner}"
-              ${rk1828_features}
-              --manifest-path "${rk1828_rust_manifest}" --target-dir "${rk1828_cargo_target}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPECFERRY_RUNTIME_DIR}"
-      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-              "${rk1828_cargo_target}/${SPECFERRY_CARGO_MODE}/${runner}" "${SPECFERRY_RUNTIME_DIR}"
-      BYPRODUCTS "${SPECFERRY_RUNTIME_DIR}/${runner}"
-      DEPENDS ${bridge_target}
-      USES_TERMINAL VERBATIM)
-  endfunction()
-
-  if(SPECFERRY_NATIVE_RKNN3)
-    foreach(adapter IN ITEMS qwen gemma qwen_segmented)
-      specferry_rk1828_runner(specferry_rk1828_${adapter}_session ALL)
-    endforeach()
-  endif()
-  # Keep the aggregate target for full diagnostic builds. Normal builds need only generation.
-  specferry_rk1828_runner(specferry_rk1828_qwen4_generate ALL)
-  specferry_rk1828_runner(specferry_rk1828_length_report)
-  specferry_rk1828_runner(specferry_rk1828_dense_generate)
-  specferry_rk1828_runner(specferry_rk1828_gemma_generate)
-  set(rk1828_probes specferry_rk1828_projection specferry_rk1828_pipeline
-      specferry_rk1828_attention specferry_rk1828_delta specferry_rk1828_output)
-  foreach(runner IN LISTS rk1828_probes)
-    specferry_rk1828_runner(${runner})
-  endforeach()
-  add_custom_target(specferry_rk1828_rust DEPENDS specferry_rk1828_qwen4_generate
-                    specferry_rk1828_length_report specferry_rk1828_dense_generate
-                    specferry_rk1828_gemma_generate ${rk1828_probes})
+  return()
 endif()
+find_program(SPECFERRY_BINDGEN bindgen HINTS ENV BINDGEN_DIR REQUIRED)
+find_program(SPECFERRY_CARGO cargo REQUIRED)
+find_program(SPECFERRY_RUSTC rustc REQUIRED)
+
+# Build a group in a single Cargo process. Keep individual targets available
+# for incremental experiments without publishing unrelated executables.
+function(specferry_rk1828_runner target package)
+  if(ARGN)
+    set(binaries ${ARGN})
+    set(default_build ALL)
+  else()
+    set(binaries ${target})
+    set(products BYPRODUCTS "${SPECFERRY_RUNTIME_DIR}/${target}")
+  endif()
+  set(cargo_target "${CMAKE_BINARY_DIR}/cargo")
+  set(cargo_output "${cargo_target}")
+  if(SPECFERRY_RUST_TARGET)
+    set(cargo_output "${cargo_target}/${SPECFERRY_RUST_TARGET}")
+    set(target_args --target "${SPECFERRY_RUST_TARGET}")
+  endif()
+  foreach(runner IN LISTS binaries)
+    list(APPEND bins --bin "${runner}")
+    list(APPEND sources "${cargo_output}/${SPECFERRY_CARGO_MODE}/${runner}")
+  endforeach()
+  if(package STREQUAL "specferry-rk1828")
+    set(sdk_env "BINDGEN=${SPECFERRY_BINDGEN}" "RKNN3_INCLUDE_DIR=${RKNN3_INCLUDE_DIR}"
+        "RKNN3_LIBRARY=${RKNN3_LIBRARY}")
+  endif()
+  add_custom_target(${target} ${default_build}
+    COMMAND "${CMAKE_COMMAND}" -E env "RUSTC=${SPECFERRY_RUSTC}" ${sdk_env}
+            "${SPECFERRY_CARGO}" build --offline --locked ${SPECFERRY_CARGO_FLAGS}
+            --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml" --target-dir "${cargo_target}"
+            -p "${package}" ${target_args} ${bins}
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPECFERRY_RUNTIME_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${sources} "${SPECFERRY_RUNTIME_DIR}"
+    ${products}
+    USES_TERMINAL VERBATIM)
+endfunction()
+
+set(runner_list "${CMAKE_CURRENT_LIST_DIR}/runners.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${runner_list}")
+file(STRINGS "${runner_list}" runtime_runners)
+specferry_rk1828_runner(specferry_rk1828_runtime specferry-rk1828 ${runtime_runners})
+
+set(probes specferry_rk1828_projection specferry_rk1828_pipeline
+           specferry_rk1828_attention specferry_rk1828_delta specferry_rk1828_output)
+foreach(runner IN ITEMS ${runtime_runners} specferry_rk1828_gemma_generate ${probes})
+  specferry_rk1828_runner(${runner} specferry-rk1828)
+endforeach()
+foreach(runner IN ITEMS specferry_rk1828_length_report specferry_rk1828_qwen4_state
+                        specferry_rk1828_qwen4_kv_handoff specferry_rk1828_dense_reference)
+  specferry_rk1828_runner(${runner} specferry-inference)
+endforeach()
+add_custom_target(specferry_rk1828_rust DEPENDS specferry_rk1828_qwen4_generate
+                  specferry_rk1828_length_report specferry_rk1828_dense_generate
+                  specferry_rk1828_gemma_generate ${probes})
