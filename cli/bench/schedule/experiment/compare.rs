@@ -1,4 +1,4 @@
-//! Read the same raw outputs for historical controls and new scheduled runs.
+//! Read archived historical controls and scheduled runs.
 use super::super::{results, Launch, Request};
 use super::{Arm, ARMS};
 use crate::common::Report;

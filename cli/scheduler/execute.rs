@@ -246,30 +246,22 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
       Executor::Build => {
         let _build =
           storage::lock(&root.join(store::DIR).join("build.lock"), true).map_err(error)?;
-        let mode = t.local_build_mode();
-        let mut report = crate::build::program(
+        crate::build::program(
           root,
           &t.name,
           &t.adapter,
           s.implementation.as_deref(),
-          mode,
+          t.local_build_mode(),
+          s.compile_host.as_deref() == Some(crate::remote::HOST),
           false,
-        )?;
-        if t.name == "cli" && report.errors.is_empty() {
-          // A later build can replace the checkout binary before the consumer starts.
-          let dest = cli_snapshot(root, job);
-          output_dir(root, Path::new(".cache/build/workflow")).map_err(error)?;
-          fs::create_dir(dest.parent().unwrap()).map_err(error)?;
-          fs::copy(mode.cli_path(root), &dest).map_err(error)?;
-          report.summary["executable"] = json!(dest);
-        }
-        Ok(report)
+        )
       }
       Executor::Remote {
         script,
         memory,
         scratch,
         package,
+        ..
       } => {
         let path = dir.join("export.sh");
         let attempt = dir
@@ -338,16 +330,10 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
       }
       Executor::NativeGemm => native_gemm(),
       Executor::CliVersion => {
-        let exe = if let Some(parent) = &t.origin {
-          let state = store::read(root)?;
-          let build = state.find(parent)?;
-          if build.state != "done" || !matches!(build.task.executor, Executor::Build) {
-            return Err("Expected a completed local CLI build".into());
-          }
-          cli_snapshot(root, build)
-        } else {
-          std::env::current_exe().map_err(error)?
-        };
+        if t.origin.is_some() {
+          return Err("Program startup measurement requires the current executable".into());
+        }
+        let exe = std::env::current_exe().map_err(error)?;
         let start = Instant::now();
         let out = Command::new(&exe)
           .arg("--version")
@@ -410,13 +396,6 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
     return ("safety-stop", e.to_string());
   }
   (status, result)
-}
-
-fn cli_snapshot(root: &Path, job: &Job) -> std::path::PathBuf {
-  root
-    .join(".cache/build/workflow")
-    .join(format!("{}-{}", job.id, job.attempts.len()))
-    .join("specferry")
 }
 
 fn stage(root: &Path, consumer: &Job, path: &Path) -> Query<()> {

@@ -1,5 +1,7 @@
 //! Offline packaging only. Verification here does not admit a device run.
+mod graphs;
 mod manifest;
+pub(crate) mod rk1828;
 mod session;
 pub(crate) use manifest::transfer_identity;
 
@@ -14,6 +16,26 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Package {
+  /// Export or transform RK1828 ONNX and plan offline reference checks from JSON on stdin.
+  #[command(name = "rk1828")]
+  Rk1828,
+  /// Package the Qwen4 embeddings together with the supplied rotary tables.
+  #[command(name = "pack-qwen4-inputs")]
+  Qwen4Inputs(graphs::Qwen4Inputs),
+  /// Package local RK1828 single-core Qwen3.5 or Gemma4 graphs for four-card M1.
+  PackGraphs(graphs::PackGraphs),
+  /// Package a Gemma4-E4B graph bank, optionally checking a paired M1/M128 plan.
+  #[command(name = "pack-e4b-bank")]
+  PackE4bBank(graphs::PackE4bBank),
+  /// Package Gemma4-12B M64/M128 graphs or M128/M1 shape pairs.
+  #[command(name = "pack-12b-bank")]
+  PackUnifiedBank(graphs::PackUnifiedBank),
+  /// Assemble a local four-card Qwen4-9B-A3B C128 general-graph package.
+  #[command(name = "pack-qwen4")]
+  PackQwen4(graphs::PackQwen4),
+  /// Write a compact Qwen4 context patch with the complete destination manifest.
+  #[command(name = "patch-qwen4")]
+  PatchQwen4(graphs::PatchQwen4),
   /// Package a local C2048 M128 Gemma4-E4B or segmented Qwen3.5-9B Session.
   PackSession {
     /// Directory containing the matching exported embedding tables.
@@ -72,8 +94,15 @@ pub fn stage(source: &Path, output: &Path) -> Result<Report> {
 }
 
 impl Package {
-  pub fn run(&self) -> Result<Report> {
+  pub fn run(&self, root: &Path) -> Result<Report> {
     let (path, count) = match self {
+      Self::Rk1828 => return rk1828::run(root),
+      Self::Qwen4Inputs(args) => return args.run(),
+      Self::PackGraphs(args) => return args.run(),
+      Self::PackE4bBank(args) => return args.run(),
+      Self::PackUnifiedBank(args) => return args.run(),
+      Self::PackQwen4(args) => return args.run(),
+      Self::PatchQwen4(args) => return args.run(),
       Self::PackSession {
         tables,
         model,

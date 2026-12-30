@@ -6,7 +6,10 @@ use crate::{
   bench::metrics::{estimate_cap, Observation},
   common::Query,
   experiments::provenance,
-  workflow::{error, identifier, requests::Dialogue},
+  workflow::{
+    error, identifier,
+    requests::{Dialogue, TextTokenizer},
+  },
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +31,8 @@ pub(super) struct Plan {
   #[serde(default)]
   released: Vec<PathBuf>,
   tokenizer: Option<PathBuf>,
+  #[serde(skip)]
+  codec: Option<Box<TextTokenizer>>,
   requests: Vec<Slot>,
   #[serde(skip)]
   m64_pipeline: bool,
@@ -156,9 +161,12 @@ impl Plan {
           if !conversations.insert(r.conversation.clone()) || r.history != "reset" {
             return Err("Start each new conversation once with reset".into());
           }
-          let script = Dialogue::from_plan(path, root)?;
-          let prompt = script.prompt(tok, &[])?;
-          declared = script.preview(tok)?;
+          let script = Dialogue::read(path)?;
+          if p.codec.is_none() {
+            p.codec = Some(Box::new(TextTokenizer::load(tok)?));
+          }
+          let (prompt, costs) = script.preview(p.codec.as_deref().unwrap())?;
+          declared = costs;
           prior_caps = 0;
           p.scripts.insert(r.conversation.clone(), script);
           last = Some((r.conversation.clone(), path.clone(), r.turn, prompt));

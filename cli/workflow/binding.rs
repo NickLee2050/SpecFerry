@@ -144,15 +144,13 @@ impl Task {
       db.check("workloads", load, &self.target)?;
     }
     if self.action == "compile" {
-      if s.compile_host.as_deref() == Some("local") {
-        if self.kind != "programs"
-          || !matches!(self.name.as_str(), "runtime" | "cli")
-          || r.script.is_some()
-        {
-          return Err("Local builds require program runtime or cli".into());
-        }
-        if self.name == "cli" && adapter != "host" {
-          return Err("CLI build requires native".into());
+      let cross = s.compile_host.as_deref() == Some(crate::remote::HOST)
+        && adapter == "rk1828"
+        && self.kind == "programs"
+        && self.name == "runtime";
+      if cross || s.compile_host.as_deref() == Some("local") {
+        if self.kind != "programs" || self.name != "runtime" || r.script.is_some() {
+          return Err("Runtime builds require program runtime without a script".into());
         }
         if !s.cores.is_empty()
           || !s.tokens_per_pass.is_empty()
@@ -168,6 +166,7 @@ impl Task {
           adapter,
           s.implementation.as_deref(),
           mode,
+          cross,
           true,
         )?;
         if !check.warnings.is_empty() {
@@ -188,6 +187,7 @@ impl Task {
       {
         return Ok(Executor::Remote {
           script: include_str!("compiler-smoke.sh").into(),
+          export: None,
           memory: 64,
           scratch: 4,
           package: 1,
@@ -195,14 +195,6 @@ impl Task {
       }
       if adapter != "rk1828" || self.kind == "programs" {
         return Err("No registered exporter for this target".into());
-      }
-      let file = r
-        .script
-        .as_ref()
-        .ok_or("Supply a trusted export script and space estimates")?;
-      let script = std::fs::read_to_string(file).map_err(error)?;
-      if script.trim().is_empty() {
-        return Err("Empty exporter".into());
       }
       let local = crate::config::settings(root)?;
       let worker = local
@@ -215,6 +207,61 @@ impl Task {
           .filter(|p| Path::new(p).is_absolute())
           .ok_or_else(|| format!("Missing export.{key}"))?;
         shlex::try_quote(v).map(|s| s.into_owned()).map_err(error)
+      };
+      let mut export = None;
+      let script = if let Some(path) = &r.export_request {
+        if *s
+          != (Settings {
+            targets: s.targets.clone(),
+            compile_host: s.compile_host.clone(),
+            ..Default::default()
+          })
+        {
+          return Err("Specify all export options in --export-request only".into());
+        }
+        let tasks = crate::deploy::rk1828::remote_request(path, &self.name).map_err(error)?;
+        export = Some(tasks.clone());
+        let optional = |key: &str| {
+          if worker.get(key).is_some() {
+            get(key)
+          } else {
+            Ok("''".to_string())
+          }
+        };
+        let compiler_path = optional("compiler_bin")?;
+        format!(
+          r#"workspace={}
+compiler_path={compiler_path}
+if [[ -n "$compiler_path" ]]; then export PATH="$compiler_path:$PATH"; fi
+export SPECFERRY_QWEN4_SOURCE={}
+export SPECFERRY_EXPORT_PYTHON={} SPECFERRY_EXPORT_TOOLKIT={} SPECFERRY_EXPORT_DEPS={}
+export PATH="$(dirname "$SPECFERRY_EXPORT_PYTHON"):$PATH"
+mkdir package
+"$workspace/build/specferry" --location "$workspace" manage artifacts rk1828 --json <<'SF_TASKS'
+{tasks}
+SF_TASKS
+(
+  cd package
+  find . -type f -print0 | sort -z | xargs -0 -r sha256sum > ../inventory
+  test -s ../inventory
+  mv -T ../inventory SHA256SUMS
+)"#,
+          get("workspace")?,
+          optional("qwen4_source")?,
+          get("interpreter")?,
+          get("toolkit")?,
+          optional("dependencies")?
+        )
+      } else {
+        let file = r
+          .script
+          .as_ref()
+          .ok_or("Supply an export request or trusted script and budgets")?;
+        let script = std::fs::read_to_string(file).map_err(error)?;
+        if script.trim().is_empty() {
+          return Err("Empty exporter".into());
+        }
+        script
       };
       let conf = shlex::try_quote(&json!({"name":self.name,"settings":s}).to_string())
         .map_err(error)?
@@ -231,6 +278,7 @@ impl Task {
       );
       return Ok(Executor::Remote {
         script,
+        export,
         scratch: r.scratch_mib.unwrap().get(),
         memory: r.memory_mib.unwrap().get(),
         package: r.package_mib.unwrap().get(),
@@ -251,7 +299,7 @@ impl Task {
       }
       return match (self.kind.as_str(), self.name.as_str()) {
         ("operators", "gemm") => Ok(Executor::NativeGemm),
-        ("programs", "cli") => Ok(Executor::CliVersion),
+        ("programs", "cli") if self.origin.is_none() => Ok(Executor::CliVersion),
         _ => Err("No native benchmark adapter".into()),
       };
     }

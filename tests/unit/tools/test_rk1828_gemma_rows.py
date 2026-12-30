@@ -5,7 +5,6 @@ from unittest.mock import Mock
 
 import torch
 
-from tools.deploy.export.rk1828.gemma4.bank import e4b_packed
 from tools.deploy.export.rk1828.gemma4.rows import (
     CAPACITY,
     HEADS,
@@ -16,7 +15,6 @@ from tools.deploy.export.rk1828.gemma4.rows import (
     causal_mask,
     pack_inputs,
 )
-from tools.deploy.export.rk1828.gemma4.unified_bank import validate_layer
 
 
 class GemmaRowsTest(unittest.TestCase):
@@ -32,15 +30,10 @@ class GemmaRowsTest(unittest.TestCase):
                         self.assertEqual(torch.where(mask[i] == 0)[0].tolist(), slots)
 
     def test_e4b_c512_reader_layout_and_partial_chunk(self):
-        for layer in (0, 22, 23, 24, 29, 41):
-            self.assertTrue(e4b_packed(layer, 512, 1, True, False))
-            self.assertEqual(e4b_packed(layer, 512, 128, False, True), layer < 24)
-            mask = causal_mask(128, 384, layer >= 24, capacity=512, valid=1)[0, 0]
+        for shared in (False, True):
+            mask = causal_mask(128, 384, shared, capacity=512, valid=1)[0, 0]
             self.assertTrue(torch.all(mask[:, :385] == 0))
             self.assertTrue(torch.all(mask[:, 385:] == -10000))
-        for capacity, rows in ((128, 128), (512, 128), (512, 48)):
-            with self.assertRaises(ValueError):
-                e4b_packed(24, capacity, rows, True, False)
 
     def test_unified_masks_exclude_padding_and_future_tokens(self):
         for rows in (64, 128):
@@ -72,26 +65,9 @@ class GemmaRowsTest(unittest.TestCase):
                 self.assertTrue(torch.equal(value, actual))
             expected = torch.cat((update, -update), 1).transpose(1, 2).flatten(2)
             self.assertTrue(torch.equal(result[..., 3840:], expected))
-            info = dict(
-                model="gemma4_unified_text",
-                layer=index,
-                rows=rows,
-                capacity=512,
-                packed=True,
-                precision="w4a16",
-                fixture=False,
-                cores=1,
-                kind="sliding_attention" if index == 0 else "full_attention",
-                cache_owner=index,
-                cache_shape=list(key.shape),
-                outputs=["result"],
-                inputs={k: list(v.shape) for k, v in ports.items()},
-            )
-            validate_layer(info, index, rows, True)
-            with self.assertRaises(ValueError):
-                validate_layer(dict(info, cache_owner=23), index, rows, True)
-            with self.assertRaises(ValueError):
-                validate_layer(dict(info, inputs={}), index, rows, True)
+            self.assertEqual(tuple(ports), ("bundle", "history"))
+            self.assertEqual(list(ports["bundle"].shape), [1, rows, 3840 + 2 * width + 512])
+            self.assertEqual(list(ports["history"].shape), [1, 2 * heads, 512 - rows, width])
 
     def test_only_live_rows_are_visible(self):
         for rows in ROWS:

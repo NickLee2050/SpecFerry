@@ -116,6 +116,16 @@ fn invocation(root: &Path, cmd: &[String]) -> Value {
     ("specferry_rk1828_gemma_generate" | "e4b_pair", _) => {
       ("specferry", "gemma4-e4b", Some("paired.tsv"))
     }
+    ("gemma", _)
+      if cmd.windows(2).any(|a| {
+        a[0] == "--history-policy"
+          && matches!(a[1].as_str(), "joint-compare" | "isolate" | "split-compare")
+      }) && arg(3).ends_with("/m128")
+        && mode.ends_with("/m1")
+        && arg(2) == "-" =>
+    {
+      ("specferry", "gemma4-e4b", Some("paired.tsv"))
+    }
     ("long_q4_generate" | "specferry_rk1828_qwen4_generate", _) => {
       ("specferry", "qwen4-9b-a3b", Some("package.tsv"))
     }

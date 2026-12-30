@@ -138,8 +138,6 @@ pub struct Schedule {
   attempt: usize,
   #[arg(skip)]
   expected_deployment: Option<String>,
-  #[arg(skip)]
-  parity: bool,
   #[arg(long, value_enum)]
   profile: Profile,
   #[arg(long, value_enum, default_value = "grouped")]
@@ -166,7 +164,6 @@ impl Schedule {
     Ok(Self {
       profile: Profile::from_str(profile, false)?,
       mode: Mode::from_str(mode, false)?,
-      parity: false,
       board_lock: None,
       attempt: 0,
       expected_deployment: None,
@@ -413,7 +410,7 @@ impl Schedule {
     let mut queue =
       execution::Queue::open(self, &jobs, &aliases, plan.as_ref()).map_err(|e| e.to_string())?;
     let mut dispatch = match (&queue, &self.output) {
-      (Some(_), Some(root)) if !self.parity => {
+      (Some(_), Some(root)) => {
         let items = jobs.iter().map(|j| (j.name.as_str(), j.arm));
         Some(order::Dispatch::open(root, items).map_err(|e| e.to_string())?)
       }

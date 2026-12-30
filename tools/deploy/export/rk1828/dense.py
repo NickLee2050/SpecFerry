@@ -1,11 +1,11 @@
-"""Static one-token decoder graphs for Qwen3.5-9B and Gemma4 text.
+"""Static one-token decoder graphs for Qwen3.5 and Gemma4 text.
 
-Use one process and a fresh directory per layer. Only offline tests may use
+Use a fresh directory per layer. Only offline tests may use
 a local layer fixture. A deployable conversion must use the verified checkpoint.
 """
 
-import argparse
 import json
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -23,6 +23,23 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 )
 
 from .common.compiler import compile_onnx, fp16_ports
+from .common.planner import plan
+
+
+@lru_cache(maxsize=8)
+def _profile(config):
+    # Replays can reopen a checkpoint for every fixture. Plan all layers together.
+    return plan("dense", operation="checkpoint", config=json.loads(config))
+
+
+@lru_cache(maxsize=16)
+def _graphs(**options):
+    return plan("dense", operation="graph", **options)
+
+
+def cache_owner(config, index):
+    """A Gemma reader uses the last producer of its attention type."""
+    return _profile(config.to_json_string(use_diff=False))["layers"][index]["owner"]
 
 
 class Checkpoint:
@@ -31,54 +48,11 @@ class Checkpoint:
     def __init__(self, root: Path, fixture: Path | None = None):
         self.config = AutoConfig.from_pretrained(root, local_files_only=True).get_text_config()
         self.config._attn_implementation = "eager"
-        cfg = self.config
-        self.unified = cfg.model_type == "gemma4_unified_text"
-        self.gemma = self.unified or cfg.model_type == "gemma4_text"
-        if self.unified:
-            if (
-                cfg.hidden_size,
-                cfg.num_hidden_layers,
-                cfg.hidden_size_per_layer_input,
-                cfg.num_kv_shared_layers,
-                cfg.enable_moe_block,
-                cfg.attention_k_eq_v,
-                cfg.intermediate_size,
-                cfg.num_attention_heads,
-            ) != (3840, 48, 0, 0, False, True, 15360, 16):
-                raise ValueError("Expected the Gemma4-12B unified text decoder")
-        elif self.gemma and cfg.enable_moe_block:
-            cfg._experts_implementation = "eager"
-            if (
-                cfg.hidden_size,
-                cfg.num_hidden_layers,
-                cfg.hidden_size_per_layer_input,
-                cfg.num_kv_shared_layers,
-                cfg.top_k_experts,
-                cfg.moe_intermediate_size,
-                cfg.hidden_activation,
-            ) != (2816, 30, 0, 0, 8, 704, "gelu_pytorch_tanh") or cfg.num_experts != 64:
-                raise ValueError("Expected a 64-expert Gemma4 text decoder")
-        elif self.gemma:
-            if (
-                cfg.hidden_size,
-                cfg.num_hidden_layers,
-                cfg.hidden_size_per_layer_input,
-                cfg.num_kv_shared_layers,
-                cfg.enable_moe_block,
-            ) != (2560, 42, 256, 18, False):
-                raise ValueError("Expected the dense Gemma4 text decoder")
-        elif (
-            cfg.model_type,
-            cfg.hidden_size,
-            cfg.num_hidden_layers,
-            cfg.linear_num_key_heads,
-            cfg.linear_num_value_heads,
-            cfg.linear_key_head_dim,
-            cfg.linear_value_head_dim,
-            cfg.linear_conv_kernel_dim,
-            cfg.rms_norm_eps,
-        ) != ("qwen3_5_text", 4096, 32, 16, 32, 128, 128, 4, 1e-6):
-            raise ValueError("Expected the Qwen3.5-9B text decoder")
+        self.profile = _profile(self.config.to_json_string(use_diff=False))
+        self.unified = self.profile["family"] == "unified"
+        self.gemma = self.profile["gemma"]
+        if self.profile["family"] == "moe":
+            self.config._experts_implementation = "eager"
         self.fixture = fixture
         self.paths = {}
         for path in [fixture] if fixture else sorted(root.glob("*.safetensors")):
@@ -87,6 +61,21 @@ class Checkpoint:
                     if key in self.paths:
                         raise ValueError(f"Duplicate checkpoint tensor {key}")
                     self.paths[key] = path
+
+    def graph(self, mode, index, rows, capacity, precision, **options):
+        graphs = _graphs(
+            family=self.profile["family"],
+            mode=mode,
+            rows=rows,
+            capacity=capacity,
+            precision=precision,
+            fixture=self.fixture is not None,
+            window=getattr(self.config, "sliding_window", None),
+            **options,
+        )
+        if not 0 <= index < len(graphs) or graphs[index] is None:
+            raise ValueError("Invalid layer for the selected dense graph")
+        return graphs[index]
 
     def table(self, name):
         key = f"model.language_model.{name}.weight"
@@ -112,6 +101,18 @@ class Checkpoint:
             cls = Gemma4UnifiedTextDecoderLayer
         with torch.device("meta"):
             module = cls(self.config, index)
+        spec = self.profile["layers"][index]
+        if hasattr(module, "linear_attn"):
+            if spec["kind"] != "linear_attention":
+                raise ValueError("Expected a dense attention layer")
+        else:
+            attention = module.self_attn
+            if (
+                spec["heads"] * attention.num_key_value_groups != self.config.num_attention_heads
+                or spec["width"] != attention.head_dim
+                or (spec["owner"] != index) != getattr(attention, "is_kv_shared_layer", False)
+            ):
+                raise ValueError(f"Unexpected decoder attention layout at layer {index}")
         weights = {key: self.tensor(f"layers.{index}.{key}") for key in module.state_dict()}
         module.load_state_dict(weights, strict=True, assign=True)
         return module.eval()
@@ -152,13 +153,31 @@ class PerLayerInputs(nn.Module):
 
 
 class DeltaProjection(nn.Module):
-    def __init__(self, layer):
+    """Keep the QKV, Z, A, B column order for every projection grouping."""
+
+    def __init__(self, layer, grouping="separate"):
         super().__init__()
         self.layer = layer
+        if grouping not in ("separate", "gates", "all"):
+            raise ValueError("Unknown projection grouping")
+        self.grouping = grouping
+        if grouping != "separate":
+            mixer = layer.linear_attn
+            parts = [mixer.in_proj_a, mixer.in_proj_b]
+            if grouping == "all":
+                parts = [mixer.in_proj_qkv, mixer.in_proj_z, *parts]
+            if any(part.bias is not None for part in parts):
+                raise ValueError("Packed projections require bias-free weights")
+            self.register_buffer("packed", torch.cat([part.weight.detach() for part in parts]))
 
     def forward(self, hidden):
         x = self.layer.input_layernorm(hidden)
         mixer = self.layer.linear_attn
+        if self.grouping == "all":
+            return nn.functional.linear(x, self.packed)
+        if self.grouping == "gates":
+            gates = nn.functional.linear(x, self.packed)
+            return torch.cat((mixer.in_proj_qkv(x), mixer.in_proj_z(x), gates), dim=-1)
         return torch.cat(
             (mixer.in_proj_qkv(x), mixer.in_proj_z(x), mixer.in_proj_a(x), mixer.in_proj_b(x)),
             dim=-1,
@@ -166,7 +185,7 @@ class DeltaProjection(nn.Module):
 
 
 def delta_weights(layer):
-    """Match specferry_qwen35_9b_delta_open, keeping the recurrence in FP32."""
+    """Keep convolution, gates and normalization parameters in FP32."""
     mixer = layer.linear_attn
     return (
         torch.cat(
@@ -193,25 +212,33 @@ class DeltaOutput(nn.Module):
 class AppendRow:
     """Transformers cache adapter. Only the new KV row crosses the output boundary."""
 
-    def __init__(self, key, value):
+    def __init__(self, key, value, repeat_current_kv=False):
         self.past = key, value
+        self.repeat_current_kv = repeat_current_kv
 
     def update(self, key, value, layer_idx):
         self.row = key, value
+        # The causal mask can place earlier rows of this block and the query's own
+        # row in distinct physical bands without repeating either projection.
+        copies = 2 if self.repeat_current_kv else 1
         return tuple(
-            torch.cat((past, new), dim=2) for past, new in zip(self.past, self.row, strict=True)
+            torch.cat((past,) + (new,) * copies, dim=2)
+            for past, new in zip(self.past, self.row, strict=True)
         )
 
 
 class AttentionStep(nn.Module):
-    def __init__(self, layer):
+    def __init__(self, layer, *, repeat_current_kv=False):
         super().__init__()
         self.layer = layer
         self.shared = getattr(layer.self_attn, "is_kv_shared_layer", False)
+        self.repeat_current_kv = repeat_current_kv
+        if self.shared and repeat_current_kv:
+            raise ValueError("Repeating current KV requires a KV producer")
 
     def forward(self, hidden, cos, sin, key, value, mask, ple=None):
         extra = {}
-        cache = AppendRow(key, value)
+        cache = AppendRow(key, value, self.repeat_current_kv)
         if ple is not None:
             extra["per_layer_input"] = ple
         if hasattr(self.layer.self_attn, "is_kv_shared_layer"):
@@ -228,14 +255,58 @@ class AttentionStep(nn.Module):
         return result, *cache.row
 
 
-def cache_owner(config, index):
-    """A shared Gemma layer reads the last non-sharing layer of its own attention type."""
-    first = config.num_hidden_layers - getattr(config, "num_kv_shared_layers", 0)
-    if index < first:
-        return index
-    return next(
-        i for i in reversed(range(first)) if config.layer_types[i] == config.layer_types[index]
+def export_delta(layer, hidden, graph, target, cores, precision):
+    delta_weights(layer).numpy().tofile(target / "delta.f32")
+    export_step(
+        target / "projection",
+        DeltaProjection(layer, graph["grouping"]),
+        dict(hidden=hidden),
+        graph["projection"],
+        cores,
+        precision,
     )
+    mixed = torch.zeros(*hidden.shape[:-1], layer.linear_attn.out_proj.in_features)
+    export_step(
+        target / "output",
+        DeltaOutput(layer),
+        dict(hidden=hidden, mixed=mixed),
+        graph["outputs"],
+        cores,
+        precision,
+    )
+
+
+def pack_experts(source, layer, grouped=False):
+    from .gemma4.moe import GroupedExperts, PackedExperts
+
+    packed = (GroupedExperts if grouped else PackedExperts)(layer.experts)
+    sample = source.tensor("embed_tokens.weight", [2, 106, 1000, 12000])
+    _, weights, selected = layer.router(sample)
+    values = layer.pre_feedforward_layernorm_2(sample)
+    reference = layer.experts(values, selected, weights)
+    actual = packed(values, selected, weights)
+    error = (actual - reference).norm() / reference.norm()
+    if not error < 1e-5:
+        raise ValueError(f"Packed expert mismatch: {error}")
+    layer.experts = packed
+    return error.item()
+
+
+def attention_inputs(source, index, graph, rows, mask):
+    cfg = source.config
+    cos, sin = source.rotary(index, torch.arange(rows).unsqueeze(0))
+    cache = torch.zeros(graph["cache"])
+    inputs = dict(
+        hidden=torch.zeros(1, rows, cfg.hidden_size),
+        cos=cos,
+        sin=sin,
+        key=cache,
+        value=cache.clone(),
+        mask=mask,
+    )
+    if source.gemma and cfg.hidden_size_per_layer_input:
+        inputs["ple"] = torch.zeros(1, rows, cfg.hidden_size_per_layer_input)
+    return inputs
 
 
 def export_step(directory, module, inputs, outputs, cores, precision):
@@ -255,7 +326,7 @@ def export_step(directory, module, inputs, outputs, cores, precision):
             model,
             directory,
             inputs=fp16_ports(tuple(inputs)),
-            outputs=fp16_ports(outputs),
+            outputs=fp16_ports(tuple(outputs)),
             cores=cores,
             precision=precision,
         )
@@ -264,8 +335,8 @@ def export_step(directory, module, inputs, outputs, cores, precision):
 @torch.no_grad()
 def export_layer(source, index, target, capacity, cores, precision):
     cfg = source.config
+    graph = source.graph("step", index, 1, capacity, precision)
     layer = source.layer(index)
-    hidden = torch.zeros(1, 1, cfg.hidden_size)
     target.mkdir()
     info = dict(
         model=cfg.model_type,
@@ -277,80 +348,20 @@ def export_layer(source, index, target, capacity, cores, precision):
         kind=cfg.layer_types[index],
     )
     if hasattr(layer, "linear_attn"):
-        delta_weights(layer).numpy().tofile(target / "delta.f32")
-        export_step(
-            target / "projection",
-            DeltaProjection(layer),
-            dict(hidden=hidden),
-            ("projection",),
-            cores,
-            precision,
-        )
-        export_step(
-            target / "output",
-            DeltaOutput(layer),
-            dict(hidden=hidden, mixed=torch.zeros(1, 1, layer.linear_attn.out_proj.in_features)),
-            ("result",),
-            cores,
-            precision,
-        )
+        export_delta(layer, torch.zeros(1, 1, cfg.hidden_size), graph, target, cores, precision)
     else:
-        if source.gemma and cfg.enable_moe_block:
-            from .gemma4.moe import PackedExperts
-
-            packed = PackedExperts(layer.experts)
-            sample = source.tensor("embed_tokens.weight", [2, 106, 1000, 12000])
-            _, weights, selected = layer.router(sample)
-            values = layer.pre_feedforward_layernorm_2(sample)
-            reference = layer.experts(values, selected, weights)
-            actual = packed(values, selected, weights)
-            error = (actual - reference).norm() / reference.norm()
-            if not error < 1e-5:
-                raise ValueError(f"Packed expert mismatch: {error}")
-            info.update(moe=True, num_experts=cfg.num_experts, expert_relative_l2=error.item())
-            layer.experts = packed
+        if source.profile["family"] == "moe":
+            error = pack_experts(source, layer)
+            info.update(moe=True, num_experts=cfg.num_experts, expert_relative_l2=error)
         step = AttentionStep(layer)
-        cos, sin = source.rotary(index, torch.zeros(1, 1, dtype=torch.long))
-        attn = layer.self_attn
-        owner = cache_owner(cfg, index)
-        heads = cfg.num_attention_heads // attn.num_key_value_groups
-        slots = capacity if step.shared else capacity - 1
-        cache = torch.zeros(1, heads, slots, attn.head_dim)
-        inputs = dict(
-            hidden=hidden,
-            cos=cos,
-            sin=sin,
-            key=cache,
-            value=cache.clone(),
-            mask=torch.zeros(1, 1, 1, capacity),
-        )
-        if source.gemma and cfg.hidden_size_per_layer_input:
-            inputs["ple"] = torch.zeros(1, 1, cfg.hidden_size_per_layer_input)
-        info.update(cache_owner=owner, cache_shape=list(cache.shape))
-        outputs = ("result",) if step.shared else ("result", "new_key", "new_value")
-        export_step(target / "attention", step, inputs, outputs, cores, precision)
-    (target / "layer.json").write_text(json.dumps(info, indent=2) + "\n")
+        inputs = attention_inputs(source, index, graph, 1, torch.zeros(1, 1, 1, capacity))
+        info.update(cache_owner=graph["owner"], cache_shape=graph["cache"])
+        export_step(target / "attention", step, inputs, graph["outputs"], cores, precision)
+    return info
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("layer", type=int)
-    parser.add_argument("output", type=Path)
-    parser.add_argument(
-        "--fixture", type=Path, help="Offline only, local layer keys without model.language_model"
+def execute(args):
+    source = Checkpoint(Path(args.checkpoint), Path(args.fixture) if args.fixture else None)
+    return export_layer(
+        source, args.layer, Path(args.output), args.capacity, args.cores, args.precision
     )
-    parser.add_argument("--capacity", type=int, choices=(128, 512, 1024, 2048), default=128)
-    parser.add_argument("--cores", type=int, choices=(1, 2, 4, 8), default=1)
-    parser.add_argument(
-        "--precision", choices=("w4a16", "w6a16", "w8a16"), help="Default exports ONNX only"
-    )
-    args = parser.parse_args()
-    source = Checkpoint(args.checkpoint, args.fixture)
-    if not 0 <= args.layer < source.config.num_hidden_layers:
-        parser.error("Layer index outside checkpoint")
-    export_layer(source, args.layer, args.output, args.capacity, args.cores, args.precision)
-
-
-if __name__ == "__main__":
-    main()

@@ -27,7 +27,7 @@ pub(super) fn parse(dir: &Path, key: &str, text: &str) -> Option<Query<Vec<Value
   None
 }
 
-fn fields<'a, const N: usize>(line: &'a str, names: [&str; N]) -> Query<[&'a str; N]> {
+pub(super) fn fields<'a, const N: usize>(line: &'a str, names: [&str; N]) -> Query<[&'a str; N]> {
   let mut words = line.split_whitespace();
   let mut result = [""; N];
   for (value, key) in result.iter_mut().zip(names) {
@@ -44,12 +44,50 @@ fn fields<'a, const N: usize>(line: &'a str, names: [&str; N]) -> Query<[&'a str
   Ok(result)
 }
 
-fn number(s: &str) -> Query<u64> {
+pub(super) fn number(s: &str) -> Query<u64> {
   s.parse::<u64>().map_err(error)
 }
 
 fn mean(values: &[u64]) -> f64 {
   values.iter().map(|&n| n as f64).sum::<f64>() / values.len() as f64
+}
+
+fn trace_line(line: &str) -> bool {
+  [
+    "stage_layer=",
+    "worker_layer=",
+    "history_stage",
+    "dispatch_layer=",
+  ]
+  .iter()
+  .any(|prefix| line.starts_with(prefix))
+}
+
+fn dispatch(line: &str, depth: u64, rows: u64) -> Query<Value> {
+  let keys = [
+    "dispatch_layer",
+    "position",
+    "ready_us",
+    "queued_us",
+    "first_us",
+    "last_us",
+    "mixed_us",
+    "submit_us",
+    "finish_us",
+  ];
+  let values = fields(line, keys)?
+    .into_iter()
+    .map(number)
+    .collect::<Query<Vec<_>>>()?;
+  if values[0] >= depth || values[1] >= rows || !values[2..].is_sorted() {
+    return Err("Invalid layer, block or timestamp order in CPU dispatch".into());
+  }
+  Ok(
+    keys
+      .into_iter()
+      .zip(values.into_iter().map(Value::from))
+      .collect(),
+  )
 }
 
 // A paired generation has no forced append row. IDs can validate the schedules
@@ -79,14 +117,11 @@ fn generated<'a>(header: &str, lines: impl Iterator<Item = &'a str>) -> Query<Ve
       return Err("Invalid paired generation request".into());
     }
     let mut traced = false;
-    while lines
-      .next_if(|s| {
-        s.starts_with("stage_layer=")
-          || s.starts_with("worker_layer=")
-          || s.starts_with("history_stage")
-      })
-      .is_some()
-    {
+    let mut dispatches = Vec::new();
+    while let Some(line) = lines.next_if(|s| trace_line(s)) {
+      if line.starts_with("dispatch_layer=") {
+        dispatches.push(dispatch(line, 32, n)?);
+      }
       traced = true;
     }
     let mut next = || lines.next().ok_or("Incomplete paired generation");
@@ -136,6 +171,10 @@ fn generated<'a>(header: &str, lines: impl Iterator<Item = &'a str>) -> Query<Ve
     } else {
       None
     };
+    // In a dispatch comparison each width has its own unpooled reference.
+    if arm == "m128-prefix" && seen.contains(&(index, "m64-shared")) {
+      reference.clear();
+    }
     let equal = if reference.is_empty() {
       reference.clone_from(&ids);
       None
@@ -150,7 +189,8 @@ fn generated<'a>(header: &str, lines: impl Iterator<Item = &'a str>) -> Query<Ve
       json!({"scope":"paired generation","arm":arm,"index":index,"depth":32,
       "input":input,"output":count,"ids":ids,"identical":equal,"stop_reason":stop,
       "setup_s":setup,"reset_and_validate_s":reset,"ttft_s":ttft,"wall_s":wall,
-      "post_first_tok_s":decode,"second_token_wait_s":second,"traced":traced}),
+      "post_first_tok_s":decode,"second_token_wait_s":second,"traced":traced,
+      "dispatches":dispatches}),
     );
   }
   Ok(out)
@@ -165,6 +205,8 @@ struct Audit {
   audit_s: Option<f64>,
   samples: Vec<u64>,
   first: Option<u64>,
+  dispatches: Vec<Value>,
+  trace_us: Option<u64>,
 }
 
 // Compare only the candidate named in the report. A reference is not its own validation.
@@ -251,8 +293,31 @@ fn stages<'a>(
   let mut references = BTreeMap::new();
   let mut index = 0;
   let mut active = None;
+  let mut last_arm = None;
+  let mut tracing = false;
   for line in lines {
-    if line.starts_with("request=") && active.is_none() {
+    if active.is_none() && (trace_line(line) || line.contains(" traced_prefill_us=")) {
+      let arm = last_arm.ok_or("Trace outside Prefill replay")?;
+      let a: &mut Audit = audits.get_mut(&(index, arm)).ok_or("Missing replay")?;
+      if a.samples.len() != 1 || a.trace_us.is_some() {
+        return Err("Expected one trace between ordinary Prefill samples".into());
+      }
+      if trace_line(line) {
+        tracing = true;
+        if line.starts_with("dispatch_layer=") {
+          a.dispatches.push(dispatch(line, depth, a.input)?);
+        }
+      } else {
+        let [input, schedule, us] = fields(line, ["prompt", "schedule", "traced_prefill_us"])?;
+        if !tracing || arm != schedule || number(input)? != a.input || number(us)? == 0 {
+          return Err("Invalid traced Prefill duration".into());
+        }
+        a.trace_us = Some(number(us)?);
+        tracing = false;
+      }
+    } else if tracing {
+      return Err("Incomplete CPU dispatch trace".into());
+    } else if line.starts_with("request=") && active.is_none() {
       let [id, arm, rows] = fields(line, ["request", "schedule", "rows"])?;
       identifier(arm)?;
       let id = number(id)?;
@@ -273,6 +338,7 @@ fn stages<'a>(
         },
       );
       active = Some(arm);
+      last_arm = Some(arm);
     } else if let Some(arm) = active {
       let audit = audits
         .get_mut(&(index, arm))
@@ -345,7 +411,9 @@ fn stages<'a>(
     String::new()
   };
   for ((index, arm), a) in audits {
-    if a.samples.is_empty()
+    if tracing
+      || a.samples.is_empty()
+      || (a.trace_us.is_some() && a.samples.len() != 2)
       || a.audit_s.is_none()
       || *counts.entry(index).or_insert(a.samples.len()) != a.samples.len()
     {
@@ -364,6 +432,7 @@ fn stages<'a>(
     let mut row = json!({"scope":"prefill replay","index":index,"arm":arm,"depth":depth,
       "setup_s":setup,"input":a.input,"audit_s":a.audit_s,"repeat":a.samples.len(),
       "prefill_s":mean(&a.samples)/1e6,"samples_us":a.samples,"sample_start":a.first,
+      "traced_prefill_us":a.trace_us,"dispatches":a.dispatches,
       "history_bytes":sum(&a.snapshots,"history_bytes")?,
       "history_us":sum(&a.snapshots,"history_us")?,
       "select_us":sum(&a.selections,"select_us")?,"selections":a.selections,
@@ -470,6 +539,21 @@ fn shapes(job: &str, text: &str) -> Query<Vec<Value>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn prefill_replay_separates_dispatch_trace_from_samples() {
+    let sample = "layers=4 prepare_s=1\nrequest=1 schedule=m64-shared rows=82\naudit_s=1\n\
+      prompt=81 schedule=m64-shared sample=1 prefill_us=1000\n\
+      dispatch_layer=2 position=0 ready_us=2 queued_us=3 first_us=4 last_us=5 mixed_us=6 \
+      submit_us=7 finish_us=10\nprompt=81 schedule=m64-shared traced_prefill_us=9000\n\
+      prompt=81 schedule=m64-shared sample=2 prefill_us=3000\n";
+    let parse = |s: &str| super::parse(Path::new("."), "job", s).unwrap();
+    let result = parse(sample).unwrap();
+    assert_eq!(result[0]["prefill_s"], 0.002);
+    assert_eq!(result[0]["traced_prefill_us"], 9000);
+    assert_eq!(result[0]["dispatches"][0]["first_us"], 4);
+    assert!(parse(&sample.replace("last_us=5", "last_us=8")).is_err());
+    assert!(parse(&sample.replace("traced_prefill_us", "prefill_us")).is_err());
+  }
   #[test]
   fn prefill_replay_retains_repeated_lengths_and_separates_audit() {
     let a = "request=1 schedule=test rows=82\n\

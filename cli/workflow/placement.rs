@@ -3,7 +3,12 @@ use super::error;
 use crate::common::{Query, Report};
 use serde::Deserialize;
 use serde_json::json;
-use std::{cmp::Reverse, collections::BTreeSet, fs, path::Path};
+use std::{
+  cmp::Reverse,
+  collections::{BTreeMap, BTreeSet},
+  fs,
+  path::Path,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,12 +77,11 @@ fn exchange(
   None
 }
 
-fn assign(
-  Request {
-    mut cards,
-    mut graphs,
-  }: Request,
-) -> Query<Report> {
+fn fit(
+  cards: &mut [Card],
+  graphs: &mut [Graph],
+  allow_exchange: bool,
+) -> Query<(Vec<Slot>, usize)> {
   if graphs.is_empty() || cards.is_empty() || cards.iter().any(|c| c.cores.is_empty()) {
     return Err("Expected graphs and nonempty card/core budgets in bytes".into());
   }
@@ -110,10 +114,10 @@ fn assign(
       .max_by_key(|(slot, headroom)| (*headroom, Reverse(*slot)))
       .map(|(slot, _)| slot)
       .or_else(|| {
-        if g.pin.is_some() {
+        if !allow_exchange || g.pin.is_some() {
           return None;
         }
-        let slot = exchange(&mut cards, &graphs[..index], &mut slots, g.bytes)?;
+        let slot = exchange(cards, &graphs[..index], &mut slots, g.bytes)?;
         exchanges += 1;
         Some(slot)
       })
@@ -127,6 +131,16 @@ fn assign(
     cards[card].cores[core] -= g.bytes;
     slots.push((card, core));
   }
+  Ok((slots, exchanges))
+}
+
+fn assign(
+  Request {
+    mut cards,
+    mut graphs,
+  }: Request,
+) -> Query<Report> {
+  let (slots, exchanges) = fit(&mut cards, &mut graphs, true)?;
   let mut report = Report::new(&["name", "card", "core", "bytes"]);
   for (g, (card, core)) in graphs.iter().zip(slots) {
     report
@@ -141,6 +155,66 @@ fn assign(
     "estimate":true,
   });
   Ok(report)
+}
+
+pub(crate) type Bindings = BTreeMap<String, (usize, usize)>;
+pub(crate) type Usage = [[u64; 8]; 4];
+pub(crate) const MIB: u64 = 1 << 20;
+
+/// The package format fixes a card per graph. Preserve input order for equal costs and
+/// never exchange bindings to make a failed legacy plan fit.
+pub(crate) fn grouped(
+  costs: &[Vec<(String, u64)>; 4],
+  fixed: Option<&Bindings>,
+  core_mib: u64,
+  card_mib: u64,
+) -> Query<(Bindings, Usage)> {
+  let mut placement = Bindings::new();
+  let mut usage = [[0; 8]; 4];
+  // Both limits are exclusive, including the reserved 768 MiB per card.
+  let limit = |mib: u64| mib.checked_mul(MIB).and_then(|n| n.checked_sub(1));
+  let core_limit = limit(core_mib).ok_or("Invalid core budget")?;
+  let card_limit = card_mib
+    .checked_sub(768)
+    .and_then(limit)
+    .ok_or("Invalid card budget")?;
+  for (card, items) in costs.iter().enumerate() {
+    let mut graphs = Vec::with_capacity(items.len());
+    for (name, bytes) in items {
+      let pin = if let Some(plan) = fixed {
+        let &(owner, core) = plan
+          .get(name)
+          .ok_or_else(|| format!("Missing binding: {name}"))?;
+        if owner != card || core >= 8 {
+          return Err(format!("Invalid placement for {name} on card {card}"));
+        }
+        Some((0, core))
+      } else {
+        None
+      };
+      graphs.push(Graph {
+        name: name.clone(),
+        bytes: *bytes,
+        pin,
+      });
+    }
+    let mut group = [Card {
+      bytes: card_limit,
+      cores: vec![core_limit; 8],
+    }];
+    let (slots, _) = fit(&mut group, &mut graphs, false)
+      .map_err(|e| format!("Card {card} plan exceeds budget or is invalid: {e}"))?;
+    for (g, (_, core)) in graphs.into_iter().zip(slots) {
+      usage[card][core] += g.bytes;
+      if placement.insert(g.name, (card, core)).is_some() {
+        return Err("Duplicate graph across card groups".into());
+      }
+    }
+  }
+  if fixed.is_some_and(|p| p.len() != placement.len()) {
+    return Err("Graph count differs from the placement".into());
+  }
+  Ok((placement, usage))
 }
 
 #[cfg(test)]

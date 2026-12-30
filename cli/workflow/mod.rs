@@ -4,7 +4,7 @@ mod binding;
 mod environment;
 pub(crate) mod history;
 mod manage;
-mod placement;
+pub(crate) mod placement;
 pub(crate) mod plan;
 pub(crate) mod registry;
 mod reports;

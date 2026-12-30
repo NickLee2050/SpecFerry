@@ -55,9 +55,8 @@ class RoutedFFN(nn.Module):
         return (residual + layer.post_feedforward_layernorm(mixed)) * layer.layer_scalar
 
 
-def export_ffn_pair(target, ffn, inputs, precision):
+def export_ffn_pair(target, ffn, inputs, precision, shapes):
     """Compile M1 and M128 against one FFN weight stream."""
-    shapes = [[[m, 2816], [m, 64]] for m in (1, 128)]
     if [list(x.shape) for x in inputs.values()] != shapes[1]:
         raise ValueError("Expected M128 residual and routing scales")
     target.mkdir()
@@ -88,20 +87,13 @@ def export(source, index, hidden, target, *, capacity=512, precision="w6a16", ff
     """Check against the original layer before compiling either part."""
     cfg = source.config
     rows = hidden.shape[1]
-    if (
-        not source.gemma
-        or not cfg.enable_moe_block
-        or not 0 <= index < 30
-        or hidden.shape != (1, rows, 2816)
-        or rows not in (16, 128)
-        or capacity != 512
-        or precision != "w6a16"
-    ):
-        raise ValueError("Expected Gemma4-14B-A4B W6 C512 M16 or M128")
+    graph = source.graph("routed", index, rows, capacity, precision)
+    if hidden.shape != (1, rows, cfg.hidden_size):
+        raise ValueError("Unexpected MoE hidden tensor")
     layer = source.layer(index)
-    heads = cfg.num_attention_heads // layer.self_attn.num_key_value_groups
+    heads = graph["cache"][1]
     cos, sin = source.rotary(index, torch.arange(rows).unsqueeze(0))
-    cache = hidden.new_zeros(1, heads, capacity - rows, layer.self_attn.head_dim)
+    cache = hidden.new_zeros(graph["cache"])
     mask = causal_mask(rows, 0, False, capacity)
     inputs = pack_inputs(hidden, cos, sin, cache, cache.clone(), mask)
     expected, key, value = AttentionStep(layer)(hidden, cos, sin, cache, cache.clone(), mask)
@@ -125,7 +117,11 @@ def export(source, index, hidden, target, *, capacity=512, precision="w6a16", ff
         torch.testing.assert_close(ffn(residual[:1], scales[:1]), actual[:1], atol=1e-4, rtol=1e-4)
         residual.half().numpy().tofile(target / "residual.f16")
         return export_ffn_pair(
-            target / "ffn", ffn, dict(residual=residual, scales=scales), precision
+            target / "ffn",
+            ffn,
+            dict(residual=residual, scales=scales),
+            precision,
+            graph["ffn_shapes"],
         )
     export_step(target / "attention", attention, inputs, ("residual", "scores", "kv"), 1, precision)
     inputs = dict(residual=residual, scales=scales)
@@ -135,16 +131,14 @@ def export(source, index, hidden, target, *, capacity=512, precision="w6a16", ff
 @torch.no_grad()
 def export_attention_pair(source, index, hidden, target, *, partner=1, channel_softmax=True):
     """Only the M1 partner supports generation. Other pairs probe the shared M128 path."""
-    if partner not in (1, 4, 8, 16, 32, 64):
-        raise ValueError("Unsupported M128 partner")
-    if not 0 <= index < 30 or not source.config.enable_moe_block or hidden.shape != (1, 129, 2816):
+    graph = source.graph("routed", index, 128, 512, "w6a16", partner=partner)
+    if hidden.shape != (1, 129, source.config.hidden_size):
         raise ValueError("Expected local or global Gemma4 routing probe")
     layer = source.layer(index)
-    heads = source.config.num_attention_heads // layer.self_attn.num_key_value_groups
-    width = layer.self_attn.head_dim
+    _, heads, _, width = graph["cache"]
     attention = AttentionScores(layer, width, heads, 512, channel_softmax=channel_softmax).eval()
     names = ("residual", "scores", "kv")
-    shapes = []
+    shapes = graph["shapes"]
     target.mkdir()
     history = hidden.new_zeros(1, 2 * heads, 511, width)
     for rows, pos in ((128, 0), (1, 128)):
@@ -154,7 +148,8 @@ def export_attention_pair(source, index, hidden, target, *, partner=1, channel_s
         mask = causal_mask(rows, pos, False, 512)
         ports = pack_inputs(x, cos, sin, k, v, mask)
         outputs = attention(**ports)
-        shapes.append([list(t.shape) for t in ports.values()])
+        if rows == 128 and [list(t.shape) for t in ports.values()] != shapes[1]:
+            raise ValueError("Unexpected routed attention input layout")
         ports["bundle"].half().numpy().tofile(target / f"bundle{rows}.f16")
         for name, value in zip(names, outputs, strict=True):
             value.float().numpy().tofile(target / f"{name}{rows}.f32")
@@ -178,8 +173,6 @@ def export_attention_pair(source, index, hidden, target, *, partner=1, channel_s
         opset_version=17,
         dynamo=False,
     )
-    shapes[1][0][1] = partner
-    shapes[1][1][2] = 512 - partner
     compile_onnx(
         model,
         target,
@@ -187,5 +180,5 @@ def export_attention_pair(source, index, hidden, target, *, partner=1, channel_s
         outputs=fp16_ports(names),
         cores=1,
         precision="w6a16",
-        dynamic_input=shapes[::-1],
+        dynamic_input=shapes,
     )

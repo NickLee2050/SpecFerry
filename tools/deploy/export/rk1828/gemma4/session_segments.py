@@ -1,6 +1,5 @@
 """Export one contiguous Gemma4-14B-A4B Session stage from the original checkpoint."""
 
-import argparse
 from pathlib import Path
 
 import onnx
@@ -9,6 +8,8 @@ from torch import nn
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm, Gemma4TextRotaryEmbedding
 
+from ..common.graph_io import edit_model
+from ..common.planner import plan
 from ..dense import Checkpoint
 from .moe import GroupedExperts
 
@@ -93,7 +94,9 @@ class Segment(nn.Module):
 
 
 @torch.no_grad()
-def export(root, index):
+def export(root, index, *, output, router_layout="baseline"):
+    if router_layout not in ("baseline", "split-k"):
+        raise ValueError(f"Unknown router layout: {router_layout}")
     source = Checkpoint(root)
     cfg = source.config
     if not cfg.enable_moe_block or cfg.sliding_window != 1024 or len(cfg.layer_types) != 30:
@@ -110,10 +113,12 @@ def export(root, index):
         args.append(torch.tensor([6], dtype=torch.int32))
     else:
         dynamic["output"] = {1: "sequence"}
+    output.mkdir()
+    path = output / "block.onnx"
     torch.onnx.export(
         model,
         tuple(args),
-        "block.onnx",
+        str(path),
         opset_version=19,
         input_names=names,
         output_names=["output"],
@@ -121,52 +126,32 @@ def export(root, index):
         dynamo=True,
         external_data=True,
     )
-    validate_export(index)
+    if router_layout == "split-k":
+        start, end = BOUNDARIES[index : index + 2]
+        graph = edit_model(path, "split-routers", start=start, end=end)
+        # Keep the large sidecar as exported. Only the small router weights are embedded.
+        path.write_bytes(graph.SerializeToString())
+        onnx.checker.check_model(str(path))
+    validate_export(index, path)
 
 
-def validate_export(index):
+def validate_export(index, path):
     """Check both fresh and cached ONNX graphs before RKNN conversion."""
     start, end = BOUNDARIES[index : index + 2]
-    names = ["input_embeds", "attention_mask", "position_ids", "attention_mask_1", "position_ids_1"]
-    if end == BOUNDARIES[-1]:
-        names.append("num_logits_to_keep")
-    graph = onnx.load("block.onnx", load_external_data=False).graph
-    if [i.name for i in graph.input] != names:
-        raise ValueError("Unexpected Session inputs")
-    producers = {}
-    positions = {"position_ids", "position_ids_1"}
-    dependencies = {name: {name} for name in names}
-    routers = 0
-    for node in graph.node:
-        if node.op_type == "TopK":
-            raise ValueError("Unsafe TopK routing")
-        if node.op_type == "GatherND":
-            data, indices = node.input
-            cast = producers.get(data)
-            if (
-                cast is None
-                or cast.op_type != "Cast"
-                or cast.input[0] not in {"attention_mask", "attention_mask_1"}
-                or not dependencies.get(indices, set()) <= positions
-            ):
-                raise ValueError(f"Unexpected GatherND outside mask construction: {node.name}")
-        sources = set().union(*(dependencies.get(x, set()) for x in node.input))
-        if node.op_type == "GreaterOrEqual" and "input_embeds" in sources:
-            routers += 1
-        for output in node.output:
-            dependencies[output] = sources
-            producers[output] = node
-    if routers != end - start:
-        raise ValueError(f"Expected {end - start} ranked routers, got {routers}")
-    for tensor in graph.input[:5]:
-        if not tensor.type.tensor_type.shape.dim[1].dim_param:
-            raise ValueError("Static sequence input")
-    print("Validated layers", start, end, "routers", routers)
+    plan(
+        "onnx",
+        action="validate-routers",
+        source=str(path.resolve()),
+        start=start,
+        end=end,
+    )
+    print("Validated layers", start, end, "routers", end - start)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path)
-    parser.add_argument("index", type=int, choices=range(len(BOUNDARIES) - 1))
-    options = parser.parse_args()
-    export(options.root, options.index)
+def execute(args):
+    export(
+        Path(args.checkpoint),
+        args.index,
+        output=Path(args.output),
+        router_layout=args.router_layout,
+    )
