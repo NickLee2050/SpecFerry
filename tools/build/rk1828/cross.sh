@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One SSH connection, one clean input set. The caller owns publication and locking.
+# Keep both stages until the caller has verified and published the binaries.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 kind=${1:?expected cli or rust}
@@ -25,23 +25,42 @@ git ls-files -co --exclude-standard -z -- Cargo.toml Cargo.lock CMakeLists.txt c
   done > "$files"
 # The remote only receives compiler inputs, never .git, local settings, weights or reports.
 start=$SECONDS
-tar --null --no-recursion -czf - -T "$files" |
-  ssh -T -o BatchMode=yes fpga03 "bash -c '
-    set -eu
-    stage=\$(mktemp -d /tmp/specferry-source.XXXXXXXX)
-    trap \"rm -rf -- \$stage\" EXIT
-    cd \"\$stage\"
-    tar xzf -
-    bash tools/build/rk1828/worker.sh $key $kind $profile
-  '" |
+umask 077
+mkdir -p .cache/reports
+record=$(mktemp -d ".cache/reports/cross-$kind-$profile-XXXXXXXX")
+echo "Cross build evidence: $PWD/$record" >&2
+printf '%s\n' "$kind $profile" > "$record/build"
+tar --null --no-recursion -czf "$record/source.tar.gz" -T "$files"
+stage=$(ssh -T -o BatchMode=yes fpga03 'mktemp -d /tmp/specferry-source.XXXXXXXX')
+[[ $stage =~ ^/tmp/specferry-source\.[[:alnum:]]{8}$ ]] || exit 1
+echo "Remote stage: fpga03:$stage" >&2
+printf '%s' "$stage" > "$dest/remote-stage"
+# Return Cargo diagnostics even on failure. An interrupted transfer leaves the remote copy intact.
+ssh -T -o BatchMode=yes fpga03 "bash -c '
+  set -eu
+  cd $stage
+  tar xzf -
+  bash tools/build/rk1828/worker.sh $key $kind $profile || {
+    rc=\$?
+    if [[ -f result/messages.jsonl ]]; then
+      tar -C result -cf - messages.jsonl
+    else
+      tar -cf - --files-from /dev/null
+    fi
+    exit \$rc
+  }
+'" < "$record/source.tar.gz" 2> >(tee "$record/build.log" >&2) |
   tar -C "$dest" -xf -
+if [[ -f $dest/messages.jsonl ]]; then
+  gzip -c "$dest/messages.jsonl" > "$record/messages.jsonl.gz"
+fi
 echo "Cross build with transfer: ${SECONDS}s" >&2
 for path in "$dest"/*; do
   case ${path##*/} in
     specferry|specferry_rk1828_*)
       [[ -f $path && ! -L $path && -x $path ]] || exit 1
       LC_ALL=C readelf -h "$path" | grep -q 'Machine:.*AArch64' ;;
-    sources|messages.jsonl) ;;
+    sources|messages.jsonl|remote-stage) ;;
     *) echo "Unexpected cross output: $path" >&2; exit 1 ;;
   esac
 done

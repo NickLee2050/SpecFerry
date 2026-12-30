@@ -155,6 +155,7 @@ fn cross(root: &Path, mode: Mode) -> Query<()> {
   } else {
     println!("Ready: {}", release.join("specferry").display());
   }
+  stage.published();
   Ok(())
 }
 

@@ -37,6 +37,12 @@ SSH 只同步构建输入，排除权重、报告、机器配置及 Git 历史�
 `/tmp` 单独缓存源码镜像、Cargo 和 CMake 中间文件。服务器重启后首次编译会重建缓存。
 返回板端先检查 ARM64 文件、构建配置与预期文件，再逐文件替换。使用中的程序须先固定版本。
 
+每次交叉编译在本机 `.cache/reports/cross-<类型>-<模式>-<编号>/` 保存输入源码压缩包、构建类型和日志。
+成功接收的 CLI 构建另存压缩的 Cargo 消息。失败时按日志中的 `Cross build staging` 和
+`Remote stage` 查看两端暂存目录。Cargo 编译失败且传输正常时，本机暂存目录也有
+`messages.jsonl`。传输中断时先查远端 `result/`，重启前保存所需资料。
+只有本地校验和发布均成功后才自动清理两端暂存目录。
+
 **环境维护**　fpga03 用户目录 `~/.local/share/specferry/rk1828/` 下的 `active/`
 安装同版 Rust 1.97.1（x86_64 编译器、Cargo、x86_64 和 aarch64 Linux GNU 标准库），
 `tools/bin/` 存放 bindgen 0.66.1。主机使用 Clang、LLD、LLVM ar、CMake、Ninja 与 rsync。

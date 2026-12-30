@@ -132,6 +132,7 @@ fn cross_runtime(root: &Path, mode: Mode, preview: bool) -> Query<Report> {
     for name in binaries {
       fs::rename(stage.0.join(name), destination.join(name)).map_err(error)?;
     }
+    stage.published();
   }
   Ok(report)
 }
