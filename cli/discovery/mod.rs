@@ -11,10 +11,10 @@ use std::process::ExitCode;
 
 #[derive(Args)]
 pub struct Help {
-  /// Command path, targets, profiles or experiments. Omit for top-level commands.
+  /// Command path, targets or profiles. Omit for top-level commands.
   #[arg(conflicts_with = "format")]
   topic: Vec<String>,
-  /// Filter profiles or experiments by execution target.
+  /// Filter profiles by execution target.
   #[arg(long, conflicts_with = "format")]
   target: Option<String>,
   /// Emit the full reference to standard output.
@@ -74,11 +74,11 @@ impl Help {
     };
     if matches!(topic, "targets" | "topics" | "examples") {
       if self.target.is_some() {
-        return Err("--target requires profiles or experiments".into());
+        return Err("--target requires profiles".into());
       }
       return topic_report(&self.topic, location);
     }
-    let catalog_topic = matches!(topic, "profiles" | "experiments");
+    let catalog_topic = topic == "profiles";
     let mut report = if catalog_topic {
       Report::new(&["name", "description"])
     } else {
@@ -86,8 +86,8 @@ impl Help {
     };
     report.summary = json!({"list":if topic.is_empty(){"commands"}else{&topic}});
     if let Some(target) = &self.target {
-      if !matches!(topic, "profiles" | "experiments") {
-        return Err("--target requires profiles or experiments".into());
+      if !catalog_topic {
+        return Err("--target requires profiles".into());
       }
       let targets = targets();
       if !targets.contains(target) {
@@ -97,33 +97,18 @@ impl Help {
         return Ok(report);
       }
     }
-    let catalog = match topic {
-      "profiles" => Some(choices(&root, "bench requests", "profile")),
-      "experiments" => Some(choices(&root, "bench parity", "experiment")),
-      _ => None,
-    };
-    if let Some(items) = catalog {
-      for name in items {
-        let description = match name.as_str() {
-          _ if topic == "profiles" => {
-            let b = crate::bench::binding(&name)?;
-            let description = format!(
-              "RK1828 {} {} {}{} {}{}",
-              b.model,
-              b.precision,
-              if b.replay { "M" } else { "C" },
-              b.capacity,
-              b.description,
-              if b.independent { " (independent)" } else { "" }
-            );
-            report
-              .rows
-              .push(json!({"name":name,"description":description}));
-            continue;
-          }
-          "rust-parity" => "RK1828 C++ and Rust generation and Session comparison",
-          _ => "See --help",
-        };
+    if catalog_topic {
+      for name in choices(&root, "bench requests", "profile") {
+        let b = crate::bench::binding(&name)?;
+        let description = format!(
+          "RK1828 {} {} {}{} {}{}",
+          b.model,
+          b.precision,
+          if b.replay { "M" } else { "C" },
+          b.capacity,
+          b.description,
+          if b.independent { " (independent)" } else { "" }
+        );
         report
           .rows
           .push(json!({"name":name,"description":description}));
@@ -142,7 +127,7 @@ impl Help {
             .map(Command::get_name)
             .collect::<Vec<_>>();
           if node.get_name() == "specferry" {
-            names.extend(["targets", "profiles", "experiments"])
+            names.extend(["targets", "profiles"])
           }
           format!("Unknown topic {name}. Choose from {}", names.join(", "))
         })?;
@@ -216,16 +201,16 @@ fn page(width: usize) -> String {
       "Build and benchmark",
       &[
         (
-          "compile program --name cli --target native --dry-run",
+          "compile program --name runtime --target native --dry-run",
           "Preview",
         ),
         (
-          "bench parity --name rust-parity --dry-run",
-          "Preview jobs and budgets",
+          "help profiles --target rk1828",
+          "Inspect execution profiles",
         ),
         (
-          "bench parity --name rust-parity --background",
-          "Run on hardware",
+          "bench model --name qwen4-9b-a3b --workload dinner-96 --dry-run",
+          "Preview a benchmark",
         ),
       ][..],
     ),
@@ -258,8 +243,6 @@ fn page(width: usize) -> String {
       let full = format!("  {line:<46}  {description}\n");
       if full.len() <= width + 1 {
         rows.push_str(&full)
-      } else if args.ends_with("--background") {
-        rows.push_str(&format!("  {line}\n    Runs on hardware\n"))
       } else {
         rows.push_str(&format!("  {line}\n"))
       }
@@ -298,12 +281,11 @@ fn help_text(topic: &[String], location: Option<&std::path::Path>) -> Query<Stri
           "examples   Common workflows\n",
           "targets    Execution targets\n",
           "profiles   Supervised profiles\n",
-          "experiments   Experiment templates\n"
         )
         .into(),
       )
     }
-    "targets" | "profiles" | "experiments" => {
+    "targets" | "profiles" => {
       return render(
         &Help {
           topic: topic.to_vec(),

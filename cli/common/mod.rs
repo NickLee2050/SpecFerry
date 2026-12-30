@@ -1,5 +1,6 @@
 mod location;
 mod output;
+pub(crate) mod source;
 pub(crate) mod storage;
 
 pub use location::{child, locate, repository, NP_RUNS, RK_RUNS};

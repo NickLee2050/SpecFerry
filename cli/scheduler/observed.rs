@@ -10,7 +10,7 @@ use crate::workflow::{error, history::read, identifier};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-fn resolve(root: &Path, path: &Path) -> Query<PathBuf> {
+pub(super) fn resolve(root: &Path, path: &Path) -> Query<PathBuf> {
   let full = root.join(path).canonicalize().map_err(error)?;
   if full.parent().is_none_or(|p| p != root.join(RK_RUNS)) || !full.is_dir() {
     return Err(format!("Select a run directly under {RK_RUNS}"));
@@ -112,8 +112,30 @@ fn accuracy_job(line: &str) -> Option<&str> {
   line.strip_prefix("accuracy:")?.split_whitespace().next()
 }
 
+pub(super) const MEASUREMENTS: [&str; 4] = [
+  "metrics",
+  "operator.jsonl",
+  "generation.json",
+  "generation.jsonl",
+];
+
+pub(super) fn plan_keys(plan: &str) -> Query<std::collections::HashSet<&str>> {
+  let mut keys = std::collections::HashSet::new();
+  for key in plan.lines() {
+    identifier(key)?;
+    if !keys.insert(key) {
+      return Err(format!("Duplicate planned job: {key}"));
+    }
+  }
+  if keys.is_empty() {
+    return Err("Empty observed plan".into());
+  }
+  Ok(keys)
+}
+
 pub(crate) fn read_run(root: &Path, name: &str) -> Query<Report> {
   let plan = read(root, "evidence/plan")?;
+  let keys = plan_keys(&plan)?;
   let mut report = Report::new(&[
     "position",
     "job",
@@ -125,13 +147,6 @@ pub(crate) fn read_run(root: &Path, name: &str) -> Query<Report> {
     "diagnostic_log",
     "reason",
   ]);
-  let mut keys = std::collections::HashSet::new();
-  for key in plan.lines() {
-    identifier(key)?;
-    if !keys.insert(key) {
-      return Err(format!("Duplicate planned job: {key}"));
-    }
-  }
   let exists = |p: &str| root.join(p).is_file();
   let recorded = |path: &str| {
     child(root, path)
@@ -183,14 +198,9 @@ pub(crate) fn read_run(root: &Path, name: &str) -> Query<Report> {
       })
     });
     let mut mismatch = accuracy_note.is_some();
-    let mut measurement = [
-      "metrics",
-      "operator.jsonl",
-      "generation.json",
-      "generation.jsonl",
-    ]
-    .into_iter()
-    .find(|suffix| recorded(&format!("evidence/{key}.{suffix}")));
+    let mut measurement = MEASUREMENTS
+      .into_iter()
+      .find(|suffix| recorded(&format!("evidence/{key}.{suffix}")));
     let mut report_issue = None;
     if independent {
       if exists(&format!("evidence/{key}.invalid")) {
@@ -353,9 +363,6 @@ pub(crate) fn read_run(root: &Path, name: &str) -> Query<Report> {
       "diagnostic_log":confirmed && recorded(&format!("{case}/stdout.log")),
       "state":state,"measurement":measurement,"release":release,"reason":reason}),
     );
-  }
-  if keys.is_empty() {
-    return Err("Empty observed plan".into());
   }
   if independent {
     // Known guard probes run outside the plan. Do not infer an active step

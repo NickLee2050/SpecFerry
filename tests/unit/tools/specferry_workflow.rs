@@ -193,6 +193,16 @@ fn durable_dispatch_with_dependencies_and_replay() {
   assert_eq!(perf["summary"]["scope"], "cpu-control");
   let file = std::path::Path::new(jobs["rows"][2]["location"].as_str().unwrap())
     .join("independent.experiment.json");
+  let paths = run(&["manage", "queues", "--name", "tests", "--paths"], 0);
+  assert!(paths["rows"][0]["directory"].is_null());
+  let independent = &paths["rows"][2];
+  assert_eq!(independent["directory"], jobs["rows"][2]["location"]);
+  assert_eq!(independent["log"], json!(file.with_file_name("run.log")));
+  assert_eq!(
+    independent["reports"],
+    json!([file.with_file_name("report.json"), file])
+  );
+  run(&["manage", "queues", "--name", "tests", "--log"], 1);
   let native = query(&file, &["analyze", "performance"], 0);
   assert_eq!(native["rows"][0]["wall_s"], perf["summary"]["wall_s"]);
   assert_eq!(native["rows"][0]["numerics"], "passed");
@@ -489,6 +499,147 @@ fn concurrent_submission_and_retirement_preserve_history() {
 }
 
 #[test]
+fn joint_schedule_checks_pair_and_provenance_before_reporting_ratios() {
+  let tree = workspace("joint-schedule");
+  let base = ".cache/rk1828/run-001";
+  let write = |key: &str, data: &str| tree.write(&format!("{base}/{key}"), data);
+  write("evidence/plan", "short\n");
+  write("evidence/short.valid", "ok");
+  write(
+    "control/paired.tsv",
+    "specferry-gemma4-e4b-c2048-w4a16-v1 packed-m1\n",
+  );
+  write("qualify/results/short/pass", "ok");
+  write("qualify/results/short/status", "0");
+  let path = tree.0.join(base).join("control/paired.tsv");
+  let cmd = format!(
+    "gemma /test/m1 - /test/m128 --history-policy joint-compare --greedy --paired-placement '{}'",
+    path.display()
+  );
+  write("qualify/results/short/command", &cmd);
+  let mut raw = String::from(
+    "resident=90 executed=42 early=false\nprecision=W4A16 capacity=2048 packed=true\n\
+     audit=reuse m1_tail=1\nids 1\narithmetic_42=true\n\
+     audit=joint m1_tail=1\nids 1\narithmetic_42=true\nreuse_joint_equal=true\n",
+  );
+  let mut table = String::from(
+    "input schedule m32 m64 m128 c512 c1024 c2048 history_bytes \
+     ttft_s wall_s second_s decode_tps reference_ids\n",
+  );
+  for (arm, m, k, bytes, first, wall) in [("reuse", 0, 1, 20, 2, 3), ("joint", 1, 0, 10, 1, 2)] {
+    raw.push_str(&format!(
+      "trial=0 schedule={arm} m1_tail=1\nc512_blocks=1 c1024_blocks=0 c2048_blocks=0\n\
+       m32_blocks={m} m64_blocks=0 m128_blocks={k}\nhistory_bytes={bytes}\n\
+       wide_blocks=1 wide_rows=32 single_rows=0 decode_rows=1 incremental_calls=42\n\
+       wide=true repeat=1 input_tokens=32 output_tokens=2 reset_s=0 ttft_s={first} \
+       wall_s={wall} first_decode_s=1 output_tok_s=1 post_first_tok_s=1 stop_reason=eos\n\
+       ids 10 106\n"
+    ));
+    table.push_str(&format!(
+      "32 {arm} {m} 0 {k} 1 0 0 {bytes} {first} {wall} 1 1 match\n"
+    ));
+  }
+  raw.push_str("e4b_validation=passed\n");
+  write("evidence/short.metrics", &raw);
+  write("evidence/short.tsv", &table.replace(' ', "\t"));
+  query(
+    &tree.0,
+    &["manage", "queues", "--name", "paired", "--observe", base],
+    0,
+  );
+  let run = || {
+    query(
+      &tree.0,
+      &["analyze", "performance", "--in-queue", "paired"],
+      0,
+    )["rows"]
+      .clone()
+  };
+  assert!(run()[1]["ttft_x"].is_null());
+  write("qualify/results/short/release", "ok");
+  let rows = run();
+  assert_eq!(rows.as_array().unwrap().len(), 2);
+  assert_eq!(rows[1]["ttft_x"], 2.0);
+  assert_eq!(rows[1]["wall_x"], 1.5);
+  assert_eq!(rows[1]["kv_saved_pct"], 50.0);
+  // Each schedule needs its own numerical evidence, even when the IDs match.
+  write(
+    "evidence/short.metrics",
+    &raw.replacen("arithmetic_42=true\n", "", 1),
+  );
+  assert!(run()[1]["ttft_x"].is_null());
+  write("evidence/short.metrics", &raw);
+  write("qualify/results/short/command", &format!("{cmd} --hybrid"));
+  assert!(run()[1]["ttft_x"].is_null());
+  write("qualify/results/short/command", &cmd);
+  write(
+    "evidence/short.metrics",
+    &raw.replacen("ids 10", "ids 11", 1),
+  );
+  assert!(run()[1]["ttft_x"].is_null());
+}
+
+#[test]
+fn queue_paths_and_controller_logs_are_scoped_and_read_only() {
+  let tree = workspace("queue-paths");
+  let base = ".cache/rk1828/run-001";
+  let write = |key: &str, data: &str| tree.write(&format!("{base}/{key}"), data);
+  write("evidence/plan", "short\nlong\n");
+  write(
+    "evidence/controller.log",
+    "old error\nfailed=0 error: failed\ncompleted failed=0\n",
+  );
+  write("qualify/results/short/stdout.log", "trial\n");
+  write("evidence/short.metrics", "time_s=1\n");
+  write("evidence/short.tsv", "a\tb\n");
+  tree.write(".cache/reports/test/run", ".cache/rk1828/older\n");
+  let run = |flags: &[&str], code| {
+    let mut args = vec!["manage", "queues", "--name", "test"];
+    args.extend_from_slice(flags);
+    query(&tree.0, &args, code)
+  };
+  run(&["--observe", base], 0);
+  let before = run(&[], 0);
+  let paths = run(&["--paths"], 0);
+  let rows = &paths["rows"];
+  assert!(paths["summary"]["report_dir"].is_null());
+  let dir = tree.0.join(base);
+  assert_eq!(rows[0]["directory"], json!(dir));
+  assert_eq!(rows[0]["log"], json!(dir.join("evidence/controller.log")));
+  assert_eq!(
+    rows[1]["log"],
+    json!(dir.join("qualify/results/short/stdout.log"))
+  );
+  assert_eq!(
+    rows[1]["reports"],
+    json!([
+      dir.join("evidence/short.metrics"),
+      dir.join("evidence/short.tsv")
+    ])
+  );
+  assert!(rows[2]["directory"].is_null());
+  assert_eq!(rows[2]["reports"], json!([]));
+  tree.write(".cache/reports/test/run", base);
+  let linked = run(&["--paths"], 0);
+  assert_eq!(
+    linked["summary"]["report_dir"],
+    json!(tree.0.join(".cache/reports/test"))
+  );
+  let logs = run(&["--log", "--errors", "--tail", "2"], 0);
+  assert_eq!(logs["total"], 1);
+  assert_eq!(logs["rows"][0]["message"], "failed=0 error: failed");
+  run(&["--paths", "--pause"], 2);
+  run(&["--log", "--resume"], 2);
+  run(&["--paths", "--type", "compile"], 1);
+  assert_eq!(before, run(&[], 0));
+  let controller = dir.join("evidence/controller.log");
+  fs::remove_file(&controller).unwrap();
+  std::os::unix::fs::symlink(tree.0.join("CMakeLists.txt"), controller).unwrap();
+  run(&["--log"], 1);
+  assert!(run(&["--paths"], 0)["rows"][0]["log"].is_null());
+}
+
+#[test]
 fn observed_queue_counts_only_its_plan_and_never_dispatches() {
   let tree = workspace("observed");
   let run = |args: &[&str], code| query(&tree.0, args, code);
@@ -757,7 +908,9 @@ fn observed_snapshot_release_is_separate_from_acceptance_and_controls() {
 fn local_build_profiles_preserve_old_jobs_and_reject_remote_debug() {
   let tree = workspace("build-mode");
   let run = |args: &[&str], code| query(&tree.0, args, code);
-  let build = ["compile", "program", "--target", "native", "--name", "cli"];
+  let build = [
+    "compile", "program", "--target", "native", "--name", "runtime",
+  ];
   let preview = |opts: &[&str]| run(&[&build[..], &["--dry-run"], opts].concat(), 0);
   assert_eq!(preview(&[])["rows"][0]["build_mode"], "Release");
   assert_eq!(preview(&["--debug"])["rows"][0]["build_mode"], "Debug");
@@ -795,9 +948,9 @@ fn local_build_profiles_preserve_old_jobs_and_reject_remote_debug() {
       0,
     )
   };
-  submit("old-cli", &[]);
-  submit("new-cli", &[]);
-  submit("debug-cli", &["--debug"]);
+  submit("default-runtime", &[]);
+  submit("new-runtime", &[]);
+  submit("debug-runtime", &["--debug"]);
   let path = tree.0.join(".cache/specferry/scheduler/state.json");
   let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
   let old = &mut state["jobs"]["job-000000000001"]["task"];
@@ -815,9 +968,9 @@ fn local_build_profiles_preserve_old_jobs_and_reject_remote_debug() {
     0,
   );
   for (job, mode) in [
-    ("old-cli", "Debug"),
-    ("new-cli", "Release"),
-    ("debug-cli", "Debug"),
+    ("default-runtime", "Release"),
+    ("new-runtime", "Release"),
+    ("debug-runtime", "Debug"),
   ] {
     let row = jobs["rows"]
       .as_array()
@@ -830,47 +983,14 @@ fn local_build_profiles_preserve_old_jobs_and_reject_remote_debug() {
 }
 
 #[test]
-fn failed_cli_link_keeps_the_old_entry_and_debug_jobs_pin_the_right_file() {
-  use std::os::unix::fs::{symlink, PermissionsExt};
-  let tree = workspace("cli-artifacts");
-  tree.write(".specferry/local.toml", "[host]\nrust_bin='rust'");
-  tree.write("rust/rustc", "");
-  tree.write("rust/cargo", "#!/bin/sh\necho 'link failed' >&2\nexit 8\n");
-  fs::set_permissions(tree.0.join("rust/cargo"), fs::Permissions::from_mode(0o700)).unwrap();
-  let entry = tree.0.join("build/specferry");
-  tree.write("build/intermediate/cargo/debug/specferry", "legacy");
-  symlink("intermediate/cargo/debug/specferry", &entry).unwrap();
+fn cli_build_is_external_and_never_submits_a_job() {
+  let tree = workspace("external-cli-build");
   let build = ["compile", "program", "--name", "cli", "--target", "native"];
-  let failed = query(&tree.0, &build, 1);
-  assert_eq!(failed["rows"][0]["state"], "failed");
-  assert!(failed["rows"][0]["reason"]
-    .as_str()
-    .unwrap()
-    .contains("link failed"));
-  assert_eq!(fs::read_to_string(&entry).unwrap(), "legacy");
-
-  fs::remove_file(&entry).unwrap();
-  tree.write("build/intermediate/cargo/release/specferry", "release");
-  symlink("intermediate/cargo/release/specferry", &entry).unwrap();
-  tree.write(
-    "rust/cargo",
-    r#"#!/bin/sh
-set -eu
-path="$PWD/build/intermediate/cargo/debug/specferry"
-printf debug > "$path"
-chmod 700 "$path"
-printf '{"reason":"compiler-artifact","target":{"name":"specferry"},"executable":"%s",' "$path"
-printf '"profile":{"test":false,"opt_level":"0"}}\n'
-"#,
-  );
-  let debug = query(&tree.0, &[&build[..], &["--debug"]].concat(), 0);
-  let job = &debug["rows"][0];
-  let snapshot = format!(
-    ".cache/build/workflow/{}-1/specferry",
-    job["id"].as_str().unwrap()
-  );
-  assert_eq!(fs::read_to_string(tree.0.join(snapshot)).unwrap(), "debug");
-  assert_eq!(fs::read_to_string(entry).unwrap(), "release");
+  for option in ["--dry-run", "--enqueue", "--debug"] {
+    query(&tree.0, &[&build[..], &[option]].concat(), 2);
+  }
+  assert!(!tree.0.join(".cache").exists());
+  assert!(!tree.0.join("build").exists());
 }
 
 #[test]
@@ -884,6 +1004,8 @@ fn workspace_filters_and_format_preview_are_read_only() {
     )
   };
   let tests = run(&["--test", "--filter", "observed_"], 0);
+  let command = tests["rows"][0]["command"].as_str().unwrap();
+  assert!(command.contains("-p specferry-inference -p specferry-supervise"));
   assert_eq!(tests["summary"]["build_mode"], "Release");
   assert!(tests["rows"][0]["command"]
     .as_str()

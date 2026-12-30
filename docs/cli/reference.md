@@ -32,7 +32,7 @@
 子命令
   model     导出整模、指定层或组件
   operator  用受信任的导出器编译独立算子
-  program   构建执行器、CLI 或最小编译测试
+  program   构建执行器或最小编译测试
 选项
   -h, --help  显示帮助
 ```
@@ -91,14 +91,14 @@
 ## `specferry compile program`
 
 ```text
-构建执行器、CLI 或最小编译测试
+构建执行器或最小编译测试
 用法 specferry compile program [OPTIONS]
 选项
-      --name <NAME>  目录中的名称，唯一产物能确定时可省略
+      --name <NAME>  目录中的名称，唯一产物能确定时可省略  [可选 runtime, compiler-smoke]
       --target <TARGETS>  目标名，可重复或逗号分隔
       --on-compile-host <COMPILE_HOST>  [别名 --compile-host]
       --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
-      --debug  本地 CLI 或执行器改用 Debug，默认 Release
+      --debug  执行器改用 Debug，默认 Release
       --plan <PLAN>  TOML 默认项，可用 [target-options.<target>] 覆盖
       --tag <TAG>
       --job-name <JOB_NAME>
@@ -122,7 +122,6 @@
   operator  测试已登记的独立算子
   program   测试已登记程序
   requests  按 TSV 或 TOML 计划预览分组，在监护下执行
-  parity    预览或在监护下比较不同实现
 选项
   -h, --help  显示帮助
 ```
@@ -166,24 +165,13 @@
   -h, --help  显示帮助
 ```
 
-## `specferry bench parity`
-
-```text
-预览或在监护下比较不同实现
-用法 specferry bench parity [OPTIONS] --name <EXPERIMENT>
-选项
-      --name <EXPERIMENT>  已登记的实验，默认预览  [可选 rust-parity]
-      --dry-run  只列计划，不探测板卡或连接远端
-      --background  用用户级 systemd 服务启动新一轮受监护板测
-  -h, --help  显示帮助
-```
-
 ## `specferry analyze`
 
 ```text
 离线检查定义、测量结果与数值证据
 用法 specferry analyze <COMMAND>
 子命令
+  codebase      统计源码文件和物理行数，可比较工作区与 Git 版本
   model         查看模型结构及生命周期
   operator      查看已登记算子
   compilation   按核查看编译证据目录中的静态内存估计
@@ -199,6 +187,20 @@
   grouping      用已释放队列模拟本地 Gemma Session 独立启动的合组
   impact        建议复测范围，未知改动覆盖所有活跃用例
 选项
+  -h, --help  显示帮助
+```
+
+## `specferry analyze codebase`
+
+```text
+统计源码文件和物理行数，可比较工作区与 Git 版本
+用法 specferry analyze codebase [OPTIONS]
+选项
+      --group-by <GROUP_BY>  按语言、平台或模块分组，逗号分隔  [默认 language]  [可选 language, platform, module]
+      --revision <REVISION>  分支、标签或提交，默认取当前工作区  [别名 --branch]
+      --baseline <BASELINE>  从指定 Git 版本到所选版本的净变化
+      --platform <PLATFORM>  仅统计标明指定平台或未标明平台的源码  [可选 rk1828, np101, shared]
+      --module <MODULE>  选取仓库内的目录，如 framework/models
   -h, --help  显示帮助
 ```
 
@@ -254,7 +256,7 @@
       --features  按执行路径拆分覆盖情况，validation 按功能统计各级通过数/实测数
       --tag <TAG>  请求标签或工作流任务组
       --format <FORMAT>  [默认 table]  [可选 markdown, table]
-      --view <VIEW>  breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间  [默认 summary]  [可选 summary, breakdown, compare, timeline]
+      --view <VIEW>  breakdown 读计时，compare 比较两次执行，timeline 统计并行与等待  [默认 summary]  [可选 summary, breakdown, compare, timeline]
       --in-queue <QUEUE>  按名称读取已登记观察的板测队列  [别名 --queue]
       --recompute  用原始计时及张量重算已释放的共享专家回放
       --reference <REFERENCE>  模型包不在运行目录时显式指定 FP32 回放参考
@@ -274,9 +276,9 @@
       --batch <BATCH>  逐行读取 JSON 张量或快照配对，路径相对清单
       --threads <THREADS>  本次离线分析复用的最大线程数，默认 1
       --kernel <KERNEL>  自动选择或指定标量、NEON、AVX2、AVX-512 实现  [可选 auto, scalar, avx2, avx512, neon]
-      --reference <REFERENCE>
+      --reference <REFERENCE>  参考张量或快照目录
       --snapshots  比较两扁平目录中的同名张量，按扩展名推断类型
-      --actual <ACTUAL>
+      --actual <ACTUAL>  实测张量或快照目录
       --dtype <DTYPE>  [可选 f16, bf16, f32, f64, i8, u8, i16, i32, u32]
       --elements <ELEMENTS>  每个张量必须恰含指定数量的值
       --row-elements <ROW_ELEMENTS>  另按连续行比较，每行含指定个元素，行列从 0 开始
@@ -540,8 +542,11 @@
 用法 specferry manage queues [OPTIONS]
 选项
       --next <NEXT>  为 --location 的运行中监护程序选择下一条合格请求
-      --stop-after <STOP_AFTER>  当前实现对照完成 Gemma 配对后停止  [可选 gemma-rk]
       --name <NAME>
+      --paths  按队列名列出运行目录、日志和已有报告，只读
+      --log  按外部队列名查看控制器日志，单项日志用 manage jobs --log
+      --errors  各日志末尾只保留错误
+      --tail <TAIL>  取日志末尾 N 行，最多读取 64 KiB
       --type <KIND>  [可选 compile, bench]
       --state <STATES>  只读筛选队列状态，逗号分隔，如 running,in-progress  [可选 idle, paused, pending, running, blocked, safety-stop, planned, in-progress, done, partial, unverified, released-unverified, unknown]
       --observe <OBSERVE>  登记已有 RK1828 运行，只读查询进度，不调度
@@ -580,7 +585,7 @@
       --latest  多队列查询时每个队列取最后一条匹配任务
       --log  查看持久保存的尝试记录
       --errors  各日志末尾只保留错误
-      --tail <TAIL>
+      --tail <TAIL>  取日志末尾 N 行，最多读取 64 KiB
       --status  检查 --location 下记录的控制器或设备恢复状态
       --check-remote  显式查询远端最近一次编译，不重新提交
       --move-before <MOVE_BEFORE>
@@ -619,8 +624,7 @@
 用法 specferry manage workspace [OPTIONS]
 选项
       --of-job <JOB>  [别名 --job]
-      --publish-cli  将本仓库已链接的 Release CLI 发布为 build/specferry
-      --test  离线工作区测试，默认在本机 CPU 上用 Release
+      --test  离线测试执行器，默认 Release。CLI 测试用 make test-cli
       --debug  仅本次离线测试使用 Debug
       --filter <FILTER>  按测试名子串筛选本机离线测试，零匹配报错
       --check-format  只检查格式和行宽，不改文件
@@ -637,7 +641,7 @@
 离线查看主题、命令、示例和指定命令路径
 用法 specferry help [OPTIONS] [TOPIC]...
 位置参数
-  [TOPIC]...  命令路径、targets、profiles 或 experiments，省略时列顶层命令
+  [TOPIC]...  命令路径、targets 或 profiles，省略时列顶层命令
 选项
       --target <TARGET>  按执行目标筛选配置或实验
       --format <FORMAT>  向标准输出写入完整参考  [可选 markdown, man]

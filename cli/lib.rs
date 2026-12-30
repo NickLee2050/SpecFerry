@@ -46,15 +46,12 @@ pub enum Command {
   Manage(workflow::Manage),
   /// Browse topics, commands, examples or a command path offline.
   Help(discovery::Help),
+  #[command(name = "__rk1828-guard", hide = true, subcommand)]
+  RkGuard(platform::rk1828::guard::Guard),
   #[command(name = "__dispatch", hide = true)]
   Dispatch {
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
     compile_slots: Option<u8>,
-  },
-  #[command(name = "__parity-worker", hide = true)]
-  ParityWorker {
-    #[arg(num_args = 5)]
-    paths: Vec<std::path::PathBuf>,
   },
 }
 
@@ -79,11 +76,8 @@ impl Cli {
       Command::Analyze(a) => a.run(&path()?),
       Command::Manage(a) => a.run(&path()?, opts),
       Command::Help(a) => a.report(opts.location.as_deref()),
+      Command::RkGuard(a) => a.run().map_err(|e| e.to_string()),
       Command::Dispatch { compile_slots } => scheduler::dispatch(&path()?, *compile_slots),
-      Command::ParityWorker { paths } => {
-        bench::work(paths.clone()).map_err(|e| e.to_string())?;
-        Ok(Report::new(&[]))
-      }
       Command::Bench(a) => a.run(&path()?),
     }?
     .select(&opts.fields)

@@ -2,11 +2,7 @@
 use crate::common::{repository, Query, Report};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-  fs,
-  io::ErrorKind,
-  path::{Path, PathBuf},
-};
+use std::{fs, io::ErrorKind, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Mode {
@@ -28,17 +24,6 @@ impl Mode {
       Self::Release => "Release",
       Self::Debug => "Debug",
     }
-  }
-
-  pub(crate) fn cli_link(self) -> &'static Path {
-    Path::new(match self {
-      Self::Release => "intermediate/cargo/release/specferry",
-      Self::Debug => "intermediate/cargo/debug/specferry",
-    })
-  }
-
-  pub(crate) fn cli_path(self, root: &Path) -> PathBuf {
-    root.join("build").join(self.cli_link())
   }
 }
 
@@ -107,7 +92,7 @@ pub(crate) fn inspect(root: &Path) -> Query<Report> {
         && name == "specferry"
         && kind.is_symlink()
         && fs::read_link(entry.path())
-          .is_ok_and(|link| link.as_os_str() == Mode::Release.cli_link().as_os_str())
+          .is_ok_and(|link| link.as_os_str() == "intermediate/cargo/release/specferry")
       {
         continue;
       }

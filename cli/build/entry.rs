@@ -34,7 +34,6 @@ fn main() -> std::io::Result<()> {
         "The default Release CLI requires opt-level=3. Use Debug or a separate target directory.",
       ));
     }
-    println!("cargo:rustc-env=SPECFERRY_RELEASE_CLI=1");
   }
   Ok(())
 }

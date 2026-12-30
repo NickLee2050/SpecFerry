@@ -1,5 +1,5 @@
 //! Host timing diagnostics. These are not NPU activity or speedups.
-mod graph_chain;
+pub(super) mod graph_chain;
 mod phases;
 mod resident;
 mod workers;

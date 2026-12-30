@@ -1,5 +1,5 @@
 //! A command may select an existing launch, never supply its arguments.
-use super::experiment;
+
 use crate::common::Report;
 use serde_json::{json, Value};
 use specferry_inference::Result;
@@ -123,7 +123,7 @@ impl<'a> Dispatch<'a> {
   }
 }
 
-pub(crate) fn edit(root: &Path, next: Option<&str>) -> Result<Report> {
+pub(crate) fn edit(root: &Path, name: &str) -> Result<Report> {
   let mut file = state(root, true)?;
   let live = File::open(root.join("control/dispatch.lock"))?;
   match lock(&live, libc::LOCK_NB) {
@@ -143,20 +143,15 @@ pub(crate) fn edit(root: &Path, next: Option<&str>) -> Result<Report> {
   }
   let mut data: Value = serde_json::from_reader(&mut file)?;
   let mut report = Report::new(&[]);
-  if let Some(name) = next {
-    if !data["eligible"]
-      .as_array()
-      .is_some_and(|items| items.iter().any(|item| item == name))
-    {
-      return Err(format!("Cannot promote {name}. Eligible jobs: {}", data["eligible"]).into());
-    }
-    data["next"] = json!(name);
-    write(file, data)?;
-    report.summary = json!({"requested_next":name});
-  } else {
-    experiment::request_trim(root, &data)?;
-    report.summary = json!({"requested_after":"gemma-rk","skip":["qwen-control","qwen-rk"]});
+  if !data["eligible"]
+    .as_array()
+    .is_some_and(|items| items.iter().any(|item| item == name))
+  {
+    return Err(format!("Cannot promote {name}. Eligible jobs: {}", data["eligible"]).into());
   }
+  data["next"] = json!(name);
+  write(file, data)?;
+  report.summary = json!({"requested_next":name});
   Ok(report)
 }
 
@@ -172,17 +167,17 @@ fn only_pending_peers_can_move() -> Result<()> {
     ("repeat", "grouped"),
   ];
   let mut dispatch = Dispatch::open(&root, jobs.into_iter())?;
-  assert!(edit(&root, Some("last")).is_err());
+  assert!(edit(&root, "last").is_err());
   assert_eq!(dispatch.claim()?, 0);
-  assert!(edit(&root, Some("seed")).is_err());
-  assert!(edit(&root, Some("repeat")).is_err());
-  edit(&root, Some("last"))?;
+  assert!(edit(&root, "seed").is_err());
+  assert!(edit(&root, "repeat").is_err());
+  edit(&root, "last")?;
   assert_eq!(next_job(&root)?.as_deref(), Some("last"));
   assert_eq!(dispatch.claim()?, 2);
   assert_eq!(dispatch.claim()?, 1);
   let inherited = dispatch.live.try_clone()?;
   drop(dispatch);
-  assert!(edit(&root, Some("repeat")).is_err());
+  assert!(edit(&root, "repeat").is_err());
   drop(inherited);
   std::fs::remove_dir_all(root)?;
   Ok(())

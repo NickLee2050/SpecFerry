@@ -5,16 +5,16 @@ pub(super) fn summary(path: &str) -> &'static str {
     "specferry compile" => "为一个或多个目标编译",
     "specferry compile model" => "导出整模、指定层或组件",
     "specferry compile operator" => "用受信任的导出器编译独立算子",
-    "specferry compile program" => "构建执行器、CLI 或最小编译测试",
+    "specferry compile program" => "构建执行器或最小编译测试",
     "specferry bench" => "预览或执行有监护的测试",
     "specferry bench model" => "测试模型、选定部分或已登记产物",
     "specferry bench operator" => "测试已登记的独立算子",
     "specferry bench program" => "测试已登记程序",
     "specferry bench requests" => "按 TSV 或 TOML 计划预览分组，在监护下执行",
-    "specferry bench parity" => "预览或在监护下比较不同实现",
     "specferry analyze" => "离线检查定义、测量结果与数值证据",
     "specferry analyze model" => "查看模型结构及生命周期",
     "specferry analyze operator" => "查看已登记算子",
+    "specferry analyze codebase" => "统计源码文件和物理行数，可比较工作区与 Git 版本",
     "specferry analyze compilation" => "按核查看编译证据目录中的静态内存估计",
     "specferry analyze performance" => "读历史记录、回放时间和主机跟踪，比较匹配的请求",
     "specferry analyze output" => "查看 token ID 和精度，或比较原始张量与快照",
@@ -49,18 +49,26 @@ pub(super) fn summary(path: &str) -> &'static str {
 
 pub(super) fn description(path: &str, flag: &str) -> &'static str {
   match (path, flag) {
-    ("specferry bench parity", "name") => "已登记的实验，默认预览",
+    ("specferry analyze codebase", "group-by") => "按语言、平台或模块分组，逗号分隔",
+    ("specferry analyze codebase", "revision") => "分支、标签或提交，默认取当前工作区",
+    ("specferry analyze codebase", "baseline") => "从指定 Git 版本到所选版本的净变化",
+    ("specferry analyze codebase", "platform") => "仅统计标明指定平台或未标明平台的源码",
+    ("specferry analyze codebase", "module") => "选取仓库内的目录，如 framework/models",
     ("specferry analyze runs", "name") => "精确来源 ID 或 --location 下的相对目录",
-    ("specferry compile program", "debug") => "本地 CLI 或执行器改用 Debug，默认 Release",
-    ("specferry manage workspace", "publish-cli") => {
-      "将本仓库已链接的 Release CLI 发布为 build/specferry"
-    }
+    ("specferry compile program", "debug") => "执行器改用 Debug，默认 Release",
     ("specferry manage workspace", "debug") => "仅本次离线测试使用 Debug",
     ("specferry manage workspace", "format") => "选取仓库内的源码文件或目录进行格式化",
     ("specferry manage workspace", "check") => "只检查所选源码，不写入修改",
     ("specferry manage artifacts", "deployed") => "只列已登记部署，离线检查执行配置和缺失条件",
     ("specferry manage artifacts", "with-workload") => "按指定负载检查已部署产物，不提交任务",
     ("specferry manage queues", "state") => "只读筛选队列状态，逗号分隔，如 running,in-progress",
+    ("specferry manage queues", "paths") => "按队列名列出运行目录、日志和已有报告，只读",
+    ("specferry manage queues", "log") => {
+      "按外部队列名查看控制器日志，单项日志用 manage jobs --log"
+    }
+    ("specferry manage queues" | "specferry manage jobs", "tail") => {
+      "取日志末尾 N 行，最多读取 64 KiB"
+    }
     ("specferry manage jobs", "in-queue") => "指定工作流或观察队列，可重复或逗号分隔，多队列只读",
     ("specferry manage jobs", "all-queues") => "只读查询所有登记队列，包括外部观察队列",
     ("specferry manage jobs", "state") => "精确匹配任务状态，可重复或逗号分隔",
@@ -93,14 +101,14 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     ("specferry manage jobs", "name") => "稳定任务名或 ID，修改时必填",
     ("specferry help", "target") => "按执行目标筛选配置或实验",
     ("specferry manage workloads", "tokens-per-pass") => "所有请求共用一个宽度，或每行一个",
-    ("specferry bench parity", "background") => "用用户级 systemd 服务启动新一轮受监护板测",
-    ("specferry bench parity", "dry-run") => "只列计划，不探测板卡或连接远端",
     ("specferry manage env", "dry-run") => "只显示将执行的检查和写入",
     ("specferry bench requests", "max-group") => "同一进程连续处理的最大请求数",
     ("specferry analyze grouping", "max-group") => "每个模拟进程的请求上限",
     ("specferry bench requests", "budget") => "单次启动的总预留秒数上限，含释放",
     ("specferry analyze grouping", "budget") => "每个模拟进程预留的总秒数",
     ("specferry analyze ledger", "in-queue") => "已核对的别名和队列目录，按选择顺序重复",
+    ("specferry analyze output", "reference") => "参考张量或快照目录",
+    ("specferry analyze output", "actual") => "实测张量或快照目录",
     ("specferry analyze output", "check") => "不一致就失败，显式逐位或容差检查也有此效果",
     ("specferry analyze output", "batch") => "逐行读取 JSON 张量或快照配对，路径相对清单",
     ("specferry analyze output", "threads") => "本次离线分析复用的最大线程数，默认 1",
@@ -139,7 +147,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "of-operator") => "按算子筛选带标签任务",
     (_, "of-program") => "按程序筛选带标签任务",
     ("specferry analyze performance", "view") => {
-      "breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间"
+      "breakdown 读计时，compare 比较两次执行，timeline 统计并行与等待"
     }
     (_, "vary") => "两队列比较时允许变化的条件，可选 width、schedule，逗号分隔",
     ("specferry analyze coverage", "view") => {
@@ -182,7 +190,6 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "m1-tail-only") => "提示末尾最多逐步运行多少个 token",
     (_, "vocabulary-size") => "拒绝词表范围外的 ID",
     (_, "next") => "为 --location 的运行中监护程序选择下一条合格请求",
-    (_, "stop-after") => "当前实现对照完成 Gemma 配对后停止",
     (_, "observe") => "登记已有 RK1828 运行，只读查询进度，不调度",
     (_, "resume") => "恢复调度资格，不解除安全停机",
     (_, "recover") => {
@@ -196,10 +203,10 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "status") => "检查 --location 下记录的控制器或设备恢复状态",
     (_, "check-remote") => "显式查询远端最近一次编译，不重新提交",
     (_, "retry") => "为失败任务追加一次尝试，安全停机不重试",
-    (_, "test") => "离线工作区测试，默认在本机 CPU 上用 Release",
+    (_, "test") => "离线测试执行器，默认 Release。CLI 测试用 make test-cli",
     (_, "filter") => "按测试名子串筛选本机离线测试，零匹配报错",
     (_, "check-format") => "只检查格式和行宽，不改文件",
-    (_, "topic") => "命令路径、targets、profiles 或 experiments，省略时列顶层命令",
+    (_, "topic") => "命令路径、targets 或 profiles，省略时列顶层命令",
     (_, "format") => "向标准输出写入完整参考",
     _ => "",
   }

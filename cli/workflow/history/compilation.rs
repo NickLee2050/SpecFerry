@@ -5,8 +5,14 @@ use crate::platform::rk1828::compiler::estimate;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
-fn graph_estimate(dir: &Path) -> Query<Value> {
-  let html = read(dir, "model_report.html")?;
+fn graph_report(dir: &Path) -> Option<&'static str> {
+  ["model_report.html", "tmp/model_report.html"]
+    .into_iter()
+    .find(|name| dir.join(name).is_file())
+}
+
+fn graph_estimate(dir: &Path, file: &str) -> Query<Value> {
+  let html = read(dir, file)?;
   let mut sizes = Vec::new();
   for name in files(dir)? {
     if name == "model.weight"
@@ -18,7 +24,9 @@ fn graph_estimate(dir: &Path) -> Query<Value> {
       sizes.push(bytes);
     }
   }
-  estimate(dir.file_name().and_then(|v| v.to_str()), &html, &sizes)
+  let mut result = estimate(dir.file_name().and_then(|v| v.to_str()), &html, &sizes)?;
+  result["source"] = json!(file);
+  Ok(result)
 }
 
 fn compilation_table() -> Report {
@@ -28,6 +36,7 @@ fn compilation_table() -> Report {
     "peak_core_mib",
     "io_mib",
     "max_command_bytes",
+    "graph_budget_bytes",
     "source",
   ])
 }
@@ -100,17 +109,18 @@ pub(in crate::workflow) fn compilation(dir: &Path) -> Query<Report> {
       "io_mb":scalar("ioMB")?,"max_command_bytes":command,"source":file}),
     );
   }
-  if r.rows.is_empty() && dir.join("model_report.html").is_file() {
-    r.rows.push(graph_estimate(dir)?);
+  if let Some(file) = graph_report(dir).filter(|_| r.rows.is_empty()) {
+    r.rows.push(graph_estimate(dir, file)?);
   }
   if r.rows.is_empty() {
     // A package can contain several sibling builds. Avoid scanning the whole workspace.
     for entry in fs::read_dir(dir).map_err(error)? {
       let entry = entry.map_err(error)?;
-      if entry.file_type().map_err(error)?.is_dir()
-        && entry.path().join("model_report.html").is_file()
-      {
-        r.rows.push(graph_estimate(&entry.path())?);
+      if entry.file_type().map_err(error)?.is_dir() {
+        let path = entry.path();
+        if let Some(file) = graph_report(&path) {
+          r.rows.push(graph_estimate(&path, file)?);
+        }
       }
     }
     r.rows.sort_by_key(|v| v["job"].as_str().map(str::to_owned));
@@ -146,4 +156,37 @@ fn remote_compilation_checks_frames_and_estimates_each_core() {
   assert!(read(b"").is_err());
   assert!(read(b"part\0").is_err());
   assert!(read(&frame.as_bytes()[..frame.len() - 1]).is_err());
+}
+
+#[test]
+fn graph_directories_get_the_same_conservative_cost_as_packaging() {
+  let dir = std::env::temp_dir().join(format!("specferry-graph-report-{}", std::process::id()));
+  fs::create_dir(&dir).unwrap();
+  let graph = dir.join("projection");
+  fs::create_dir_all(graph.join("tmp")).unwrap();
+  let report = json!({
+    "header":{"io_configs":[{"inputs":[{"name":"hidden","type":"float16","plan_size":4097}],
+      "outputs":[{"name":"projection","type":"float16","plan_size":4096}]}]},
+    "sub_models":[{"compute_graphs":[{"memory_allocations":[
+      {"core_index":0,"total_size":1000,"weights_size":7}],
+      "tasks":[{"commands":[{"size":5}]}]}]}]
+  });
+  fs::write(graph.join("model.weight"), [0; 7]).unwrap();
+  fs::write(
+    graph.join("tmp/model_report.html"),
+    format!("const modelData = {report};\n"),
+  )
+  .unwrap();
+  let row = &compilation(&dir).unwrap().rows[0];
+  assert_eq!(row["io_bytes"], 8193);
+  assert_eq!(row["graph_budget_bytes"], 1000 + 2 * (8192 + 4096) + 262144);
+  assert_eq!(row["source"], "tmp/model_report.html");
+  fs::write(graph.join("model.weight"), [0; 6]).unwrap();
+  let changed = &compilation(&graph).unwrap().rows[0];
+  assert!(changed.get("graph_budget_bytes").is_none());
+  assert!(changed["graph_budget_unavailable"]
+    .as_str()
+    .unwrap()
+    .contains("weight plan"));
+  fs::remove_dir_all(dir).unwrap();
 }

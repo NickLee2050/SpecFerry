@@ -145,14 +145,8 @@ impl Task {
     }
     if self.action == "compile" {
       if s.compile_host.as_deref() == Some("local") {
-        if self.kind != "programs"
-          || !matches!(self.name.as_str(), "runtime" | "cli")
-          || r.script.is_some()
-        {
-          return Err("Local builds require program runtime or cli".into());
-        }
-        if self.name == "cli" && adapter != "host" {
-          return Err("CLI build requires native".into());
+        if self.kind != "programs" || self.name != "runtime" || r.script.is_some() {
+          return Err("Runtime builds require program runtime without a script".into());
         }
         if !s.cores.is_empty()
           || !s.tokens_per_pass.is_empty()
@@ -196,14 +190,6 @@ impl Task {
       if adapter != "rk1828" || self.kind == "programs" {
         return Err("No registered exporter for this target".into());
       }
-      let file = r
-        .script
-        .as_ref()
-        .ok_or("Supply a trusted export script and space estimates")?;
-      let script = std::fs::read_to_string(file).map_err(error)?;
-      if script.trim().is_empty() {
-        return Err("Empty exporter".into());
-      }
       let local = crate::config::settings(root)?;
       let worker = local
         .get("export")
@@ -216,6 +202,14 @@ impl Task {
           .ok_or_else(|| format!("Missing export.{key}"))?;
         shlex::try_quote(v).map(|s| s.into_owned()).map_err(error)
       };
+      let file = r
+        .script
+        .as_ref()
+        .ok_or("Supply trusted script and budgets")?;
+      let script = std::fs::read_to_string(file).map_err(error)?;
+      if script.trim().is_empty() {
+        return Err("Empty exporter".into());
+      }
       let conf = shlex::try_quote(&json!({"name":self.name,"settings":s}).to_string())
         .map_err(error)?
         .into_owned();
@@ -251,7 +245,7 @@ impl Task {
       }
       return match (self.kind.as_str(), self.name.as_str()) {
         ("operators", "gemm") => Ok(Executor::NativeGemm),
-        ("programs", "cli") => Ok(Executor::CliVersion),
+        ("programs", "cli") if self.origin.is_none() => Ok(Executor::CliVersion),
         _ => Err("No native benchmark adapter".into()),
       };
     }

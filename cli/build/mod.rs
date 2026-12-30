@@ -1,8 +1,6 @@
 mod formatting;
-mod publish;
 mod sdk;
 pub use formatting::format;
-pub(crate) use publish::publish_cli;
 pub(crate) use sdk::check_sdk;
 
 use crate::common::{Query, Report};
@@ -47,7 +45,6 @@ enum Backend {
 
 struct Build {
   config: TargetArgs,
-  cli: bool,
   mode: Mode,
   backend: Option<Backend>,
   dry_run: bool,
@@ -62,12 +59,11 @@ pub(crate) fn program(
   preview: bool,
 ) -> Query<Report> {
   let config = TargetArgs::new(adapter, vec![])?;
-  if name == "cli" && (config.target != Target::Host || implementation.is_some()) {
-    return Err("The CLI requires native without --implementation".into());
+  if name != "runtime" {
+    return Err("Use make cli to build the CLI".into());
   }
   Build {
     config,
-    cli: name == "cli",
     mode,
     backend: implementation
       .map(|s| Backend::from_str(s, false))
@@ -249,30 +245,9 @@ impl Build {
     if self.backend.is_some() && target != Target::Rk1828 {
       return Err("Only rk1828 supports --implementation".into());
     }
-    let mut plan = Plan::new(&self.config, root, self.dry_run, !self.cli)?;
+    let mut plan = Plan::new(&self.config, root, self.dry_run, true)?;
     if target == Target::Host {
       let mut cargo = plan.cargo("build", self.mode);
-      if self.cli {
-        publish::check_build(root, self.mode)?;
-        plan.report.summary["target"] = json!("cli");
-        cargo.args([
-          "-p",
-          env!("CARGO_PKG_NAME"),
-          "--target-dir",
-          "build/intermediate/cargo",
-          "--message-format=json-render-diagnostics",
-        ]);
-        let output = plan.run(&mut cargo)?;
-        let executable = self.mode.cli_path(root);
-        if !self.dry_run {
-          publish::check_artifact(&output, &executable, self.mode)?;
-        }
-        if self.mode == Mode::Release {
-          plan.step(Command::new(&executable).args(["manage", "workspace", "--publish-cli"]))?;
-        }
-        plan.report.summary["artifact"] = json!(executable);
-        return Ok(plan.report);
-      }
       // A runtime build must not implicitly relink the CLI.
       cargo.args(["-p", "specferry-inference", "-p", "specferry-supervise"]);
       plan.step(&mut cargo)?;
@@ -307,9 +282,6 @@ pub(crate) fn test(
   }
   let mut plan = Plan::new(config, root, dry_run, target != Target::Host)?;
   if matches!(target, Target::Host | Target::Rk1828) {
-    if target == Target::Host && mode == Mode::Debug {
-      publish::check_build(root, mode)?;
-    }
     let mut cargo = plan.cargo("test", mode);
     if target == Target::Rk1828 {
       cargo.args([
@@ -318,6 +290,8 @@ pub(crate) fn test(
         "--features",
         "native-sdk,native-delta",
       ]);
+    } else {
+      cargo.args(["-p", "specferry-inference", "-p", "specferry-supervise"]);
     }
     if let Some(name) = filter {
       cargo.arg(name);

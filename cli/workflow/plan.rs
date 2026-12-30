@@ -21,14 +21,16 @@ pub enum Compile {
   Model(Request),
   /// Compile an isolated operator with a trusted exporter.
   Operator(Request),
-  /// Build the runtime, CLI or a compiler smoke test.
+  /// Build a runtime or compiler smoke test.
   #[command(mut_args = program_help)]
   Program(Request),
 }
 
+const BUILD_PROGRAMS: [&str; 2] = ["runtime", "compiler-smoke"];
+
 fn program_help(arg: clap::Arg) -> clap::Arg {
   match arg.get_id().as_str() {
-    "name" => arg.help("Program name from the catalog"),
+    "name" => arg.help("Program to build").value_parser(BUILD_PROGRAMS),
     "debug" => arg.hide(false),
     "devices" | "backend" | "precision" | "layers" | "component" | "tokens_per_pass"
     | "shape_mode" | "context_capacity" | "cores" | "workload" | "mode" | "enable_profiling"
@@ -93,7 +95,7 @@ pub struct Request {
   name: Option<String>,
   #[command(flatten)]
   options: Settings,
-  /// Build a local CLI or runtime in Debug mode. Defaults to Release.
+  /// Build a runtime in Debug mode. Defaults to Release.
   #[arg(long, hide = true)]
   debug: bool,
   /// TOML defaults with optional [target-options.<target>] overrides.
@@ -161,10 +163,7 @@ pub(crate) struct Task {
 
 impl Task {
   pub(crate) fn local_build_mode(&self) -> Mode {
-    // Stored tasks from before explicit profiles built the CLI in Debug and runtimes in Release.
-    self
-      .build_mode
-      .unwrap_or_else(|| Mode::from_debug(self.name == "cli"))
+    self.build_mode.unwrap_or(Mode::Release)
   }
 }
 
@@ -423,6 +422,9 @@ impl Request {
         db.resolve(kind, names[0])?
       }
     };
+    if action == "compile" && kind == "programs" && !BUILD_PROGRAMS.contains(&name.as_str()) {
+      return Err("Unsupported build target".into());
+    }
     if targets.is_empty() {
       let set = inputs
         .iter()
@@ -513,7 +515,7 @@ impl Request {
       s.targets = vec![target.clone()];
       sources.remove("targets");
       if action == "compile" && s.compile_host.is_none() {
-        let host = if kind == "programs" && name != "compiler-smoke" {
+        let host = if kind == "programs" && name == "runtime" {
           "local"
         } else {
           crate::remote::HOST
@@ -521,12 +523,9 @@ impl Request {
         s.compile_host = Some(host.into());
         sources.insert("compile-host".into(), "default".into());
       }
-      let local_program = action == "compile"
-        && kind == "programs"
-        && matches!(name.as_str(), "cli" | "runtime")
-        && s.compile_host.as_deref() == Some("local");
-      if self.debug && !local_program {
-        return Err("--debug requires a local CLI or runtime build".into());
+      let runtime = action == "compile" && kind == "programs" && name == "runtime";
+      if self.debug && !runtime {
+        return Err("--debug requires a runtime build".into());
       }
       if let Some(load) = &mut s.workload {
         *load = db.resolve("workloads", load)?;
@@ -581,7 +580,7 @@ impl Request {
             target: target.clone(),
             adapter: adapter.into(),
             settings: variant,
-            build_mode: local_program.then(|| Mode::from_debug(self.debug)),
+            build_mode: runtime.then(|| Mode::from_debug(self.debug)),
             sources: origins.clone(),
             tags: tags.clone(),
             dependencies: self.depends_on.clone(),
