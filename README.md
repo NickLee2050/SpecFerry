@@ -15,19 +15,17 @@ NP101 用 Python 备权重、分词、部署和检查 CPU 参考。设备通过�
 
 ### 快速开始
 
-离线查询需要 Rust ≥1.85。从仓库根目录构建并查看命令。
+在仓库根目录用 GNU Make、Bash 和 Rust ≥1.85 构建。首次安装和更新使用同一条命令。
 
 ```sh
-cargo build --locked --release -p specferry
-./build/intermediate/cargo/release/specferry manage workspace --publish-cli
+make cli
 ./build/specferry help commands
 ```
 
-CLI、本地执行器、监护程序和日常测试默认 Release。需要调试时使用
-`specferry compile program --name cli --target native --debug` 或
-`specferry manage workspace --test --debug`。首次构建和[旧入口迁移](docs/workspace.md#构建目录)前先确认相关任务已结束或已固定所需版本。
+CLI 默认 Release。调试用 `make cli-debug`，离线测试用 `make test-cli`。
+[构建及旧入口迁移](docs/workspace.md#构建目录)前确认相关任务已结束或固定所需版本。
 
-VS Code 可用 `SpecFerry: first build`，新终端自动加载项目 PATH。Codex [按需配置](docs/specferry.md#终端编辑器与-codex)。此后可直接用 `specferry`。非标准工具链或 SDK 见[配置样例](.specferry/local.example.toml)。NP101 先看[EP 与 SoC 构建、部署及监护](docs/getting-started.md)。
+VS Code 使用 `SpecFerry: build CLI`，新终端自动加载项目 PATH。Codex [按需配置](docs/specferry.md#终端编辑器与-codex)。此后可直接用 `specferry`。非标准工具链或 SDK 见[配置样例](.specferry/local.example.toml)。NP101 先看[EP 与 SoC 构建、部署及监护](docs/getting-started.md)。
 
 <a id="repository-layout"></a>
 
