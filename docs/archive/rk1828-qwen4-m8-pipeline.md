@@ -1,53 +1,37 @@
-# Qwen4 C128 pipeline comparison protocol
+# Qwen4 C128 流水线比较方案
 
-The original three-round campaign is complete. Its [measured winner](../rk1828/experiments/qwen4-pipeline-results.md#main-result)
-used M1 device rows and disjoint core groups. See the [current C512 comparison](../rk1828/experiments/qwen4-phase-handoff.md#live-selective-prefill)
-and [open work](../../TODO.md#rk1828-four-card-qwen4) for follow-up.
-The archived serial M8 bank, the proposed C128 pipeline and the later
-selective C512 experiment have different graph and state contracts.
+原三轮实验已结束。[实测最快方案](../rk1828/experiments/qwen4-pipeline-results.md#主要结果)用 M1 设备行和互不重叠的核组。
+后续见 [C512 对照](../rk1828/experiments/qwen4-phase-handoff.md#实机选择性预填充)及[待办](../../TODO.md#rk1828四卡qwen4)。
+归档串行 M8 图组、拟议 C128 流水线与后来的选择性 C512 实验，图和状态约定各不相同。
 
-## Fixed controls
+## 固定对照
 
-Use the [original schedule](../rk1828/experiments/qwen4-pipeline-results.md#original-scheduling-comparison)
-and [serial M8 results](../rk1828/deployment/qwen4.md#eight-row-deltanet-prefill-on-w8a16)
-for historical comparisons. Match W8A16 decoders, W6 vocabulary head,
-greedy generation, 96 inputs, 16 outputs, CPU affinity 4–7, placement,
-KV synchronization and pipeline overlap.
+历史比较用[原调度](../rk1828/experiments/qwen4-pipeline-results.md#原调度对照)和[串行 M8 结果](../rk1828/deployment/qwen4.md#w8a16-的八行-deltanet-prefill)。
+固定 W8A16 解码器、W6 词表头、贪心生成、96 输入、16 输出、CPU 亲和性 4–7、
+放置、KV 同步及流水线重叠方式。
 
-| Comparison | Change only | Question |
-| --- | --- | --- |
-| One-row M1 vs eight-row handoff with M1 | Message size | How much do fill and drain cost? |
-| Same handoff, M1 vs M1 with idle extras | Resident graph set | Does unused residency affect execution? |
-| Idle vs active extras in the same process | Prefill dispatch | Does wider arithmetic recover its overhead? |
-| One-row M1 vs active extras | Complete schedule | Does the user see a faster request? |
+| 比较 | 唯一改动 | 问题 |
+|---|---|---|
+| M1 单行与 M1 八行交接 | 消息大小 | 填充、排空开销多大？ |
+| 同样交接，M1 与 M1 加闲置图 | 常驻图集 | 闲置常驻是否影响执行？ |
+| 同进程额外图闲置与启用 | 预填充调度 | 宽图计算能否抵消额外开销？ |
+| M1 单行与启用额外图 | 整套调度 | 用户请求能否更快完成？ |
 
-## Historical candidates
+## 历史候选方案
 
-- The original C128 serial bank had 30 projections, 30 single-row gates
-  and 24 static suffixes. A proposed selective bank would omit six
-  projection-only paths at load time. Skipping a graph after failure
-  invalidates the comparison. The [live C512 pilot](../rk1828/experiments/qwen4-phase-handoff.md#live-selective-prefill)
-  widened only L7 or L6–7. Its timings cannot establish a full-bank result.
-- A host conversion experiment would compare the same M1 graphs with
-  scalar and vectorized casts of 12,352 projection and 4,096 mixer
-  values per row. Preserve rounding, signed zero, subnormals, NaNs and
-  FP32 recurrence. A combined recurrence and conversion timer cannot
-  isolate conversion savings.
+- 原 C128 串行图组有 30 个投影、30 个单行门控、24 个静态后缀。
+  拟议选择性图组在加载时省去六条仅投影路径。图失败后再跳过会使比较无效。
+  [C512 实机初测](../rk1828/experiments/qwen4-phase-handoff.md#实机选择性预填充)仅加宽 L7 或 L6–7，计时不能代表完整图组。
+- 主机转换实验拟用相同 M1 图，逐行对 12,352 个投影值和 4,096 个混合器值比较标量、向量化转换。
+  保留舍入、有符号零、次正规数、NaN 和 FP32 递归。递归与转换合计计时无法分离转换收益。
 
-## Acceptance and evidence
+## 验收与证据
 
-Follow the [board holds](../rk1828/deployment/inference-roadmap.md#before-any-future-board-work)
-and [measurement contract](../rk1828/deployment/inference-roadmap.md#measurement-contract).
-Preserve the single-row injection gates, absolute positions and ordered
-updates. Keep the dynamic suffix and failed wider paths on hold.
-Use a matching serial arithmetic control for hidden rows, PLE, convolution,
-recurrent state and valid KV at Prefill completion and after the first
-Decode step. Check a partial block, nonzero history and reset. Record
-numerical drift from M1 separately. Never advance state through padding.
+遵守[板卡暂停限制](../rk1828/deployment/inference-roadmap.md#再次上板前)及[测量约定](../rk1828/deployment/inference-roadmap.md#测量规则)。保留单行注入门控、绝对位置和有序更新。
+动态后缀及失败的加宽路径继续停用。预填充完成及首步解码后，
+按相同算术的串行对照核查隐藏行、PLE、卷积、递归状态和有效 KV。
+检查不满块、非零历史和重置。相对 M1 的数值偏差单记。严禁按填充行推进状态。
 
-The historical 107-input dinner control ends with a three-row tail.
-Its sixteenth prediction was 3172 on the board and 2688 in BF16. For
-the conversation fixture, turn two reuses 46 positions and consumes 23
-including the previous final prediction. Verify both replay and retain
-against the matching M1 fixture. Keep these cases separate from the
-96-input dinner control and the C512 independent prompts.
+历史 107 输入晚餐对照末块三行，第十六个预测板上为 3172、BF16 为 2688。
+对话样本第二轮复用 46 个位置，消耗含上轮末预测的 23 个位置。
+回放及保留历史均须对照匹配的 M1 样本。以上用例与 96 输入晚餐对照、C512 独立提示分别记录。

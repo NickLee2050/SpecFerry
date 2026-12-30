@@ -1,222 +1,477 @@
-# RK1828 whole-model coverage and deployment limits
+# RK1828 整模覆盖与部署限制
 
-> **摘要**　同一模型能跑通某种精度，并不保证所有上下文容量都能放下。12B和14B的W8各排除两个C2048请求。这里记录容量依据、长输出准入规则和重新尝试的条件。
+当前实验按问题选请求，长输出按同一部署实测的 Decode 速度和上下文余量决定。
+能生成、回答正确、状态一致分开记录。
 
-Use the [release checklist](#push-1-release-checklist) for eligibility,
-the [model portfolio](model-portfolio.md#coverage) for supported paths and
-the [backlog](../../../TODO.md#rk1828-model-comparison) for future work.
-
-## What counts as progress
-
-1. Turn an optimization into a working **complete request** for each applicable
-   decoder precision. Prioritize this over new kernels and long benchmark sweeps.
-2. Establish where wider Prefill, history reuse and the first Decode transition
-   still help at C1024 and C2048. Compare SpecFerry with RKNN3 LLM Session
-   wherever each can generate the same request.
-3. Expand output lengths automatically as measured Decode improves. Use the
-   [60-second rule](#decode-admission) for every longer output, including Session.
-
-C is context capacity, M is rows per graph call, W4/W6/W8 mean W4A16/W6A16/W8A16
-decoder weights and activations. Record vocabulary head and key/value (KV) cache
-precision separately. Use one autoregressive request. Do not use speculative
-tokens, batching or overlap between independent requests.
-
-### Acceptance record
-
-Track one row per checkpoint revision, backend, decoder/head/KV precision,
-capacity, card placement and schedule. For each feature record **untried,
-compiled, replayed, full, held, blocked** or **inapplicable**, its evidence and
-the next condition for progress. A mixed deployment lists active layer indices
-and the fallback. Keep quality and speedup in separate fields.
-
-- **Full** requires the regular runner to execute the whole model, reach the
-  intended path, update live state, select the first token, complete subsequent
-  Decode and pass continuation, reset and release checks. Record actual graph
-  counts, widths, valid rows, transfers and fallback reasons outside timed runs.
-  Never merge features measured in different deployments into a single result.
-- **Faster** requires a repeatable improvement against the same-precision control.
-  Retain a correct slower result in the comparison. Keep the fastest correct
-  implementation available. A shorter time to first token (TTFT) alone cannot
-  establish faster generation.
-- **Blocked** names the failing stage and a reopening test. An unbuilt variant
-  remains untried. Use inapplicable only when the model lacks the operation.
-  Publish counts of full versus applicable cells by precision, plus the best
-  combined deployment for each precision. Keep blocked cells in the denominator.
-
-## Push 1 release checklist
-
-Freeze the six models, existing schedules and single-precision decoder
-profiles. The December 20 queue retained 26 earlier jobs and completed 55
-of 59 new ones. The [three E4B follow-ups](../performance/context-scaling.md#e4b-near-capacity-retrieval)
-finished on December 21. The remaining exception is the [14B W4 grouped
-retrieval comparison](model-portfolio.md#larger-gemma-checkpoints).
-Keep its timings diagnostic. Job counts include probes and grouped requests,
-so derive coverage from individual requests.
-
-**A. Evidence reviewed December 21.**
-
-- [x] Reconcile the [seven requests](../performance/context-scaling.md#release-coverage)
-  and [matched Session screens](../performance/context-scaling.md#matched-session-screens).
-  All selected executions have pass and release evidence. Preserve separate
-  statuses for single observations, repeated runs, diagnostics and unavailable capacities.
-- [x] Reconcile [features](model-portfolio.md#feature-transfer-review)
-  and [360 short answers](model-portfolio.md#decoder-quality-screen).
-  Preserve both ACK failures and the 14B wide holds. Never restart an old controller.
-
-**B. Source evidence.** The original offline checks predate the directory
-and policy changes. They cover three host C++ checks, 33 Rust tests and
-47 Python checks. The later ledger-tool checks and Gemma placement run
-also belong to the earlier tree. Recheck the changed targets and source
-lists before publication. See the [current checklist](../../../TODO.md#rk1828-model-comparison).
-
-**C. Targeted validation.**
-
-| Check | Evidence and disposition |
+| 问题 | 记录 |
 |---|---|
-| 12B Session W4 | Closed. C1024 ran 896/16 and 896/128. C2048 reproduced their answers and also completed 896/1024. Use the [matched comparison](../performance/context-scaling.md#matched-session-screens). |
-| Qwen4 C512 W4/W6 | Closed at 64/16 and 384/16. [Combined graphs](model-portfolio.md#feature-transfer-review) reproduced all IDs through EOS on three repeats per input. Preserve paired controls. |
-| Shared request planner | G ran Qwen3.5-9B W4 and 14B W6 through one dense adapter. Mixed 64/16, 384/16, 64/6 batches matched prior answers or the six-ID prefix. A standalone 64/16 matched each batch. These are two families, not two independent adapters. Verify a second adapter before claiming transfer of mixed caps. |
-| 14B W4 | All six G diagnostic jobs released. Retain the retrieval divergence and the wide-graph holds. |
-| E4B W8 | E released all four C1024 M128/M1 jobs after the placement change below. Keep the original G staging failure and the C512 M128 and C2048 M1 controls. |
-| 14B W6/W8 | F released both seeds, the five-request W6 C2048 group and the three-request W8 C1024 group. W8 filled 513 and 896. Forecasts of 104.80 and 75.06 s deferred 896/128 at W6 and W8 respectively. |
-| Capacity exclusions | Exclude 1025/16 and 1920/16 on W8 for [12B](#gemma4-12b-w8-c2048-pilots) and [14B](#gemma4-14b-a4b-fixed-kv-budgets) from Push 1. Preserve all four zero-run records. |
+| 哪些运行计入覆盖？ | [证据等级](#验收记录) · [12 月发布](#首批发布检查清单push-1) |
+| 哪些现象待查？ | [Qwen3.5-9B](#qwen35-9b-投影精度) · [0.8B](#qwen35-08b-多宽度可重复性) · [Qwen4](#qwen4-9b-a3b-session) · [Gemma4-14B](#gemma4-14b-a4b-数值边界) |
+| 哪些负载能运行？ | [权重共享](#权重共享与公共子图) · [容量](#c512-至-c2048) · [Decode 预算](#decode-准入) |
 
-**E4B W8 C1024 placement review.** G stopped staging this group before
-device access. The M1 and M128 banks together require 567 and 561 MiB on
-core 0 of zero-based cards 2 and 3. The peak card estimate including reserve
-is 4411 MiB against 4800 MiB. Replaying the compiled costs with only M128
-layers 21 and 32 moved from core 0 to core 4 on their respective cards
-projects maxima of 527.65 and 523.49 MiB there. This is an offline estimate.
-The packager and Rust runner now agree on these W8 C1024 overrides. M1
-and W4/W6 are unchanged. Use `--ple-bank` with the verified W8 C512 M128
-producer bank to reuse its per-layer embedding projection. The offline plan
-checks all 90 bindings and leaves at least 96.40 MiB per core against the
-previous free-memory snapshot. After F released, E checked the 90 bindings
-against live free memory. Minimum projected margins per card were
-164.94, 128.65, 111.85 and 96.40 MiB across their cores. These are
-pre-launch margins. E passed the 64/6 seed, the 384/513/896 window
-and 896/64 and 896/128. The two schedules matched output IDs in each
-pair. Only 513 actually changed the tail schedule. Both queues drained
-and exited with status zero. See the [deployment comparison](../performance/context-scaling.md#gemma-width-capacity-and-placement).
+新实验先看[测试选择](../performance/benchmark-turnaround.md#选择测试层级)和
+[当前覆盖](model-portfolio.md#跨模型生成进展)。历史证据见
+[发布记录](#首批发布检查清单push-1)、[七档请求](#负载矩阵)及[Decode 准入](#decode-准入)。
 
-**Before publication.** The [ledger](../performance/context-scaling.md#release-coverage)
-includes both terminal groups. No eligible request remains pending. Verify
-the final source and binary boundaries against the evidence and review the
-ordered series. Keep single observations
-separate from repeated timings. Do not repeat the
-[over-budget observations](../performance/context-scaling.md#matched-session-screens)
-or restore the deferred repeat sweep to close a coverage count. Per-adapter
-batching qualification belongs to the [turnaround study](../performance/benchmark-turnaround.md).
-If a material code change affects an accepted inference path, use a fresh
-supervised controller for the smallest required regression after the current
-queues release. No unqualified optimization becomes the default.
+## 如何判定进展
 
-**After publication.** Start with [benchmark turnaround](../performance/benchmark-turnaround.md#five-changes-after-push-1).
-Leave graph-width selection, new sharing strategies, kernel experiments and
-new checkpoints outside this series.
+只统计请求实际用到的改动。分记 SpecFerry 与纯 Session。
+两后端混用的路径禁止用于性能对比和覆盖统计，含事后推算。
 
-## Whole-model rollout
+C 为上下文容量，M 为每次调图行数，W4/W6/W8 指解码权重和激活 W4A16/W6A16/W8A16。
+词表头与键值（KV）缓存精度单记。一次测一个自回归请求，核实重置后可顺序复用部署。
+推测或并发负载另计。
 
-The [portfolio](model-portfolio.md#feature-transfer-review) records
-what each family actually ran. The [ledger](../performance/generation-coverage.tsv)
-keeps the selected observations. Follow the [benchmark tiers](../performance/benchmark-turnaround.md#choose-a-test-tier)
-for new comparisons. Keep preparation outside formal timings and use one
-supervised owner for board execution.
+### 验收记录
 
-### Feature checks before expansion
+按权重版本、后端、解码/头/KV 精度、容量、卡上放置和调度的组合各记一行。
+各功能注明**未试、已编译、已回放、完整、停用、受阻、不适用**之一，附证据和下一步条件。
+同一后端的不同图宽须列启用层和回退路径。质量和加速比分列。
 
-- **Gemma.** Use 384, 385 and 386 inputs first. The
-  [existing M1 tails](../performance/context-scaling.md#resident-prefill-and-short-tails)
-  saved 7.7–11.0% of wall time. They moved the history refresh before TTFT.
-  Reuse the earlier 385/386 evidence. For a changed handoff, verify one short
-  tail and one aligned prefix. Charge one refresh at the first actual M1
-  position. Separate first Decode from later steps. Keep head layout fixed
-  when enabling grouped ports. Defer idle-bank and head-only ablations until
-  needed to explain a regression.
-- **Qwen3.5-9B.** [Layer 0](../performance/context-scaling.md#qwen35-9b-first-recurrent-layer)
-  took 2647.0/520.9/500.1 ms at M1/M64/M128 for 384 rows. Both wide paths
-  matched all valid rows and state bitwise. Test three consecutive recurrent
-  layers and one attention layer with a nonempty prefix, two full blocks,
-  a short tail and the first Decode. Commit convolution and recurrence only
-  for valid rows. Compare serial and pipelined execution including stage fill
-  and drain. Favor M64 if M128 loses that advantage or prevents residency.
-- **Qwen4.** Start with the [two 94-graph controls](../../../TODO.md#next-runs).
-  Compare four-worker and 19-pair schedules within each precision. At C512
-  enable compact KV alone, then joined pairs. Check fixed inputs and actual
-  generated routes. Use the same W6 head where qualified. Keep the strongest
-  M1 path if wider Prefill loses on the complete request.
-- **E4B reader ports.** [Layer 24 at M48](../experiments/gemma-prefill.md#accuracy-and-shared-reader-isolation)
-  was bitwise exact with K/V alone grouped. Grouping other inputs changed
-  relative L2 by 3.43%. First retain separate wide readers. Test K/V grouping
-  at the target width and precision on local and global readers before extending
-  it. A correct alternative already exists.
+- **完整**要求常规运行器跑整模、进入预定路径、更新有效状态、选出首 token 并完成后续 Decode，
+  通过续写、重置及释放检查。在计时外记录实际图数、宽度、有效行、传输和回退原因。
+  不得合并不同部署测得的功能为同一结果。
+- **更快**须相对同精度对照有可重复收益。保留正确但较慢的对照，确保最快正确实现可用。
+  仅首 token 延迟（TTFT）缩短不足以证明生成更快。
+- **受阻**注明失败阶段和重启验证条件。未构建仍算未试，模型缺该操作才算不适用。
+  按精度公布完整项数、适用项数及最佳组合部署。受阻项仍计入分母。
 
-## Two outstanding Qwen failures
+## 首批发布检查清单（Push 1）
 
-For Push 1, retain the stable packed 0.8B path and the working Qwen4
-SpecFerry path. The replacement experiments below are follow-ups. Preserve
-all holds regardless of the publication milestone.
+原始基线已合并，固定六个模型和既有调度，每个配置采用一种解码精度。
+12 月 20 日队列保留此前 26 个任务，新 59 个完成 55 个。
+[3 个 E4B 后续任务](../performance/context-pilots.md#e4b-近容量检索)
+于 12 月 21 日完成。余下例外为 [14B W4 分组检索](deployment-history.md#更大的-gemma-模型)，
+计时仅供诊断。任务数含探测及成组请求，须按单请求统计覆盖。
 
-### Qwen3.5-0.8B mixed-width repeatability
+**A. 12 月 21 日证据复核**
 
-**A replacement is plausible. The original graph stays on hold.**
-In the [row-swap control](../performance/qwen35-performance.md#repeatability),
-31 of 33 comparisons changed Q/K/V, starting at zero-based row 77 regardless
-of which text occupied it. Restoring the input produced a peak error of
-0.07422 above the 0.05 diagnostic guard. The layer-21 front alone can drift
-before the recurrent solve or asynchronous copy. Exposing intermediate outputs
-changed layout and memory and gave two stable 32-pass runs with identical
-weights. This narrows the search to the compiled front and buffer use. It
-does not identify a bad kernel or explain the earlier 36.6% state deviation.
+- [x] 核对[七档请求](../performance/context-scaling.md#发布覆盖范围)和
+  [同条件 Session 筛选](../performance/context-scaling.md#同条件-session-初筛)。
+  入选执行均有通过和释放证据。单次、重复、诊断及容量不可用分记。
+- [x] 核对[功能](model-portfolio.md#各模型的优化进展)及
+  [360 份短答](model-portfolio.md#解码质量筛选)。
+  保留两次 ACK 失败和 14B 宽图停用限制，禁重启旧控制器。
 
-1. Compare archived layouts, memory lifetimes, padding and convolution inputs.
-   Use the stable instrumented graph as a diagnostic control only.
-2. Try a new M64 layer-21 front and matching downstream width, carrying the
-   convolution history and recurrent state across blocks. If it drifts, use
-   serial M1 for that layer. Keep layer 8 serial independently due to its
-   [12.202% parallel state error](../performance/qwen35-performance.md#repeatability).
-3. Require two fresh 32-pass fixed-input sequences with bitwise repeatability,
-   shifted content, reset and nonzero history. Compare layers 17–21 against
-   the serial reference, then the entire request and first Decode. Any repeat
-   drift blocks that build. A changed arithmetic order needs its own error report.
+**B. 源码证据**仅适用于旧代码，含 3 项主机 C++ 检查、33 项 Rust 测试、47 项 Python 检查及后续台账与放置检查。
+
+**C. 专项验证**
+
+| 检查 | 证据与处理 |
+|---|---|
+| 12B Session W4 | 已完成。C1024 跑 896/16、896/128，C2048 复现两回答并完成 896/1024。用[同条件对比](../performance/context-scaling.md#同条件-session-初筛) |
+| Qwen4 C512 W4/W6 | 已完成 64/16 和 384/16。[组合图](model-portfolio.md#各模型的优化进展)每输入 3 次均复现至 EOS 的全部 ID。保留配对对照 |
+| 共用请求规划器 | G 用同一稠密适配器跑 Qwen3.5-9B W4 与 14B W6。混排 64/16、384/16、64/6 均匹配原回答或 6 ID 前缀。单独 64/16 与各批一致。仅覆盖两个系列，混合上限移植须再验证第二个适配器 |
+| 14B W4 | G 的 6 个诊断任务均已释放。保留检索分歧和宽图停用限制 |
+| E4B W8 | 如下更改放置后，E 的 4 个 C1024 M128/M1 任务均已释放。保留 G 原暂存失败和 C512 M128、C2048 M1 对照 |
+| 14B W6/W8 | F 已释放两次初测、W6 C2048 的 5 请求组及 W8 C1024 的 3 请求组。W8 补齐 513 和 896。W6、W8 的 896/128 分别预计 104.80、75.06 s，均暂缓 |
+| 容量排除 | Push 1 排除 [12B](#gemma4-12b-w8-c2048-试编) 和 [14B](#gemma4-14b-a4b-固定-kv-预算) 的 W8 1025/16、1920/16，保留全部 4 条零运行记录 |
+
+**E4B W8 C1024 放置复核。** G 在接触设备前停止暂存该组。
+第 2、3 卡（从 0 起）核 0 的 M1 和 M128 合需 567、561 MiB。
+含预留每卡峰值估算 4411 MiB，上限 4800 MiB。按编译成本离线重算，仅将各卡的 M128 层 21、32
+从核 0 移至核 4，预计两卡每核峰值分别 527.65、523.49 MiB。
+打包器与 Rust 运行器现已采用相同 W8 C1024 特例，M1 与 W4/W6 不变。
+用 `--ple-bank` 配已核验的 W8 C512 M128 写层图组，复用逐层嵌入投影。
+离线核查 90 个绑定，对照此前空闲快照，每核至少余 96.40 MiB。
+
+F 释放后，E 按实时空闲量核验 90 个绑定。启动前四卡各自最小预计核余量为
+164.94、128.65、111.85、96.40 MiB。E 通过 64/6 初测、384/513/896 窗口、
+896/64 和 896/128。配对的两种调度输出 ID 均相同，实际仅 513 改变尾部调度。
+两队列均清空并以状态 0 退出。见[部署对比](../performance/context-scaling.md#gemma-的宽度容量和部署)。
+
+[发布台账](../performance/context-scaling.md#发布覆盖范围)含两组终态。发布时范围内无待执行项，
+不代表精度等价、受限容量可用或后续改动已验证。
+
+## 整模部署进展
+
+[功能复核](model-portfolio.md#各模型的优化进展)按生成、状态检查和放置区分部署。
+[台账](../performance/generation-coverage.tsv)保留早期发布所选配置。
+
+### 扩大范围前的功能检查
+
+- **Gemma 尾块。** 比较整块提示和多 1 行的提示，同记 TTFT、第二个 token 等待及墙钟时间。
+  [C2048 研究](../performance/context-scaling.md#跨模型-prefill)观察到短 M1 尾块可令首 token 更晚但整次更早结束。
+- **E4B 读层。** [M48 第 24 层](../experiments/gemma-prefill.md#精度与共享读取层的隔离实验)
+  仅 K/V 分组时逐位一致，其他输入也分组时相对 L2 变化 3.43%。
+  目标宽度的局部及全局历史都通过前，宽读层端口分开。生成 ID 相同不能验证写层 KV。
+- **Qwen3.5。** 不满块时卷积、递归和 KV 只保留有效行。
+  [早期 L0 筛选](../performance/context-pilots.md#qwen35-9b-首个递归层)
+  不能验证新精度或新编译。W6 对比见下。
+- **Qwen4。** 每种精度内对照[已验证的 M1 路径](../../../TODO.md#下一批测试)比较调度改动，
+  检查实际路由及状态。
+
+## Qwen3.5-9B 投影精度
+
+12 月 27 日，四层 W6A16 C512 回放用 385 个真实 Prefill token 和一次追加。
+各形状均能复现自身输出。在 CPU 卷积及递归更新**之前**检查投影。
+首个错误行位于每块内固定偏移，行号从 0 起。
+
+| 对照 M1 | 386 行中变化数 | A 通道 0–15 | B 通道 0–15 | 两类位置共有的 token ID 数 |
+| --- | ---: | ---: | ---: | ---: |
+| M64 | 168，槽 36–63 | 0.344 | 0.358 | 39 |
+| M128 | 276，槽 36–127 | 0.354 | 0.351 | 31 |
+
+A、B 两列仅统计受影响行的余弦相似度。参考用原 BF16 投影权重按 FP32 求值，再舍入至 FP16。
+M1 两投影均约 0.99997。共有 ID 既出现在受影响位置也出现在正常位置。
+在 L0，同一 token 的 M1 投影不随位置改变。
+
+仅列 12288–12303 和 12320–12335 有异，每行其余 12,320 个元素（含各门另一半）逐位一致。
+M64 与 M128 在 128 行块的槽 64–99 不同。追加投影匹配 M1，递归输出仍有差异（相对 L2 约 0.025）。
+对照实际 W6 系数，用后 16 列的量化整数和前 16 列的缩放、零点重算，
+可复现 8,832 个异常值（相对 L2 0.00089，无超差）。照搬后 16 列的浮点输出有
+8,147 个超差。证据指向整数权重和量化参数取自不同列，尚未区分编译、驱动或硬件原因。
+20 个短提示答案均相同也无法证明长历史状态正确。
+
+**窄矩阵实验。** M128 单核、输出宽 32，每行复制同一输入。K 为 2048、3072、
+4096、5120 时，首错槽分别为 80、48、36、36，均只影响前 16 列。
+K5120 的前 4096 列和余下 1024 列分开存放，仅对前一段模拟错列便可复现。
+这与按 K 分块有关，无法用同一个元素上限解释。合并 A、B 为 64 列，
+或把四个投影全部合并，两种方案的 L0 在真实 128 行和同一行重复 128 次时均逐位匹配 M1。
+未改变权重精度、门顺序或递推运算。
+
+M32 避开了这些槽，386 行 L0 投影均逐位匹配 M1。Prefill 末尾及追加后卷积、递归和 KV 状态相同。
+L0–3 的 Prefill 隐藏值最大绝对差 0.00024414，追加隐藏值完全一致。
+两次重复中 M32 与 M1 的 Prefill 分别 2.69–2.80、14.98–15.12 s（中位数比 5.48×），
+单次追加 56.8–60.7、38.0–38.8 ms。四层计时和精度不可外推至全部 32 层。
+
+后续四卡 W6 C2048 跑全 32 层。加载 1 次（205.26 s），18 个请求，输出上限 6。
+输入 513、1,025、1,920 时，M32 的 TTFT 为 27.24、52.45、95.70 s，
+原流水线与 M32 到 EOS 都返回相同 3 个 ID，TTFT 比为 2.18×、2.23×、2.28×。
+M128 为 22.75、43.84、79.78 s，多了逗号。旧上限为 16。
+384 输入的 M32 共 3 次，TTFT 19.58–19.74 s，触及较低上限，只能比较前缀。
+这些结果仅核查输出。随后以同一条 257 行输入加一次强制追加，逐层与各自 M1 比较。
+
+| C2048 全 32 层 | 首个逐位差异 | 首个状态超差 | Prefill 隐藏值超差 | KV 超差 | 卷积超差 |
+| --- | --- | --- | ---: | ---: | ---: |
+| W4 M128 | L3 隐藏值 | L11 KV | 70,347 | 4,479 | 348 |
+| W6 M32 | L3 隐藏值 | L8 卷积 | 34,731 | 1,962 | 257 |
+
+每项分母依次为 33,685,504、4,210,688、786,432。两种精度的递归值都在容差内，
+追加隐藏值仍有 98 / 79 处超差。W4 的 L3 输入、KV 逐位相同，21 行输出不同，
+最大绝对差 0.000488。窄投影和 Attention 须分别验证，以上历史 TTFT 仅供诊断。
+
+**同输入的正确对照。** 保留 M128 投影和 FFN，24 层递推按块分发，Attention 每次仍执行
+一行，跨块保留 M1 的输入缓存。W6 另将每个递归层的两门合并。W4 和 W6 各 32 层，
+257 行加一次强制追加，隐藏值、有效 KV、卷积与递归状态共 176 份、68,993,024 个元素，
+每种精度均与本精度的 M1 逐位相同。此处逐行执行 Attention 只用来定位误差。
+
+W4 L3 固定隐藏输入、旋转位置和有效 KV，仅改变 KV 所在的槽位及可见位置，28 个不同的
+输出均随槽位切换。前 256 行先算本块 K/V，再把本块已见行放回连续前缀，另选当前行，
+可复现 M1 的 256 行。若当前行也跟在前缀末尾，21 行仍有差异。
+这说明物理布局会改变结果，尚不能区分 Softmax 和后续加权求和的舍入顺序。
+该两次执行的对照不直接代表单次改图的速度。
+
+### 一次执行内把当前行与历史分开
+
+单次调用也能使宽图与逐行计算一致。图内同一块 K/V 被引用两次。掩码选择
+已提交的前缀、本块中当前行之前的有效行和第二份中的当前行。每个位置只可见一次，
+主机只提交一份有效 K/V。滑窗按逻辑位置淘汰。共享层直接读所有者已经提交的 KV。
+代价是宽图的历史输入从 C−M 缩至 C−2M，位置超过 C−2M 后改用 M1。
+例：C2048、M128 的最后一个完整宽块起点为 1792，可处理到第 1920 行。
+
+| 纯 SpecFerry，C2048 | 对本精度 M1 核对的范围 | 逐位结果 |
+| --- | --- | --- |
+| 9B W4 M128 | 257 行加一次追加，四卡连续各 8 层，含隐藏、KV、卷积和递归状态 | 串行、流水各 176/176 |
+| 9B W6 M32 | 同输入、相同检查，原 A、B 门分别投影 | 176/176 |
+| 9B W6 M128 | 同输入、相同检查，24 个递推层各自合并 A、B 门 | 176/176 |
+| 0.8B W6 M64 | 128 和 81 行各加一次追加，L8 维持 M1，24 层 | 各 132/132 |
+
+单层 L3 同输入含读写，9B W4 的 256 行为 5115.38→195.34 ms，0.8B W6 的 128 行
+为 1916.40→99.90 ms。分别相对逐行执行快 26.19 和 19.18 倍，各测一次。
+更长试验复用了部分隐藏输入，不作真实请求计时。全层数字是状态核对，
+首个输出到 EOS 的质量、性能另看[生成对照](../performance/context-scaling.md#四卡连续层流水)。
+复现使用 `attention.tsv` 标识的新图和 `--repeat-current-kv`，旧图仍可独立使用。
+
+0.8B W6 的三条真实请求，M1、逐行 Attention 的 M64 和修正后 M64 的输出 ID
+完全相同。只有 128 输入的会议题答对，12 个 token 到 EOS。另两题同样把 HOLD
+答成 READY、把 44−13+6 算成 35，不能当作通过。会议题的 TTFT 为 34.07、16.00、
+3.11 s，整请求为 37.20、19.59、6.85 s，各测一次。与 M1 的 10.97× TTFT
+和 5.43× 整请求提速包含换图及按块分发。旧 M64 本身有状态误差，不能从这些数字
+推断修正误差就快了十倍。本机证据为 `small-attention-ODq5QyHL/evidence/s6-generate.metrics`
+和 `repeat-generation-kiTPnTqM/evidence/s6gen-perf.json`。
+
+### Gemma4-E4B 的归一化和注意力
+
+W6A16 C2048 另有一个差异。M1 的残差加法与归一化被融合，M128 在同处的表达不同。
+导出时用 `--match-attention` 把 M1 三处残差写成 `x - (-y)`，在写入 KV 的 M128 层
+把当前行与前缀分开。共享读取层仍读有效历史。两种改动不涉及升精度。
+
+| 核对新 M1 与新 M128 | 结果 |
+| --- | --- |
+| 前 6 层，64、23 行各追加一次 | 隐藏值与 KV 共 2,004,992 项逐位相同 |
+| 全 42 层，64 行追加一次 | 43 份隐藏值与 KV，共 8,852,480 项逐位相同 |
+| 全 42 层，513 行追加一次 | 跨过 512 行滑窗，43 份共 70,002,688 项逐位相同，含 14,737,408 项 KV |
+| 四卡贪心生成 | 23 行算术题均答 42 并结束。64 行请求的 8 个输出 ID 相同，达到输出上限 |
+
+新 M128 的五条独立请求均在 16 个 token 内到 EOS，与单卡纯 Session 的 ID 一致。
+下表为 C2048，纯 SpecFerry 各一次，Session 复用同输入同上限的 `e6-edges`，
+前两行取两次中位数，其余一次。时间单位 s。最后一列是两者 TTFT 之比。
+
+| 输入 / 输出 | SpecFerry TTFT | 第二个 token 等待 | 总耗时 | Session TTFT | 相差 |
+|---|---:|---:|---:|---:|---:|
+| 64 / 12 | 7.831 | 4.529 | 19.367 | 0.279 | 28.03× |
+| 384 / 12 | 15.486 | 4.416 | 26.939 | 0.864 | 17.92× |
+| 513 / 3 | 22.799 | 4.486 | 27.985 | 1.145 | 19.90× |
+| 1025 / 3 | 38.057 | 4.498 | 43.254 | 2.256 | 16.87× |
+| 1920 / 3 | 61.138 | 4.386 | 66.233 | 4.244 | 14.40× |
+
+同次算术题 M1 / M128 的 TTFT 为 19.075 / 7.802 s，第二步等待 0.698 / 4.546 s。
+宽图后的第一次追加明显变慢。三 token 回答的平均 Decode 受此影响，不能代表稳定速度。
+证据见本机 `exact-history-GqWWcMER/evidence/gemma-history-{snapshot,session.json}`。
+
+对照基准也改了。64 行时原 M1 与新 M1 的前三层有 121 处隐藏值或 V 超差。只改残差时，
+新 M1 对原 M128 在前六层还有 39 处超差，首次在 L3。两项改动合用才消除所测差异。
+按检查点权重以 FP32 求参考，64+1 行 L5 原、新 M1 的相对 L2 为 0.010874 和
+0.010872，23+1 行为 0.009947 和 0.009929。不能据此声称复原旧 M1 或推广到 W4、W8。
+
+用 `--qwen-row-replay` 复现，再用 `specferry analyze output --row-elements`
+比较 L0 投影、混合值和层输出。本地报告含 `delta-boundaries.csv`、`delta-gates.csv`、
+`delta-slots.csv` 和 `state-summary.csv`。完整请求见[跨模型计时](../performance/context-scaling.md#跨模型-prefill)。
+
+## 两项待查的 Qwen 故障
+
+保留打包 0.8B 和 Qwen4 的 SpecFerry 对照。后续成功不能解除任何停用限制，旧包也一样。
+
+### Qwen3.5-0.8B 多宽度可重复性
+
+**替代图通过 L21 检查，原图继续停用。**
+[换行对照](../performance/qwen35-performance.md#重复性)中 33 次比较有 31 次 Q/K/V 变化，
+均从第 77 行（从 0 起）开始，与文本无关。恢复输入后峰值误差 0.07422，超过诊断阈值 0.05。
+仅第 21 层前段就能在递推求解或异步复制前漂移。暴露中间输出后布局和内存改变，
+同权重两组各 32 轮均稳定。排查范围缩至编译后前段及缓冲使用，尚未定位错误内核，
+也未解释早先 36.6% 的状态偏差。
+
+**12 月 27 日，新 C2048 M64。** 各精度新开两个进程，每进程 32 次比较（含输入移位及重置）
+均逐位复现 L21。L17–21 在 127 行及一次追加上通过 M1 对照。
+因[此前偏差 12.202%](../performance/qwen35-performance.md#重复性)，L8 保持串行。
+下表各次均跑相同 128 个真实 ID、全部 24 层，再追加相同强制 ID。
+时间为两次带剖析回放的均值（s）。
+
+| 解码 | M1 / M64 Prefill | M1 / M64 追加 | 卷积超差 / 442,368 | KV 超差 / 786,432 |
+| --- | --- | --- | --- | --- |
+| W4A16 | 34.20 / 3.31 | 0.267 / 0.746 | 422 | 25 |
+| W6A16 | 39.43 / 3.56 | 0.296 / 0.783 | 643 | 49 |
+| W8A16 | 34.82 / 3.46 | 0.276 / 0.743 | 139 | 29 |
+
+超差数仅计 Prefill 状态。隐藏值、追加隐藏值和递归元素均在既有容差内。
+三种构建的 KV 均在 L11 首次超差，追加后卷积仍有 266/476/113 个元素超差。
+新构建解决了已测输入的可重复性，状态等价待查。保留原停用限制和新诊断标记。
+W6 调换 L7 的两组输出后，原本就串行的 L8 随输入复现不同卷积值。L3–11
+仅将 Attention 调为 M1，其他层保留原调度，原序和轮转输入各 128 行加一次追加，
+隐藏、KV、卷积与递归均逐位一致。尚未证明 Attention 内哪一项运算最先产生偏差。
+同精度扩至 24 层，用 128、81 行各追加一个固定 ID，M64 保留 L8 串行、
+Attention 逐行，其余层照旧。两次共 264 份隐藏输出和追加前后状态与 M1 逐位一致。
+这验证了替代方案，不代表宽 Attention 已修复。
+原始结果见 `.cache/reports/portfolio-1226-2335/` 下的
+`state-summary.csv` 及 `state-details.csv`。
 
 ### Qwen4-9B-A3B Session
 
-**A shape workaround exists for one fragment. Safe repeated execution remains open.**
-The [C128 W8 layer-3 Session](../experiments/qwen4-decode-investigation-results.md#official-llm-session)
-with compiled widths [1,128] chose 3763 instead of 290 for one row. The first
-Decode after three rows produced nonfinite logits. Removing the experts did
-not resolve the one-row failure. M128 alone and [8,128] handled the logical
-single row. On the real 96+15 replay the latter matched 14/16 FP32 slice IDs.
-On a separate four-position control the M8 and [8,128] builds agreed bitwise
-on all 16,384 FP16 logits. In the archived 96+15 replay, [8,128] matched
-M128 bitwise on the first row and M8 on the following 15. All 16 slice
-IDs agreed across these three builds. Internal dispatch remains unobserved.
-The four-layer [8,128] fragment took about 61.8 ms per incremental row against
-31.1 ms for SpecFerry. Neither path included the full vocabulary projection.
+**单个片段可通过调整形状避开错误，重复执行安全性仍未验证。**
+[C128 W8 第 3 层 Session](../experiments/qwen4-decode-investigation-results.md#官方-llm-session)
+编译宽度 [1,128] 时，单行应选 290 却选 3763，3 行后首次 Decode 产生非有限 logits。
+去掉专家仍有单行错误。仅 M128 和 [8,128] 能处理逻辑单行。
+真实 96+15 回放中后者匹配 14/16 个 FP32 词表切片 ID。
+另一次 4 位置对照，M8 和 [8,128] 的 16,384 个 FP16 logits 全部逐位一致。
+存档 96+15 回放里，[8,128] 首行逐位匹配 M128，后 15 行逐位匹配 M8。
+三构建的 16 个切片 ID 相同。内部调度未观测。四层 [8,128] 片段增量每行约 61.8 ms，
+SpecFerry 为 31.1 ms，均不含完整词表投影。
 
-Separately, the [repeated two-layer M8 Session](../experiments/qwen4-decode-investigation-results.md#decision-and-outstanding-checks)
-timed out during shutdown and device memory did not return, even though
-all 65,536 final FP16 logits matched the successful run. See the offline
-comparison in `.cache/rk1828/queue-1220-1255/evidence/session-feasibility.md`.
-A fresh post-reboot
-single-layer M128 pass reproduced 4096 logits and released memory. It did not
-test the failed lifecycle. **Do not retry the held workload.** Compare archived
-shape dispatch, masks, state ports and destruction sequences offline. Require
-a separately cleared lifecycle and a distinct supervised candidate before
-device work. Require finite outputs, retained history, reset, shutdown and
-delayed release before any larger conversion. Keep Qwen4 SpecFerry independent.
+另一次[两层 M8 Session 重复运行](../experiments/qwen4-decode-investigation-results.md#结论及待核查项)
+关闭超时，设备内存未归还，尽管最终 65,536 个 FP16 logits 全部匹配成功运行。
+离线对比见 `.cache/rk1828/queue-1220-1255/evidence/session-feasibility.md`。
+重启后新单层 M128 复现 4096 个 logits 且释放内存，未测失败的生命周期。
+**禁止重试停用负载。** 离线比较存档形状调度、掩码、状态端口和销毁顺序。
+上板前须单独确认生命周期可用，并另选受监督候选。
+扩大转换前须验证输出有限、历史保留、重置、关闭和延迟释放。Qwen4 SpecFerry 保持独立。
 
-## Gemma memory and MoE feasibility
+#### Qwen4 Session 回调
 
-The following estimates use actual M1 weight file sizes, with decoder sum D
-and head sum H in MiB. Assume a second decoder bank of equal size, one head
-and perfect four-card balance. The estimate excludes workspace, KV, IO,
-staging and SDK copies. The 768 MiB column adds the existing planning reserve
-once per card. Compare against the previous **5083.70 MiB** warm free DDR per
-card. Recheck actual per-core and per-card plans before any load.
+Qwen4-9B-A3B W8A16，C128，M4/M128，RKNN3 1.2.0a1。
+双核 `raw-4` 诊断在 PLE 前导出 L0，同时计算 L1–3。
+预计算 FP16 输入遵守[嵌入检查](../../../framework/devices/rk1828/README.md#session-嵌入输入)。
+无 EOS 条目时，直接 FP16 与按位置查 token 均约 11 ms 后收到 `RKLLM_RUN_ERROR`。
+SDK 调用返回 0，却无隐藏张量。须分别查结果状态、张量回调及历史。
 
-| Model | Decoder | D | H | (2D+H)/4 | With reserve |
+保持原换行 ID 198、不忽略 EOS，仅加一个占位 EOS ID（0）便恢复 96 行查表，
+与早先换行 ID 1、忽略 EOS 的试验逐位一致。早期设置下直接输入与查表也逐位一致。
+各测一次，含回调的整个探测耗时分别 171.72、172.37 ms。
+强制单行追加 15 次，平均 24.04 ms，历史增至 111。
+对照单次 111 行调用，909,312 个值全部通过（atol 0.01、rtol 0.05、最大差 0.00390625）。
+对照 SpecFerry，PLE 前后分别有 27、25 个值超差，均在提示内。仅供诊断。
+逐次跟踪和比较见 `qwen4-raw-steps`。
+
+独立八核 Session L1–7 接 SpecFerry L0 和 PLE，10.024 s 后报错，无张量返回。
+事前事后 W8 对照均通过。该包继续停用。仅凭耗时不能定因，该段已有两个 EOS 条目。
+
+`qwen4-session-pair` 中两个新双核段各接收 96 个提示行和 15 次强制追加。
+下表末 16 行按相同容差对照 SpecFerry。第三行将首段保存的输出代替参考输入，仅计后段。
+均为诊断，不含准备。
+
+| 分段 | 96 行 ms | 每次追加 ms | 余弦 | 超差 / 131,072 |
+|---|---:|---:|---:|---:|
+| L1–3 | 551.77 | 31.02 | 0.999071 | 691 |
+| L4–7 | 719.41 | 39.79 | 0.999308 | 853 |
+| L1–3 后接 L4–7 | 717.79 | 39.92 | 0.996298 | 8,953 |
+
+两个 Session 共驻首卡核 2–3、4–5 时，L7 全部 909,312 个值逐位匹配分段回放。
+清空全部缓存后，786,432 个提示值均逐位复现。两次 Session 调用合计 96 行 1,278.49 ms，
+强制追加平均每次 71.28 ms。见 `qwen4-resident-pair`。仅一个序列和一次重置。
+
+拆分同时改变核数、图边界及词表元数据，无法分离原 L1–7 故障的影响因素。回放未测文本生成。
+
+#### Session 输出对图写法的敏感性
+
+> **研究结论**　几乎不改变计算语义的图变换，也能稳定改变 NPU 的执行效率。
+> 即使算术量和有效输出相同，也值得独立测试等价图写法。
+
+Qwen4 使用常量 Gather 交换相邻隐藏行，再由消费端恢复顺序。
+7 个独立回放的解码段耗时变化方向一致，恢复行序后仍须验证数值是否等价。
+应把图表示与输出量分开验证，具体涉及哪个编译步骤或运行时操作仍未确定。
+
+核对完整有序张量和下一消费方，计入所有还原开销。检查数值漂移、状态复用及首次单行追加。
+局部加速不能证明生成更快。原卡 3 核 4–5 上的 L32–35 即使单独运行，也在推理后销毁上下文时卡住。
+原放置和尾段组合放置均继续停用。
+
+#### Qwen4 混合 Session 卸载故障与停用限制
+
+12 月 27 日，W8A16 C128，96 输入加一步。设备 0 核 0–3 的新末段单跑、与 L32–35 同跑、
+与完整 L4–39 后段同跑均产生预期 ID（18103、11）并释放全部内存。后段用已保存的 L3 结果。
+至 L31 连续 7 个边界的 97 × 8192 个 FP16 值均与同输入的早期固定 Gather 回放逐位一致，
+与直接输出**未逐位一致**。L31 直接输出和还原输出余弦 0.999537，
+794,624 个元素中 130,100 个超出绝对 0.01 加相对 0.05 的容差。
+对 SpecFerry 的余弦分别 0.916652、0.915772。无 Gather 时已与 SpecFerry 有差异。
+
+在设备 3 实时运行 SpecFerry L0 和逐层嵌入前段时，10 个 Session 生成预期两 ID。
+全部历史从 96 增至 97，复用 96 项。首先卸载的 L36–39 销毁 Session 返回成功，
+但直至监督器停止进程，销毁上下文始终未返回结果。程序尚未保存完整计时和隐藏张量。
+另有 6 个请求暂缓。
+
+**混合执行，仅供诊断。** 两次跟踪均实时运行 SpecFerry 前段且卸载故障。
+下列主机计时仅保留作故障分析，排除 Session 调用外工作。
+即使释放正常，混合运行也不得用于[性能对比](../deployment/inference-roadmap.md#测量规则)。
+
+| Session 调用内主机耗时 | 早期直接输出 ms | 固定 Gather ms |
+|---|---:|---:|
+| 前 96 行，L4–35 | 5788.25 | 1406.12 |
+| 前 96 行，L1–39 及输出头 | 7047.47 | 2654.52 |
+| 首次追加，L1–39 及输出头 | 415.71 | 289.25 |
+
+后续诊断须在**卸载前**核查完整隐藏状态并暂记时间。两次跟踪均排除在纯后端结果外。
+
+**完整混合放置继续停用。** 第 1、4 卡空闲 DDR 仍比基线少 1471.58、189.81 MiB。
+第 4 卡尚未进入正常前段卸载。最初两次健康检查均报四芯片健康，
+十多分钟后 PCIe 节点仍在，设备 0 却报零芯片。刚停机时查询成功不足为据。
+保留证据，须重新启动并[重做对照检查](../deployment/inference-roadmap.md#再次上板前)。
+仅重启不能批准故障放置。
+
+## Gemma4-14B-A4B 数值边界
+
+**SpecFerry，W6A16 C512。** 相同 384 个真实 ID 下，固定 M128 与常驻 M128/M1 包的 L0 KV 一致。
+首个隐藏元素超过 `0.01 + 0.05 * abs(reference)` 在第 69 行，此时选中专家仍为相同 8 个。
+第 103 行第 8、9 名分差由 0.00003052 降至零，并列使专家 46 换为 16，
+2,816 个隐藏元素有 492 个超差，占 L0 的 496 个超差元素中的 492 个。
+11,520 个层与行组合中 2,013 个更换了专家集合，L29 占 132/384。
+路由分数接近会放大已有偏差，首次不一致早于集合变化。
+
+**固定输入再查 L0。** 同一份前 128 行、残差和路由分别交叉替换。第 69 行可由路由权重差异
+重现，第 81 行可由残差差异重现。只换 FFN 没能重现原差异。第 103 行 FP32、BF16 参考
+均选 16，与四维双宽图相同。128 行隐藏值对 BF16 的相对 L2，固定图 0.028164，
+双宽图 0.028055。原始逐位差异仍在，不能用两张量化图彼此的偏差判定哪一张更准。
+另有老版二维双宽图把路由概率和算成 1.52–22.19，须与这个并列问题分开。
+
+**保持固定 M128 的结果。** 把 Attention 与 FFN 的宽度选择分开。固定 M128 Attention，
+M1 用四维双宽图，FFN 在 M128 与 M1 间共用一份权重。六层 256 行与原固定 M128
+完全相同。再验 6、15、30 层，最后用 384 行追加一个相同 ID，三种调度各查 480 份
+KV、分数、路由和隐藏值，均逐位一致。每种调度 11550 个层与行组合都各选 8 个专家。
+这是同部署调度等价性，不能证明追加时与其他 M1 包内部状态相同。
+详见[四卡流水实测](../performance/context-scaling.md#gemma4-14b-a4b-四卡流水)和本机
+`prefill-critical-1227/moe/reference/results.md`。
+
+**扩到 C2048 后的滑窗。** 逻辑窗口 1024 包含当前行。每个滑窗层的 M128 图保留
+1024 个历史位置和当前 128 行，M1 图保留 1023 个历史位置和当前行。按绝对位置取
+旋转表，以掩码隐藏过期或未生效的行。每六层的最后一层为全局注意力，保留完整上下文。
+两种宽度的 Attention 使用独立静态图。只在同一层的 FFN 共用权重。
+
+W6A16，先查 L0 和 L5，再查 1、6、15、30 层。1152 行并追加 1 行，完整 30 层的
+三种调度各核对 1200 份张量，含 231,706,880 个值，调度间逐位一致。34,590 个层与行组合
+各选 8 个专家。扩大范围后，前 1、6、15 层的 40、240、600 份张量也逐位相同。
+首六层另用 256+1 对比 C512，M128 逐位相同，M1 最大绝对差 0.03125，未超原容差，
+所选专家集合相同。只验证了前述输入，不能外推至任意长度或其他检查点。
+
+旋转表作为图输入。L12、18 的离线参考样例前 512 行 cos 与其他滑窗层各有 19,936 个值不同。
+部署始终使用与基准相同的 L0、L5 两张表。原配置 200 次重算均支持 L0，
+改用另一种矢量余弦精度可逐位重现异常表，但未证实原进程的触发原因。保留异常样例，
+不将其作为同输入参考。证据见本机 `prefill-critical-1227/moe/long/rotary-check/` 和
+`moe-long-stages-jEtIcd4Q/evidence/`。
+
+**四段纯 Session，W6A16 C2048，12 月 27 日修订。** 保留确定性排名，将排名归约改到轴 1，
+路由投影沿输入维切两份后求和（`--router-layout split-k`）。四卡各一段，三条 128 行请求
+使用 M128，生成用 M1。无参考注入，贪心上限 16，包含停止 ID 的完整输出均与同检查点 BF16 逐位一致。
+初始化 64.70 秒另计。每题一次，按原顺序在同一进程重置。退出、延迟释放及已知正常模型复查通过。
+
+| 问题 | 正文 | 输出数 | TTFT（s） | 等第二个 token（s） | Decode（tok/s） | 总计（s） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 博物馆 | 松林博物馆 | 8 | 0.685 | 0.060 | 16.61 | 1.107 |
+| 列车 | 09:15 | 6 | 0.654 | 0.059 | 16.93 | 0.950 |
+| 取书码，未参与修复 | 7394 | 5 | 0.671 | 0.059 | 16.91 | 0.908 |
+| 重置后重答博物馆 | 松林博物馆 | 8 | 0.655 | 0.059 | 16.84 | 1.071 |
+| 会议，128 输入 | 正确 | 16 | 0.694 | 0.063 | 16.78 | 1.588 |
+| 会议，384 输入 | 正确 | 16 | 2.007 | 0.061 | 16.66 | 2.907 |
+| 检索，1025 输入 | 蓝绿 | 7 | 5.389 | 0.061 | 16.40 | 5.755 |
+| 追问，164 输入 | 1863 | 5 | 1.304 | 0.061 | 16.76 | 1.543 |
+
+后四次在另一次加载中逐题重置，均达到 EOS。前两道会议题和检索题的输出 ID 与原
+SpecFerry 记录相同，追问使用完整历史重算，与 BF16 相同。未逐层证明状态相等。
+同为四卡 W6 C2048，384 和 1025 输入时，旧 SpecFerry M1 的 TTFT 为 389.25 和
+1030.39 秒，分别为纯 Session 的 193.9 和 191.2 倍。
+[M128 与跨卡流水](../performance/context-scaling.md#gemma4-14b-a4b-四卡流水)合用后，
+首次实测降至 4.021 和 9.567 秒，分别为 2.00 和 1.78 倍。两题共 23 个输出 ID 全相同。
+详见 `gemma-wide-0FFQfYnM`、`gemma-direct-o104MiKO`、`pure-dialogue-G7nRKEmq`、
+`.cache/reports/prefill-accuracy-1227/gemma-validation/` 和 `moe-long-stages-jEtIcd4Q`。
+
+**边界检查。** 固定第 128 行对应的输入，将最后一个块切为 53 行。
+两个提示 L23 末行对参考的余弦从 0.495 / 0.627 升到 0.985 / 0.989。
+按 52+52+24 再追加一行与 52+52+25 重算比较，L23 末行余弦由 0.539 / 0.416
+升到 0.999975 / 0.986512。不同切块仍有偏差，博物馆按 52 行拆分首个 ID 为
+238350，完整 M128 为 100。以上时间仅作为独立 Session 参照。
+
+**原四段 Session，W6A16 C2048。** 重析两个 128 ID 提示、7 种块长及 3 个阶段边界，
+发现偏差随*调用内位置*变化。53–128 行块在 L23 对参考的逐行余弦中位数，
+偏移 0–51 为 0.975–0.987，其后为 0.735–0.841。上限 52 行时末行达 0.966、0.987。
+两个提示在全部 7 种长度都未精确答对。单靠选分块不能验证生成。
+四段独立重放查出两类错误。两题在 52+52+24 行后都选中 100，逐行追加 100 后
+均未选中参考 ID 45518，即便末段直接读取参考 L23 输出也错。52+52+25 重新计算同样
+129 个 ID 则均选对。另一方面，把同一末行放在槽 51、52，两个提示的 L23 余弦分别从
+0.970、0.988 降至 0.495、0.627。强制输入仅用于定位，不参与生成计时。
+
+| 纯 Session 单层 W6A16 | L0 / L5 单行追加余弦 | L0 / L5 前 128 行余弦 |
+| --- | --- | --- |
+| 原始确定性排名 | 0.972408 / 0.984276 | 52 起偏离 |
+| 更换排名归约轴 | 0.999957 / 0.999922 | 逐位同原版 |
+| 再拆分路由输入维度并相加 | 0.999961 / 0.999929 | 0.999880 / 0.999795 |
+| 改用加宽路由再取均值 | 0.999957 / 0.999922 | 0.999715 / 0.999814 |
+
+L0 是滑窗，L5 是全局注意力。表中参考为同一输入的高精度层结果。拆分后 L0
+最差行余弦为 0.99599，加宽为 0.98306。优先验证前者。原分核每份宽 32，
+与 [Qwen 门投影](#qwen35-9b-投影精度)的错列现象相似，原 Session 内部张量仍不可直接观测。
+用实际打包系数重建宽路由，槽 52–127 的首选专家与 L0/L5 观测分别符合 9/76、
+5/76 行。改用后半组整数和前半组量化参数后升至 76/76、74/76 行。
+这支持错列假设，尚不能确定出错的是编译器、运行库还是硬件。
+
+`.cache/reports/portfolio-1226-2335/` 下 `routing-layers.csv`、`routing-gaps.csv`、
+`session-drift.csv` 和 `session-chunks.csv` 使用新 SpecFerry 分层记录和已有 Session 记录。
+行号从 0 起。
+
+## Gemma 内存与 MoE 可行性
+
+按实际 M1 权重文件估算，D 为解码器合计，H 为头合计，单位 MiB。
+假设复制同等大小的第二组解码器权重、共用一个头，四卡完全均衡。
+不含工作区、KV、IO、暂存及 SDK 副本。末列每卡加一次现有 768 MiB 预留，
+对照此前每卡热态空闲 DDR **5083.70 MiB**。加载前重查实际每核及每卡计划。
+
+| 模型 | 解码 | D | H | (2D+H)/4 | 含预留 |
 |---|---|---:|---:|---:|---:|
 | Gemma4-12B | W4 | 6011.14 | 555.03 | 3144.33 | 3912.33 |
 | Gemma4-12B | W6 | 8772.35 | 810.03 | 4588.69 | 5356.69 |
@@ -225,603 +480,409 @@ card. Recheck actual per-core and per-card plans before any load.
 | Gemma4-14B-A4B | W6 | 10683.13 | 594.03 | 5490.07 | 6258.07 |
 | Gemma4-14B-A4B | W8 | 13799.23 | 770.03 | 7092.12 | 7860.12 |
 
-These are estimates for duplication. The actual [12B W4 plan](model-portfolio.md#resident-gemma4-12b-generation)
-already used **4831.59 MiB/card** with reserve and eight head slices. W6/W8
-M1 plans are 3675.20/4384.88 MiB. Before Push 1 qualify M1 and any wide path
-that already fits. Retain M1 alone if the second bank fails admission.
-The 12B W4 run with four serial layers took 36.98 s TTFT versus 10.92 s
-with all layers wide and a different head layout. Partial coverage can be costly.
+上表假设权重独立。[12B W4 实际计划](deployment-history.md#gemma4-12b-常驻生成)
+含预留、八片头已达 **4831.59 MiB/卡**。W6/W8 的 M1 计划为 3675.20/4384.88 MiB。
+另见[实际共享部署](model-portfolio.md#各模型的优化进展)。
+12B W4 留 4 个串行层时 TTFT 36.98 s，全层加宽且换头布局后 10.92 s。
+只覆盖部分层的代价可能很高。
 
-### Weight sharing and common subgraphs
+### 权重共享与公共子图
 
-**Why first.** The estimated duplicated 12B W6 bank exceeds historical free
-DDR by 273 MiB/card including reserve, even before adding the missing runtime
-costs. The equivalent gaps are 1632 MiB for 12B W8 and 1174 MiB for 14B W6.
-These are average deficits under perfect balance. The actual fit depends on
-the tightest card and core. Enabling a full wide path is a useful outcome even
-if the isolated kernel takes the same time.
+即使完全均衡，双份图组仍超历史每卡预算，12B W6 超 273 MiB、12B W8 超 1632 MiB、
+14B W6 超 1174 MiB。实际放置取决于余量最小的卡和核。
 
-1. **Prepare during P0.** Record compiler constants, workspace, live DDR and
-   head placement for the existing loads. Identify which layers have identical
-   precision, packing, scales and layout across widths. Check the public
-   runtime's allocation ownership and lifetime rules. Use the small W4 probes first.
-2. **Bound device duplication.** On 12B W4, use one local and one
-   global layer. Compare M1 alone, M128 alone, both independently loaded, and
-   both with a supported shared allocation or a single multi-shape graph.
-   Match cores and head layout. Subtract a warmed empty baseline, separate IO
-   and workspace, and measure the incremental cost of adding the second width.
-   A common file, equal values, fewer host mappings or shared scratch cannot
-   establish shared device weights.
-3. **Check correctness and cost.** Keep mutable state separate. Alternate
-   widths with nonempty history, reset and release in supported orders.
-   Verify valid rows, KV, first Decode and subsequent IDs against the same
-   precision. Measure setup, switch latency, steady Decode and request wall.
-   Stop if ownership is ambiguous, savings vanish or the deployment cannot
-   fit. Do not alias undocumented device buffers.
-4. **Expand only where justified.** Target all 48 layers of 12B W6 first.
-   Compare against the matching W6 M1 control. Then evaluate W8 and the
-   14B W6 MoE route if its representative layers passed. Extend to other
-   applicable precisions on demonstrated capacity or latency benefit.
-   If direct reuse is unavailable, try one shared fixed-width linear and
-   normalization path with history-specific attention as an
-   [llm.npu adaptation](../../../TODO.md#llmnpu-methods-to-revisit). Include all
-   added graph calls, layout conversions and transfers in the comparison.
+- **实测。** [一图两形状](deployment-history.md#双宽度共用一次权重分配)
+  实现权重复用，所测 SDK 拒绝调用方提供权重内存。12B 跑过 C2048 W4/W6 和 C1024 W8，
+  14B W6 C512 仍有[路由差异](#gemma4-14b-a4b-数值边界)。
+- **新部署。** 固定精度、打包、缩放和放置。比较各宽度单跑、两份独立分配及共享图。
+  测相对热基线新增的设备内存，分开 IO 和工作区。共用文件或主机映射不能证明设备复用。
+  可变状态独立，检查非零历史下切换、重置、释放及首次 Decode。
+- **两宽度无法共驻时**可考虑[共享固定线性块](../../../TODO.md#llmnpu可借鉴的方法)
+  配按历史区分的注意力。请求计时须含新增调用、转换、传输和切换。禁止复用未公开的缓冲区别名。
 
-### Multiple graph widths and binary tails
+### 多种图宽与尾块二进制分解
 
-**Keep this experiment even if direct weight sharing fails.** First estimate
-the benefit from real tail frequencies and existing timings. Then start on
-E4B W4, where M128 and M1 already coexist. Use 12B only after budgeting
-resident memory. Evaluate the graph formats and the dispatch policy separately.
+**即使直接共享权重失败，也保留此实验。** 先按实际尾块频率和既有计时估算收益，
+再从 M128、M1 已共驻的 E4B W4 开始。12B 须先算常驻内存。图格式和调度策略分开评估。
 
-- **Static widths.** Repeat M128 for full blocks. For the remainder
-  `r = input_tokens % 128`, consider M64, M32, M16, M8, M4, M2 and M1.
-  Execute the widths corresponding to set bits in descending order, advancing
-  the absolute position by the valid rows each time. For 493 tokens this is
-  `3 × 128 + 64 + 32 + 8 + 4 + 1`. An aligned prefix needs no tail graph.
-- **Dynamic shapes.** If supported, compare a single compiled graph accepting
-  a declared set of widths or integer multiples of a base chunk with repeated
-  calls to one static chunk. Check compiled constants and actual peak DDR
-  independently. A dynamic interface alone proves neither sharing nor speed.
-- **Dispatch policy.** Compare padded M128, the current M1 crossover, one
-  intermediate width and exact binary decomposition. Estimate total cost
-  using graph time, dispatch, history refresh, KV repacking and the effect
-  of extra resident graphs on Decode. Exact coverage may lose to padding.
+- **静态宽度。** 整块重复用 M128。对余数 `r = input_tokens % 128`，
+  在 M64、M32、M16、M8、M4、M2、M1 中按二进制置位从高到低执行，
+  每次按有效行推进绝对位置。493 个 token 即 `3 × 128 + 64 + 32 + 8 + 4 + 1`。
+  整块前缀无需尾图。
+- **动态形状。** 若支持，将可接收指定宽度集合或基础块整数倍的单张编译图与反复调用单个静态块对比。
+  独立核查编译常量及实测 DDR 峰值。动态接口本身不能证明共享或提速。
+- **调度策略。** 比较填充 M128、当前转 M1 的阈值、单个中间宽度和精确二进制分解。
+  估算图耗时、派发、历史刷新、KV 重排及额外常驻图对 Decode 的影响。精确覆盖未必赢过填充。
 
-Use a CPU planner to check all 128 remainders and shortlist useful widths
-before compilation. Start with remainders 0, 1, 3, 64, 65 and 127. The last
-case needs seven exact calls but only one pad row. Preserve position, causality,
-reader ownership, recurrence and first Decode. Compare full requests on real
-inputs, including a held-out tail. Add a width only when its measured benefit
-covers the extra memory and switching cost. Keep M1/M128 as the fallback.
+编译前用 CPU 规划器检查全部 128 种余数，筛选有用宽度。先测 0、1、3、64、65、127，
+其中 127 精确分解需 7 次调用，填充只需 1 行。保留位置、因果关系、读层权属、递推和首次 Decode 语义。
+真实输入整请求对比，含留出尾长。仅在实测收益足以抵偿额外内存和切换时加宽度。保留 M1/M128 回退。
 
-### Gemma4-14B-A4B first screen
+### Gemma4-14B-A4B 初筛
 
-**December 20 hold.** Card 0 returned `ACK_FAIL` while fetching the W6
-C512 local M16 output. A separate previously passing W8 control then failed
-at the same API. Memory release and health reports alone cannot qualify the
-card. Retain both failures in `.cache/recovery/incidents.md`. Keep the original
-M8 and M16 graphs out of all queues. M8 was never executed.
+**12 月 20 日停用。** 卡 0 读取 W6 C512 局部 M16 输出时返回 `ACK_FAIL`。
+此前通过的独立 W8 对照随后在同一 API 失败。仅内存释放和健康报告不足以确认卡可用。
+在 `.cache/recovery/incidents.md` 保留两次故障。原 M8 和 M16 图禁止进入任何队列。
+M8 从未执行。
 
-After the December 20 reboot, four cold and four warm W8 controls matched
-bitwise. Three joint Qwen4-9B-A3B W8 requests (96 inputs, 16 outputs each)
-matched the reference IDs. The four cards released with 5083.70 MB free each
-and zero PCIe errors. This qualified the fresh controller for unrelated work.
-The Gemma holds remain in force. Evidence is under
-`.cache/rk1828/feature-1414/dispatch/qualify/results/`.
+12 月 20 日重启后，4 个冷启动及 4 个热 W8 对照逐位匹配。
+3 次四卡联合 Qwen4-9B-A3B W8 请求（每次 96 输入、16 输出）匹配参考 ID。
+四卡释放后各空闲 5083.70 MB，PCIe 零错误。新控制器仅获准执行无关工作。
+Gemma 限制继续有效。见 `.cache/rk1828/feature-1414/dispatch/qualify/results/`。
 
-| Layer 0 export | Command bytes | Execution evidence |
+| 第 0 层导出 | 命令字节 | 执行证据 |
 |---|---:|---|
-| Packed M1 | 289,280 | 13.18 ms median over five synthetic graph runs |
-| Packed M8 | 25,355,264 | Held |
-| Packed M16 | 53,084,672 | Output retrieval failed |
-| M16 with expert contributions zeroed | 202,240 | Compiler isolation only |
-| M16 with eight groups of eight experts | 262,144 | Offline candidate only |
+| 打包 M1 | 289,280 | 合成图 5 次中位数 13.18 ms |
+| 打包 M8 | 25,355,264 | 停用 |
+| 打包 M16 | 53,084,672 | 取输出失败 |
+| M16 专家贡献置零 | 202,240 | 仅用于隔离编译问题 |
+| M16 分 8 组，每组 8 专家 | 262,144 | 仅离线候选 |
 
-The original M16 allocation estimate was 456.15 MiB including the probe's
-buffers and reserve. Removing the expert calculation isolated the command
-growth. The [grouped implementation](../../../tools/deploy/export/rk1828/gemma4/moe.py)
-keeps all experts and the same top-eight routes, reducing each projection
-from 45,056 to 5,632 columns. Accumulating eight partial sums changes
-rounding. With 16 checkpoint embedding rows and 31 distinct selected experts,
-the FP32 expert output had relative L2 error 6.35e−7 against the reference.
-This does not establish the device failure mechanism or W6 equivalence.
+原 M16 估计分配 456.15 MiB，含探测缓冲和预留。移除专家计算定位了命令量增长的来源。
+[分组实现](../../../tools/deploy/export/rk1828/gemma4/moe.py)保留所有专家和相同前八路由，
+各投影从 45,056 列减至 5,632 列。累加 8 个部分和改变舍入。
+用原权重 16 个嵌入行选中 31 个不同专家，FP32 专家输出相对参考的 L2 误差为 6.35e−7。
+未证明设备故障机制或 W6 等价。
 
-After fresh qualification, keep any [isolated trial](../../../framework/devices/rk1828/probes/row_probe.rs)
-separate from the baseline queue. Check layout, command size, per-core
-workspace and release before interpreting timing. Follow with a warm W8
-control before further work. The probe's 1 MiB file limit applies only to
-these specific diagnostic graphs. The runtime has no established threshold
-from this experiment.
+重新验证后，[独立试验](../../../framework/devices/rk1828/probes/row_probe.rs)
+须与基线队列分开。解读计时前查布局、命令大小、每核工作区及释放。
+后续工作前须追加热 W8 对照。探测器的 1 MiB 文件上限仅适用于这批诊断图，未确定运行时阈值。
 
-**New CPU-only check.** On fpga02, compare [PackedExperts](../../../tools/deploy/export/rk1828/gemma4/moe.py)
-against a direct sum over eight selected experts per row. FP32, one thread,
-seed 1828, 64 experts, hidden/intermediate sizes 32/16, Gaussian inputs and
-router logits, softmax over the selected eight, expert scales 0.7–1.3 and GELU.
-M8 and M128 relative L2 were **1.72e−7 and 1.80e−7**. The rows touched 40
-and 64 distinct experts respectively. This tests multi-row algebra only.
-It uses synthetic weights and says nothing about RKNN conversion or speed.
+**fpga02 历史 CPU 检查。** 比较 [PackedExperts](../../../tools/deploy/export/rk1828/gemma4/moe.py)
+与逐行对所选 8 专家直接求和。FP32 单线程、种子 1828、64 专家、隐藏/中间维 32/16，
+输入和路由 logits 服从高斯分布，选中 8 项上做 softmax，专家缩放 0.7–1.3，GELU。
+M8/M128 分别涉及 40/64 个不同专家，相对 L2 为 **1.72e−7、1.80e−7**。
+合成权重仅测多行代数，未测 RKNN 转换或速度。
 
-The current graph evaluates packed projections across all experts. A single
-128 × 64 × 704 FP16 intermediate costs 11 MiB. The dense Gemma exporter
-also restricts supported layouts. Proceed in this order.
+该图对全部专家做打包投影。一个 128 × 64 × 704 的 FP16 中间量占 11 MiB。
+原 12B 导出器假定 48 层统一文本、宽 3840、W4。
+14B 有 30 层、宽 2816、稠密分支及 64 选 8 路由。初次失败发生在适配器。
+见 `.cache/rk1828/queue-1220-1255/evidence/session-feasibility.md`。
+以下局部 L0 和全局 L5 测后续导出器。
 
-1. Verify the real W6 reference for a local layer (0) and a global layer (5).
-   Preserve the dense branch, selected IDs, normalized/scaled weights, rotary
-   positions, valid KV and residual output. Check M8 or M16, then one larger
-   width only if both layer types pass. Validate unpadded and partial blocks.
-2. Inspect compiler memory and complete layer time. Advance to 30 layers
-   only with a safe placement and a credible request gain. Prefer W6, keep
-   W8 as a control and time W4 separately with the retrieval failure disclosed.
-3. The installed 12B Session exporter assumes 48 unified-text layers of
-   width 3840 and W4. The 14B checkpoint has 30 text layers of width 2816,
-   a dense branch and top-eight routing over 64 experts. The adapter blocks
-   conversion before toolkit support can be tested. Reopen with local and
-   global W6 layer checks using the checkpoint evidence in
-   `.cache/rk1828/queue-1220-1255/evidence/session-feasibility.md`.
-   A missing adapter is a porting task. Record any actual unsupported operation
-   before ruling out conversion. Stop at the first reproducible incompatibility.
+#### 分组 MoE Session 停用
 
-#### Grouped MoE Session hold
+适配器按 8 组各 8 专家导出局部 L0 和全局 L5。量化前路由 ID、缩放后权重、稠密输出及 KV
+均匹配 CPU 参考。两张 W6 Session 图编译成功。局部图报告窗口 1024 token，
+旋转位置 2048，两种长度须分开。
 
-The adapter exported local L0 and global L5 with eight groups of eight experts.
-Before quantization, routing IDs, scaled weights, dense output and KV matched
-the CPU reference. Both W6 Session graphs compiled. The local graph reports
-a 1024-token window with 2048 rotary positions. Keep these lengths separate.
-
-| Layer | Command bytes | Estimated MiB including duplicate IO | Device result |
+| 层 | 命令字节 | 估算 MiB（含双份 IO） | 设备结果 |
 |---|---:|---:|---|
-| L0 | 4,607,488 | 392.21 | First 128 rows failed before valid output |
-| L5 | 4,992,512 | 416.27 | Withheld |
+| L0 | 4,607,488 | 392.21 | 首批 128 行未得有效输出即失败 |
+| L5 | 4,992,512 | 416.27 | 暂缓 |
 
-On December 23 the same card passed the W8 control immediately before L0
-and returned ACK_FAIL on that control afterwards. This occurred on a different
-card from the December 20 incident. The cause remains unknown.
-Hold both original TopK probes and their full conversion. The four-stage
-8/8/8/6 split and hidden-state forwarding are unverified on hardware. See the local incident ledger
-and `.cache/rk1828/moe-session-Dw2Fawo4/` for the separate controllers.
+12 月 23 日同卡在 L0 前刚通过 W8 对照，事后该对照返回 ACK_FAIL。
+与 12 月 20 日故障卡不同，原因未知。原两张 TopK 探测图及完整转换均停用。
+未批准任何使用这些图的四阶段放置。各控制器见本地故障台账和
+`.cache/rk1828/moe-session-Dw2Fawo4/`。
 
-The replacement counts higher scores and breaks ties by ascending ID, avoiding
-dynamic index consumers. W6 C2048 L0/L5 probes ran 128 rows in 37.118/38.899 ms
-with no new hardware fault. Cosine against FP32 was 0.983152/0.993679, but
-L0's worst row was 0.714830 and the split comparison reached only 0.989252.
-This permits diagnostic offline compilation only. The cause of ACK_FAIL remains
-unconfirmed. Preserve `.cache/rk1828/gemma-session-diagnostic-1854/`.
+替代实现统计更高分项数，同分按 ID 升序，避开消费动态索引的操作。
+W6 C2048 L0/L5 探测跑 128 行耗时 37.118/38.899 ms，无新硬件故障。
+对 FP32 余弦为 0.983152/0.993679，但 L0 最差行 0.714830，分段对比仅 0.989252。
+替代方案按 8/8/8/6 层传递完成[四阶段生成](#gemma4-14b-a4b-数值边界)，
+未通过答题检查，也未解释 ACK_FAIL。保留 `.cache/rk1828/gemma-session-diagnostic-1854/`。
 
-#### Gemma4-14B-A4B host-selected experts
+#### Gemma4-14B-A4B 主机选择专家
 
-At M16, returning TopK values and indices worked on one and eight cores.
-Masks and weighted expansion from supplied indices matched exactly. A single-core
-graph consuming fresh TopK indices (cast, broadcast subtraction and packed output)
-returned ACK_FAIL without explicit Gather. Keep it on hold. This does not identify
-the failing instruction or prove that the Session failure has the same cause.
+M16 单核和八核都能返回 TopK 值与索引。给定索引所得掩码和加权展开精确匹配。
+单核图立即消费新 TopK 索引（类型转换、广播减法、打包输出），即使无显式 Gather 也报 ACK_FAIL。
+继续停用。尚未确定故障指令，也不能证明与 Session 同因。
 
-The W6 C512 M16 split in `gemma4/routed_layer.py` passed the floating-point
-layer and KV checks for L0 and L5. Both pairs compiled. The single-core producer
-returns KV and probabilities and keeps the residual for the eight-core FFN.
-Only routing probabilities and scales cross the host boundary for selection
-(4 KiB per chunk). The probe also transfers layer inputs, KV and final outputs.
-The two residual ports agree on core 0, FP16 shape and 90,112 bytes.
-Both M16 probes borrowed the residual directly. Median first-block time including
-history initialization was 28.13 ms (L0) and 45.74 ms (L5). Output relative L2
-was 1.80% and 1.31%, KV 1.35% and 2.27%. Each selected 127/128 reference experts.
-In the subsequent multi-chunk replay, incremental KV writes reduced M128 total
-time from 127.23 to 118.60 ms (L0) and 159.80 to 145.16 ms (L5). These are
-isolated layers. With SpecFerry M128 scores, ranks eight and nine tied in 5/128
-rows at L5 and none at L0. A threshold alone cannot guarantee exactly eight
-experts. This does not establish how Session selects experts or why it failed.
+`gemma4/routed_layer.py` 的 W6 C512 M16 拆分通过 L0、L5 浮点层及 KV 检查，两对图均编译。
+单核前图返回 KV 和概率，保留残差给八核 FFN。为选择专家仅有路由概率和缩放系数跨主机边界
+（每块 4 KiB），探测另传层输入、KV 及最终输出。两个残差端口同在核 0，
+FP16 形状一致，均为 90,112 字节。两次 M16 均直接借用残差。
 
-Four cards held all 30 W6 C512 layers with CPU expert selection. Median Prefill
-times over three runs were 2.154, 4.251, 6.362 and 8.483 s at 128, 256, 384 and
-512 inputs. Last hidden rows were bitwise stable. First IDs matched grouped M1
-except at 128 (100 vs 236909). These timings exclude wide-bank release and
-head loading. For generation, `--routed-generate BANK M1_BASE IDS MAX_NEW --greedy`
-keeps compact updates in host history, releases the wide bank, then loads the
-head. The first Decode step opens M1 and uploads full history. Subsequent steps
-write one row. At capacity only the first prediction is possible.
+含历史初始化的首块中位数 L0/L5 为 28.13/45.74 ms。
+输出相对 L2 为 1.80%/1.31%，KV 为 1.35%/2.27%，各选中 127/128 个参考专家。
+后续多块回放中，增量 KV 写将 M128 总时由 127.23 降至 118.60 ms（L0）、
+159.80 降至 145.16 ms（L5）。均为独立层。SpecFerry M128 第 8、9 名打平的行，
+L5 有 5/128，L0 无。仅阈值无法保证恰选 8 个。Session 如何选择及失败原因仍未确定。
 
-The held L0 Session ONNX routes TopK indices to Unsqueeze and Cast. The public
-RKNN3 1.2.0 header exposes no per-router callback. Check the actual compiled
-consumers before assuming a common failure. A Session graph with fixed routing
-can isolate the dependency but cannot validate input-dependent generation.
+四卡常驻全部 30 层 W6 C512，CPU 选专家。128、256、384、512 输入各跑 3 次，
+Prefill 中位数 2.154、4.251、6.362、8.483 s。末隐藏行逐位稳定。
+首 ID 除 128 输入（100 对 236909）外均匹配分组 M1。
+计时排除宽图组释放及头加载。生成用
+`--routed-generate BANK M1_BASE IDS MAX_NEW --greedy`，
+主机历史保留紧凑更新，释放宽图组后加载头。首次 Decode 打开 M1 并上传全部历史，
+此后每步写一行。满容量只能做首次预测。见[后续常驻路径](#gemma4-14b-a4b-数值边界)。
 
-## Context and long outputs
+停用的 L0 Session ONNX 将 TopK 索引传给 Unsqueeze 和 Cast。
+RKNN3 1.2.0 公开头文件无逐路由器回调。判断是否同一故障前须查编译后的实际消费方。
+固定路由 Session 图可隔离依赖，不能验证路由随输入变化的生成。
 
-### C512 to C2048
+## 上下文和长输出
 
-**December 20 placement screen.** These are predicted peaks from RKNN3
-allocation reports and the proposed mapping, in MiB. The card column
-includes a 768 MiB reserve. A pass still needs live device headroom,
-verified deployment, boundary validation and actual generation.
+### C512 至 C2048
 
-| Model and schedule | Capacity | Decoder bits in order | Peak core | Peak card | Disposition |
+**12 月 20 日放置筛选。** 按 RKNN3 分配报告及拟用映射预测峰值（MiB），卡峰值含 768 MiB 预留。
+通过后仍须核实实时设备余量、部署、边界及实际生成。
+
+| 模型与调度 | 容量 | 解码位宽（依序） | 核峰值 | 卡峰值 | 处理 |
 |---|---:|---|---|---|---|
-| Qwen3.5-0.8B packed | 2048 | 4 / 6 / 8 | 524 / 453 / 520 | One card | W4 diagnostic, [W6/W8 measured](../performance/context-scaling.md#packed-decoder-qualification-and-capacity) |
-| Qwen3.5-9B M1 pipeline | 2048 | 4 / 6 / 8 | 260 / 314 / 364 | 2158 / 2661 / 3134 | All three pass static checks |
-| Qwen4 paired workers | 2048 | 4 / 6 / 8 | 521 / 590 / 681 | 3079 / 3494 / 3955 | W4 screened through 1920 inputs, W6/W8 above 550 MiB per core |
-| Qwen4 revised core placement | 2048 | 6 / 8 | 533 / 495 | 3494 / 3955 | [State controls passed, generated through 1920 inputs](../performance/context-scaling.md#revised-qwen4-placement-at-c2048) |
-| Qwen4 paired workers | 1024 | 6 / 8 | 498 / 589 | — | W6 fits, W8 remains above the guard |
-| Gemma4-E4B M1 | 2048 | 4 / 6 / 8 | 272 / 319 / 363 | 2465 / 2777 / 3071 | M1 passes static checks |
-| Gemma4-14B-A4B M1 | 1024 | 6 | 510 | 4266 | [Extended card check](../performance/context-scaling.md#gemma4-longer-contexts), unchanged 512 MiB per core |
-| Gemma4-12B paired M128/M1 | 2048 / 1024 | 4 / 6 | 477 / 485 | 3900 / 3960 | [Both screened](../performance/context-scaling.md#gemma4-longer-contexts) |
+| Qwen3.5-0.8B 打包 | 2048 | 4 / 6 / 8 | 524 / 453 / 520 | 单卡 | W4 诊断，[W6/W8 已测](../performance/context-pilots.md#打包解码器验证与容量) |
+| Qwen3.5-9B M1 流水线 | 2048 | 4 / 6 / 8 | 260 / 314 / 364 | 2158 / 2661 / 3134 | 三者通过静态检查 |
+| Qwen4 线程配对 | 2048 | 4 / 6 / 8 | 521 / 590 / 681 | 3079 / 3494 / 3955 | W4 筛至 1920 输入，W6/W8 每核超 550 MiB |
+| Qwen4 修订核放置 | 2048 | 6 / 8 | 533 / 495 | 3494 / 3955 | [通过状态对照，生成测至 1920 输入](../performance/context-pilots.md#qwen4-在-c2048-的新部署) |
+| Qwen4 线程配对 | 1024 | 6 / 8 | 498 / 589 | — | W6 可容纳，W8 仍超阈值 |
+| Gemma4-E4B M1 | 2048 | 4 / 6 / 8 | 272 / 319 / 363 | 2465 / 2777 / 3071 | M1 通过静态检查 |
+| Gemma4-14B-A4B M1 | 1024 | 6 | 510 | 4266 | [扩大卡预算检查](../performance/context-pilots.md#gemma4-更长上下文)，每核仍为 512 MiB |
+| Gemma4-12B 配对 M128/M1 | 2048 / 1024 | 4 / 6 | 477 / 485 | 3900 / 3960 | [两者均筛选](../performance/context-pilots.md#gemma4-更长上下文) |
 
-Four Qwen4 workers instead of five still need 585/676 MiB on the
-busiest core at C2048 W6/W8. Use the revised five-worker mapping for
-these cases. Do not budget from aggregate DDR alone.
-On 12B the pilot projections for W6 C2048 and W8 C1024 were already
-about 590 and 592 MiB per core. These are estimates from representative
-layers. Two isolated compiler failures during memory optimization
-(W4 layer 44 and W6 layer 43) succeeded in separate work directories.
+Qwen4 每卡 5 线程改 4 线程，C2048 W6/W8 最忙核仍需 585/676 MiB，
+应采用修订的 5 线程映射，不能只看总 DDR。12B W6 C2048 与 W8 C1024 用代表层试编，
+估计已需约 590、592 MiB/核。W4 第 44 层、W6 第 43 层两次独立内存优化编译失败，
+改用各自独立工作目录后成功。
 
-The revised Qwen4 placement uses five workers per card. Four placement
-tests and eight input checks passed without opening device graphs. See
-`.cache/rk1828/queue-1220-1255/evidence/paired{6,8}.audit`. The original
-over-budget placements stay excluded.
+Qwen4 修订放置每卡 5 线程，未开设备图即通过 4 项放置测试及 8 项输入检查。
+见 `.cache/rk1828/queue-1220-1255/evidence/paired{6,8}.audit`。
+原超预算放置仍排除。
 
-E4B needed a separate wide layout. For example, the original C1024 mapping put
-two local readers and a global reader on the same core (layers 33, 37,
-41), about 620 MiB before any other graph. The revised C1024 M128 layout
-passed W4 and W6 with maximum projected node costs of 466.50 and 474.78 MiB
-and generated through 896 inputs. Retain the W8 C512 M128 and C2048 M1
-controls until the C1024 evaluation finishes. See the
-[C2048 reader breakdown](../performance/context-scaling.md#e4b-cache-and-graph-memory).
+E4B 需单独的宽图布局。原 C1024 把两个局部读层与一个全局读层（33、37、41）放同核，
+未加其他图已约 620 MiB。修订 C1024 M128 的 W4、W6 均通过，
+预计最大节点成本分别 466.50、474.78 MiB，生成测至 896 输入。
+C1024 评估完成前保留 W8 C512 M128 与 C2048 M1 对照。
+见 [C2048 读层内存明细](../performance/context-pilots.md#e4b-缓存与图内存)。
 
-### Gemma4-14B-A4B fixed KV budgets
+### Gemma4-14B-A4B 固定 KV 预算
 
-On 14B, separate compiler allocations from the two IO allowances and the
-0.25 MiB allowance in `graph_cost`. For global layer 5, W4 C2048 needs
-408.83 MiB in the compiler report and 537.20 MiB in the placement budget.
-The respective figures are 526.14 and 654.51 MiB for W6 C2048, and 552.83
-and 617.14 MiB for W8 C1024. The largest free core had 639.50 MiB.
-Moving an intact graph to an empty core cannot cover W6. W8 would leave
-22.36 MiB, below even the 47 MiB used for the qualified 12B placement.
-The second allowance is conservative. The static M1 path in
-[`Graph::bind`](../../../framework/devices/rk1828/graph/graph.cpp) allocates one device buffer
-per port and reuses it for synchronization and execution. The Rust history
-is on the host. Three archived 12B probes measured free node memory after
-model initialization and again after binding. The decrease was the summed
-aligned buffer sizes plus 4144 bytes per port. The model itself consumed
-160512 bytes more than the largest reported allocation. These measurements
-support a placement estimate, but do not establish A4B execution peaks.
-See `.cache/rk1828/a4b-io-1221/evidence/allocation.tsv`.
+分开核算编译器分配、两份 IO 预留和 `graph_cost` 中 0.25 MiB 余量。
+全局第 5 层的编译报告/放置预算分别为 W4 C2048 408.83/537.20 MiB、
+W6 C2048 526.14/654.51 MiB、W8 C1024 552.83/617.14 MiB。
+最大空闲核为 639.50 MiB，W6 即使整图移至空核也不够。
+W8 只余 22.36 MiB，低于已验 12B 放置的 47 MiB。
 
-Use `gemma_package --fixed-kv-budget` only for the two M1 configurations
-below. Count the padded, page-rounded K and V inputs once. Preserve all
-compiler allocations, both allowances for the other ports and the 256 KiB
-graph reserve. No buffers are shared between graphs. Keep the 8/7/8/7
-layer distribution. Put the largest graphs on cores 0 and 1 and the four
-vocabulary slices in pairs on cards 1 and 3.
+第二份预留偏保守。[Rust 端口绑定](../../../framework/devices/rk1828/graph/native.rs)
+静态 M1 每端口分配一个设备缓冲区，同步和执行共用，Rust 历史在主机。
+3 个存档 12B 探测在模型初始化及绑定后分别测节点空闲量，
+降幅为缓冲对齐大小之和再加每端口 4144 字节。
+模型本身比报告最大分配多用 160512 字节。这支持放置估算，未证明 A4B 运行峰值。
+见 `.cache/rk1828/a4b-io-1221/evidence/allocation.tsv`。
 
-| Compiled plan (MiB) | Local | Global | Minimum core margin | Peak card with 768 MiB reserve |
+`specferry manage artifacts pack-graphs --name gemma4-14b-a4b --fixed-kv-budget` 仅限下表两项 M1。
+填充后按页取整的 K、V 输入只算一份。保留全部编译器分配、其余端口两份余量及 256 KiB 图预留。
+图间不共享缓冲。保持 8/7/8/7 层分布。最大图放核 0、1，四个词表切片成对放卡 1、3。
+
+| 编译计划（MiB） | 局部 | 全局 | 最小核余量 | 卡峰值（含 768 MiB 预留） |
 |---|---:|---:|---:|---:|
 | W6 C2048 | 466.96 | 590.54 | 48.95 | 4627.29 |
 | W8 C1024 | 514.14 | 585.17 | 54.33 | 4952.14 |
 
-The 30-layer reports and matched heads for both profiles are available on
-fpga03 under `~/models/SpecFerry/work/a4b-io-1221-r2/evidence/`.
-These are placement calculations from the compiled artifacts. Recheck live free
-memory. Require less than 5000 MiB per card including reserve, less than
-592 MiB on cores 0 and 1 and less than 550 MiB elsewhere. Preserve 64 MiB
-free per core except for global graphs on cores 0 and 1, which require at
-least 47 MiB. Check host headroom independently, especially the W8 weight
-payload of about 14.23 GiB. Confirm the node delta after binding and first
-use on a supervised single global layer before accepting a full deployment.
-The changed estimate does not imply a runtime speedup.
+两配置的 30 层报告和配套头在 fpga03 的 `~/models/SpecFerry/work/a4b-io-1221-r2/evidence/`。
+此为编译产物的放置计算，须重查实时空闲量。每卡含预留 <5000 MiB，核 0、1 <592 MiB，
+其他核 <550 MiB。各核至少空闲 64 MiB，仅核 0、1 的全局图可降至 ≥47 MiB。
+主机另核余量，尤其 W8 权重约 14.23 GiB。接受整套部署前，先受监督单跑一个全局层，
+确认绑定及首次使用后节点变化。调整估算不代表运行提速。
 
-**14B W8 C2048 exclusion.** The two M1 pilot compiles on fpga03
-(`~/models/SpecFerry/work/a4b-w8-c2048-1221/evidence/forecast.json`)
-gave 570.26 MiB for local layer 0 and 697.28 MiB for global layer 5
-under the fixed KV budget. The global layer alone exceeds the largest
-recorded free core of 639.50 MiB. Adding the measured local and global
-deltas to the C1024 plan with unchanged heads projects 5457, 5274, 5457
-and 5401 MiB per card including reserves. These are offline estimates.
-Exclude 1025/16 and 1920/16 from Push 1. Retain W8 C1024. Reopen only
-with evidence addressing both per-core allocations and the card budget.
+**排除 14B W8 C2048。** fpga03 两个 M1 试编
+（`~/models/SpecFerry/work/a4b-w8-c2048-1221/evidence/forecast.json`）
+按固定 KV 预算，局部第 0 层需 570.26 MiB，全局第 5 层需 697.28 MiB，
+仅全局层就超过最大空闲核记录 639.50 MiB。保持头不变，将局部及全局实测增量加至 C1024 计划，
+离线估计含预留各卡 5457、5274、5457、5401 MiB。
+Push 1 排除 1025/16、1920/16，保留 W8 C1024。
+仅当有证据同时解决每核分配和每卡预算后才重启该项。
 
-### Gemma4-12B W8 C2048 pilots
+### Gemma4-12B W8 C2048 试编
 
-**Push 1 exclusion.** Omit 1025/16 and 1920/16 for 12B W8 from the
-required count. Both exceed C1024. Reopen only with credible evidence
-for a placement that meets the per-core and per-card budgets. The 14B W8 exclusion has separate evidence above.
+**Push 1 排除项。** 12B W8 的 1025/16 和 1920/16 均超 C1024，不计必测数。
+仅在有可信放置证据满足核、卡两级预算时重启。14B W8 排除依据另见上文。
 
-For 12B W8 C2048, separate M1 pilots on December 21 cost 378.55 MiB
-(local layer 0) and 540.97 MiB (global layer 5) under the same rule.
-Ten local layers, two global layers, a 263.43 MiB head and the 768 MiB
-reserve project 5899 MiB per card versus 5084 MiB free. Even two local
-layers on one core would need 757 MiB. The paired M128/M1 local pilot
-also projects 697 MiB for two layers on one core. These are estimates
-from compiler reports, not board failures. Keep C1024 as the W8 control.
-The M1 pilot evidence is in `~/models/SpecFerry/work/baseline-repeat-ngdrhd`
-on fpga03.
-See `.cache/rk1828/baseline-1220-1012/evidence` for allocation tables
-and `~/models/SpecFerry/work/baseline-1220/capacity` on fpga03 for
-the dense exports. Qwen4 attention reports came from fpga02.
+12 月 21 日单独试编 12B W8 C2048 M1，按同一规则局部第 0 层 378.55 MiB，
+全局第 5 层 540.97 MiB。10 局部层、2 全局层、263.43 MiB 头及 768 MiB 预留，
+预计每卡 5899 MiB，空闲 5084 MiB。同核仅两个局部层也需 757 MiB。
+配对 M128/M1 局部试编估计同核双层也需 697 MiB。
+以上据编译报告估算，未发生相应板端故障。保留 C1024 作为 W8 对照。
+M1 试编见 fpga03 的 `~/models/SpecFerry/work/baseline-repeat-ngdrhd`。
+分配表见 `.cache/rk1828/baseline-1220-1012/evidence`，
+稠密导出见 fpga03 的 `~/models/SpecFerry/work/baseline-1220/capacity`。
+Qwen4 注意力报告来自 fpga02。
 
-Keep 384/16 at C512 as the common control. Repeat it on the larger graph
-once per changed layout to isolate capacity cost. Begin with E4B, then 12B
-and Qwen as each placement qualifies. Use C1024 as an intermediate check
-where available. A safe C2048 graph can serve shorter requests. Expand
-the short-output screen to **every applicable precision**, including slow
-models. Only the output length is subject to the Decode time rule.
+C512 的 384/16 作共用对照。每次布局变化后在更大容量图上重跑一次，隔离容量成本。
+先测 E4B，12B 和 Qwen 按放置通过情况依次测，有 C1024 时作中间检查。
+安全的 C2048 图可跑短请求。短输出筛选覆盖**每种适用精度**，含慢模型。
+Decode 时间规则只限制输出长度。
 
-- The [Gemma exporter](../../../tools/deploy/export/rk1828/gemma4/rows.py) and
-  runner now use absolute positions and full backing storage. A prefix mask
-  alone would retain expired keys. For absolute query p and local window W, expose
-  keys from max(0, p−W+1) through p, including the current key. Global layers
-  retain the entire causal prefix. Verify the checkpoint convention.
-- **CPU index check.** With W previous rows and 128 new ones, a full-prefix
-  mask exposes 1+…+128 = **8256** expired query/key pairs per head. The block
-  needs W+127 distinct positions across queries, 639 at E4B's W512 and 1151
-  at W1024 on 12B/14B. A ring holding only the last W keys after the entire
-  append can lose early rows' history. Start with a full backing store and
-  explicit absolute positions if it fits. Otherwise preserve the old prefix
-  until all affected consumers finish. Check shared readers before eviction.
-- Test positions W−1, W and W+1, rollover during Decode, retained versus
-  replayed history, absolute rotary positions, padding, reset and the last
-  legal output. Check 511/512/513 and 1023/1024/1025 in CPU fixtures.
-  Keep 513 and 1025 for timed generation. Use a targeted device replay for
-  each changed window implementation. Check global KV and recurrent state
-  separately. Reject a one-token overflow before loading or altering state.
-- Budget longer histories separately for each graph. Reuse capacity-independent
-  weights only with matching contracts. Respect actual Session limits. E4B
-  C16384 and Qwen3.5-9B C57344 already cover the proposed lengths. Local 12B
-  C1024 and 0.8B C512 require larger packages for longer cells. The excluded
-  12B Firefly C40960 package stays excluded.
+- [Gemma 导出器](../../../tools/deploy/export/rk1828/gemma4/rows.py)与运行器现用绝对位置及完整存储。
+  仅用前缀掩码会保留过期键。绝对查询位置 p、局部窗口 W 时，
+  可见键为 max(0, p−W+1) 到 p，含当前键。全局层保留整个因果前缀。须核对权重约定。
+- **CPU 索引检查。** 已有 W 行再加 128 行，全前缀掩码每头会暴露
+  1+…+128 = **8256** 个过期查询/键对。块内查询共需 W+127 个不同位置，
+  E4B 的 W512 需 639，12B/14B 的 W1024 需 1151。
+  整块追加后只留最后 W 键的环形缓存可能丢失前几行所需历史。
+  若容量允许，先用完整存储和显式绝对位置，否则保留旧前缀至所有相关读层结束。
+  淘汰前检查共享读层。
+- 测 W−1、W、W+1，Decode 滚动、保留与回放历史、绝对旋转位置、填充、重置及最后合法输出。
+  CPU 样例查 511/512/513 和 1023/1024/1025，计时生成保留 513、1025。
+  每次窗口实现改动都做针对性设备回放。全局 KV 与递归状态分查。
+  超 1 个 token 也须在加载或改变状态前拒绝。
+- 各图单算长历史预算。与容量无关的权重只在约定相同时复用。
+  遵守实际 Session 限制。E4B C16384、Qwen3.5-9B C57344 可覆盖拟测长度。
+  本地 12B C1024、0.8B C512 的更长项需要更大容量包。12B Firefly C40960 仍排除。
 
-### Gemma4-12B node headroom
+### Gemma4-12B 节点余量
 
-The 512 MiB default in `common/placement.py` is an admission policy. The
-December 20 node query reported 614.50, 619.90 and 639.50 MiB free on 4,
-8 and 20 nodes respectively. Even the largest leaves only 575.50 MiB after
-the 64 MiB safety margin. Do not infer a guaranteed contiguous allocation.
+[打包器](../../../cli/deploy/graphs.rs)默认的 512 MiB 是准入策略。12 月 20 日查询显示 4、8、20 个节点
+分别空闲 614.50、619.90、639.50 MiB。最大者扣除安全余量 64 MiB 后仅余 575.50 MiB，
+不能保证可连续分配。
 
-For paired M64/M1, representative local/global graph budgets were
-290.18/362.27 MiB (W6 C2048) and 291.15/337.58 MiB (W8 C1024). With 40 local
-layers on 32 nodes, some node must take at least two local layers under
-whole-layer placement. Estimated local pairs alone need 580.36/582.30 MiB.
-These estimates use layers 0 and 5, including IO, and are not allocation
-tests. Neither relaxing the default to 550 MiB nor reordering alone is a
-credible fix with the original margin. The resident 12B packer and Rust
-runner already use 550 MiB, overriding the 512 MiB generic default.
+配对 M64/M1 的代表性局部/全局图预算为 W6 C2048 290.18/362.27 MiB、
+W8 C1024 291.15/337.58 MiB。40 个局部层整层放到 32 节点，必有节点至少放 2 层，
+仅局部层对预计需 580.36/582.30 MiB。按第 0、5 层估算含 IO，未实际分配。
+保留原余量时，仅放宽默认至 550 MiB 或重新排序均不可靠。
+12B 常驻打包器和 Rust 运行器已用 550 MiB 覆盖通用 512 MiB 默认值。
 
-For a 12B-only feasibility check, put two local layers on each of cores
-0, 1, 3, 6 and 7 per card. Use cores 2 and 4 for one global layer each and
-core 5 for that card's vocabulary slice. With actual head sizes, rounded-up
-sample costs and the 768 MiB card reserve, M128 projects to 4653.77/4669.77
-MiB per card (W6 C2048/W8 C1024). Minimum free node margins are 49.10/47.92
-MiB. M64 projects to 59.12/57.18 MiB. A 47 MiB margin fits the forecast only.
-Reducing the margin alone cannot override the resident cap. Require full
-layer reports, a matching runner plan, fresh node checks and supervised
-correctness and release evidence before accepting an exception. No global
-limit changed. See `feature-1414/evidence/headroom` for the offline sweep.
-Evidence under `.cache/rk1828/` in `queue-1220-1255/results/nodes/stdout.log`
-and `feature-1414/evidence/node-budget.txt`.
+仅对 12B 评估可行性时，每卡核 0、1、3、6、7 各放 2 个局部层，
+核 2、4 各放 1 个全局层，核 5 放该卡词表切片。
+按真实头大小、向上取整的样本成本和 768 MiB 卡预留，
+M128 每卡预计 4653.77/4669.77 MiB（W6 C2048/W8 C1024），
+最小节点余量 49.10/47.92 MiB。M64 预计余 59.12/57.18 MiB。
+47 MiB 余量仅满足预测，降低余量不能直接突破常驻上限。
+批准例外前须有完整层报告、配套运行器计划、新节点检查、受监督正确性和释放证据。
+全局限制未变。离线筛选见 `feature-1414/evidence/headroom`，
+另见 `.cache/rk1828/` 下 `queue-1220-1255/results/nodes/stdout.log`、
+`feature-1414/evidence/node-budget.txt`。
 
-**December 20 deployment.** The 48-layer reports and live node queries
-gave maximum planned card/core costs of 4653.64/590.38 MiB at W6 C2048
-and 4669.65/591.56 MiB at W8 C1024. The minimum planned slack was
-49.12/47.94 MiB. These are admission estimates, not sampled high-water
-marks. Both placements completed generation and released. W6 returned
-identical 64-token answers at 896 inputs on C1024 and C2048. TTFT rose
-from 41.88 to 48.25 s and wall time from 92.51 to 127.08 s. W8 C1024
-took 39.49 and 91.50 s. See `feature-1414/validation/evidence/u{6,8}-window.admit`
-and the corresponding `results/u{6,8}-maximum` logs.
+**12 月 20 日部署。** 48 层报告及实时节点查询给出最大计划卡/核成本，
+W6 C2048 为 4653.64/590.38 MiB，W8 C1024 为 4669.65/591.56 MiB，
+最小计划余量 49.12/47.94 MiB。以上是准入估算，非采样峰值。两种放置均完成生成并释放。
+896 输入时 W6 在 C1024、C2048 返回相同的 64 token 回答。TTFT 从 41.88 增至 48.25 s，
+墙钟时间从 92.51 增至 127.08 s。W8 C1024 分别为 39.49、91.50 s。
+见 `feature-1414/validation/evidence/u{6,8}-window.admit` 及对应 `results/u{6,8}-maximum` 日志。
 
-### Reuse across context lengths
+### 跨上下文长度复用
 
-Keep the compiled ceiling C, valid history L and query width M independent
-where the backend permits it. Increasing L within a supported capacity
-does not require recompilation. Masking alone need not reduce allocated
-bytes or execution time. Keep a small set of execution shapes and count
-all resident weights, workspace, KV, padding and transitions. Avoid assuming
-each (C, M) pair needs a separate resident model.
+后端允许时，将编译上限 C、有效历史 L 和查询宽度 M 分开。容量内增加 L 无须重编。
+仅加掩码未必减少分配或执行时间。保留少量执行形状，计入所有常驻权重、工作区、KV、填充及切换。
+不预设每个 (C, M) 都需要独立常驻模型。
 
-Industry examples address different costs. [Qualcomm AI Hub](https://github.com/qualcomm/ai-hub-models/blob/main/tutorials/llm/onboarding.md)
-links two widths with shared weights. [Core ML](https://developer.apple.com/videos/play/wwdc2024/10159/)
-combines flexible input lengths with in-place model state.
+不同实现处理不同成本。[Qualcomm AI Hub](https://github.com/qualcomm/ai-hub-models/blob/main/tutorials/llm/onboarding.md)
+用共享权重连接两个宽度。[Core ML](https://developer.apple.com/videos/play/wwdc2024/10159/)
+结合灵活输入长度与原位模型状态。
 [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/1.3.0/features/attention.html)
-supports paged KV storage, sliding windows and chunked Prefill. Paging
-controls allocation. Full attention still reads the valid prefix.
+支持分页 KV、滑动窗口和分块 Prefill。分页控制分配，全注意力仍读取有效前缀。
 
-**After Push 1**, test the following in order. Reuse the same precision and
-request IDs. Compare complete TTFT, first and later Decode steps, live
-memory per core and card, reset and state against the full-history control.
+适用时复用 [R7.8](../../../TODO.md#可并行的session工作) 的配置检查。保持精度和请求 ID 相同，与完整历史对照比较 TTFT、
+首次和后续 Decode、每核每卡实时内存、重置及状态。
 
-1. Inspect existing Session packages at a supervised untimed load.
+1. 变更或未测的 Session 包在不计时的受监督加载中检查，未变包复用原配置报告。
    [RKNN3 1.2.0](https://github.com/airockchip/rknn3-toolkit/blob/main/rknn3-runtime/rknn3-api/include/rknn3_api.h)
-   exposes `RKNN3_QUERY_LLM_CONFIG` then `RKNN3_QUERY_ATTENTION_CONFIG`.
-   Record KV type, windows, length groups and tokens per page. Query
-   `RKNN3_QUERY_KVCACHE_PAGE_INFO` per core and
-   `RKNN3_QUERY_KVCACHE_LEN_GROUP_INFO` for the supported layouts.
-   Page binding and length groups are mutually exclusive. Binding pages
-   does not raise the compiled ceiling. A non-paged model can return zero
-   cache types. Ordinary graphs with explicit KV tensors cannot assume
-   either mechanism. No Session paging claim follows from the API alone.
-2. Compare separate and KV-only grouped ports at E4B layers 24 and 29.
-   Trace logical bytes, padding, port plans, internal memory and actual
-   live allocations separately. Check whether sequential graphs can reuse
-   workspace safely. Include any repacking and synchronization in timings.
-3. Bound the 35 local layers by W512 using the rollover checks above.
-   Preserve the full 639-position union for M128 until all readers finish.
-   Keep absolute rotary positions. Leave the seven global layers unchanged.
-4. Test the [12B shared-weight shape pair](model-portfolio.md#one-weight-allocation-for-two-widths)
-   on E4B. `rknn3_set_shape` selects only precompiled variants. Include
-   history refresh and switch costs. Compare with the existing two banks.
-5. For global attention, try fixed KV tiles with [online softmax](https://developer.nvidia.com/blog/tuning-flash-attention-for-peak-performance-in-nvidia-cuda-tile/).
-   Merge running maxima, denominators and weighted outputs across tiles.
-   Check numerical drift and cost per tile, including dispatch and reductions.
-   Compare with query-side chunk sharing independently before combining them.
-   Consider 16K or 32K only after memory and execution costs are validated.
+   依次用 `RKNN3_QUERY_LLM_CONFIG`、`RKNN3_QUERY_ATTENTION_CONFIG`，
+   记录 KV 类型、窗口、长度组和每页 token 数。逐核查 `RKNN3_QUERY_KVCACHE_PAGE_INFO`，
+   用 `RKNN3_QUERY_KVCACHE_LEN_GROUP_INFO` 查支持的布局。
+   页面绑定和长度组互斥，绑页不提高编译上限。非分页模型可能返回零种缓存类型。
+   显式 KV 张量的普通图不能预设支持任一机制。仅有 API 不能证明 Session 已启用分页。
+2. E4B 第 24、29 层对比独立端口和仅 KV 分组，分记逻辑字节、填充、端口计划、
+   内部内存和实际在用分配。验证顺序图能否安全复用工作区。重排及同步均须计时。
+3. 用上述滚动检查将 35 个局部层限制为 W512。
+   M128 须保留完整 639 个位置的并集至所有读层完成，保持绝对旋转位置，7 个全局层不变。
+4. 在 E4B 试[12B 共享权重双形状](deployment-history.md#双宽度共用一次权重分配)。
+   `rknn3_set_shape` 只能选预编译变体。计入历史刷新及切换成本，对照现有两组图。
+5. 全局注意力试固定 KV 分块和[在线 softmax](https://developer.nvidia.com/blog/tuning-flash-attention-for-peak-performance-in-nvidia-cuda-tile/)。
+   跨块合并累计最大值、分母和加权输出。查数值漂移和每块成本，含派发与归约。
+   与查询侧分块共享分别对照后再组合。验证内存及执行成本后才考虑 16K、32K。
 
-### Decode admission
+### Decode 准入
 
-For target output cap N, take the **maximum** post-first-token Decode rate
-over any shorter, complete, untraced generation with actual output 2 ≤ n < N.
-Pool input lengths within the same model, precision, backend and execution
-configuration. Include early end-of-sequence (EOS) results. Keep all observed
-quality failures visible. Exclude invalid hardware runs, forced continuations,
-replays, setup, warmups, callback-only rates and rates omitting the transition.
-Use historical configurations for planning. Seed a newly deployed configuration
-with a 2–8-token generation when no shorter sample exists. Never borrow a
-faster backend's or a different precision's rate.
+目标输出上限为 N 时，取同模型、精度、后端和执行配置下，
+实际输出 2 ≤ n < N 的较短完整、无跟踪生成中**最高**的首 token 后 Decode 速度。
+合并不同输入长度，含提前序列结束（EOS）。须用已释放且计时有效的生成记录。
+排除混合后端、无效运行、强制续算、回放、准备、预热、仅回调速率及漏计切换的速率。
+保留回答异常提示。历史配置仅供规划，新配置必要时先生成 2–8 个 token。
+禁止借用其他精度或后端的速率。
 
 ```text
-r_max(N) = max((n - 1) / (generation_wall_s - TTFT_s))   over qualifying n < N
+r_max(N) = max((n - 1) / (generation_wall_s - TTFT_s))   取符合条件的 n < N
 estimate_s(N) = (N - 1) / (1.25 * r_max(N))
-✅ test       if estimate_s(N) <= 60
-⏸ defer      otherwise, or pending a shorter measurement
+✅ 测试       estimate_s(N) <= 60
+⏸ 暂缓       超过 60 秒，或等待更短请求的实测值
 ```
 
-N includes the first token. Apply 1.25 exactly once, before rounding.
-For a budget B in seconds the cap bound is floor(1.25 × B × rate) + 1.
-At **B = 60** this is floor(75 × rate) + 1. The minimum rates for 16, 64,
-128, 256, 512 and 1024 outputs are 0.200, 0.840, 1.6933, 3.400, 6.8133 and
-13.640 tok/s respectively, rounded for display. Recompute from full-precision
-measurements after a shorter result, optimization or approved budget change.
-Log the source request, actual counts, raw times, estimate and decision.
-Never feed an estimated rate back into the next estimate.
+N 含首 token。舍入前仅乘一次 1.25。预算 B 秒时上限为 floor(1.25 × B × rate) + 1。
+**B = 60** 时为 floor(75 × rate) + 1。
+输出 16、64、128、256、512、1024 个所需最低速率分别为
+0.200、0.840、1.6933、3.400、6.8133、13.640 tok/s（仅显示值舍入）。
+新增较短结果、优化或获准修改预算后按完整精度重算。记录来源请求、实际数量、原始计时、估算和决策。
+不得将估算速率作为下次估算输入。
 
-This is a scheduling limit for **post-first Decode**. It excludes setup,
-Prefill, TTFT and reset. Keep the fixed supervision deadlines independent.
-If actual Decode exceeds the estimate, report it. If it exceeds 60 seconds,
-pause further repeats of that case for review. Check N=256 at 3.400 tok/s
-(exactly 60 seconds), just below that rate (defer), n=N (exclude), n=1
-(undefined), and an early EOS at n=12 (eligible for later caps above 12).
+该调度限制仅适用于**首 token 后的 Decode**，排除准备、Prefill、TTFT 和重置。
+固定监督时限独立不变。实际 Decode 超估算须报告，超过 60 s 则暂停该项后续重复并复核。
+边界检查含 N=256、3.400 tok/s（正好 60 s），略低于该速率（暂缓），
+n=N（排除），n=1（无定义），以及 n=12 提前 EOS（可用于大于 12 的后续上限）。
 
-**Planning estimates from short historical runs.** For the retained long
-answer task choose the largest eligible cap from 16, 64, 128, 256, 512 and
-1024. Only that cap enters the workload matrix. Intermediate caps are no
-longer separate tests. The times below assume the output reaches its cap.
-Capacity and device admission remain separate requirements.
+**历史规划估算。** 需要长答时，从 16、64、128、256、512、1024 选同时满足时间及容量检查的最大上限，
+不逐档运行。下表假定生成至上限，早于后续部署，不能授权执行。
 
-| Backend and model | Decoder / historical C | Peak tok/s | ✅ Long cap | Estimated Decode s | ⏸ Next cap |
+| 后端与模型 | 解码 / 历史 C | 峰值 tok/s | ✅ 长答上限 | 预计 Decode s | ⏸ 下一上限 |
 |---|---|---:|---:|---:|---:|
 | SpecFerry Qwen3.5-0.8B | W4 / 128 | 10.520 | 512 | 38.86 | 1024 |
 | SpecFerry Qwen3.5-0.8B | W6 / 512 | 14.930 | 1024 | 54.81 | — |
 | SpecFerry Qwen3.5-0.8B | W8 / 128 | 10.235 | 512 | 39.94 | 1024 |
 | SpecFerry Qwen3.5-9B | W4 / 512 | 3.585 | 256 | 56.90 | 512 |
 | SpecFerry Qwen4-9B-A3B | W4 / 128 | 2.383 | 128 | 42.63 | 256 |
-| SpecFerry Qwen4-9B-A3B | W8 / 512 combined | 2.733 | 128 | 37.17 | 256 |
-| SpecFerry Gemma4-E4B | W4 / 512 with M1 tails | 3.412 | 256 | 59.78 | 512 |
-| SpecFerry Gemma4-12B | W4 / 512 wide | 1.445 | 64 | 34.87 | 128 |
-| SpecFerry Gemma4-14B-A4B | W4 / 512 diagnostic | 2.262 | 128 | 44.91 | 256 |
+| SpecFerry Qwen4-9B-A3B | W8 / 512 组合 | 2.733 | 128 | 37.17 | 256 |
+| SpecFerry Gemma4-E4B | W4 / 512 配 M1 收尾 | 3.412 | 256 | 59.78 | 512 |
+| SpecFerry Gemma4-12B | W4 / 512 宽图 | 1.445 | 64 | 34.87 | 128 |
+| SpecFerry Gemma4-14B-A4B | W4 / 512 诊断 | 2.262 | 128 | 44.91 | 256 |
 | SpecFerry Gemma4-14B-A4B | W6 / 512 | 1.776 | 128 | 57.21 | 256 |
 | SpecFerry Gemma4-14B-A4B | W8 / 512 | 1.702 | 128 | 59.70 | 256 |
-| Session Qwen3.5-0.8B | W4, W6, W8 / 512 | all above 110 | 1024 | <7.45 | — |
+| Session Qwen3.5-0.8B | W4, W6, W8 / 512 | 均高于 110 | 1024 | <7.45 | — |
 | Session Qwen3.5-9B | W4 / 57344 | 28.073 | 1024 | 29.15 | — |
 | Session Gemma4-E4B | W4 / 16384 | 49.748 | 1024 | 16.45 | — |
 | Session Gemma4-12B | W4 / 1024 | 32.259 | 1024 | 25.37 | — |
 
-Use the original times for borderline decisions. E4B needs the observed
-386/12 result to reach 256. The 14B W8 estimate relies on a single 384/16
-measurement. Other configurations need their own short result. Re-evaluate
-the cap at the target deployment before running the long answer.
+临界值用原始计时。E4B 须用实测 386/12 才达 256，14B W8 估算仅据单次 384/16。
+其他配置各需自身短测。跑长答前按目标部署重估上限。
 
-### Workload matrix
+### 负载矩阵
 
-Keep **seven requests per selected path**. This selection supersedes the
-proposed timing sweeps in the [portfolio](model-portfolio.md#workloads-and-evidence).
-Use actual rendered IDs including special tokens. Require
-input + cap ≤ C and check the backend's terminal position convention. The
-minimum C column assumes available capacities of 512, 1024 and 2048.
+12 月 21 日发布及 12 月 27 日后续复核用以下**七档历史请求**统计覆盖，保留原分母。
+新工作[仅选相关长度](../performance/benchmark-turnaround.md#选择测试层级)。
+最小 C 假设无历史，容量可选 512、1024、2048。计渲染后的 ID，含特殊 token。核对末位约定。
 
-| Input | Output cap | Minimum C | Purpose |
+| 输入 | 输出上限 | 最小 C | 用途 |
 |---:|---:|---:|---|
-| 64 | 16 | 512 | Short request, cold state and reset check |
-| 193 | 64 | 512 | Irregular 65-row tail and constrained rewrite |
-| 384 | 16 | 512 | Three full M128 blocks, common historical control |
-| 513 | 16 | 1024 | One-row tail and first E4B local-window crossing |
-| 896 | Largest admitted cap | 1024 through 128 outputs, otherwise 2048 | Seven full blocks followed by sustained Decode |
-| 1025 | 16 | 2048 | Eight blocks plus one row and W1024 rollover |
-| 1920 | 16 | 2048 | Fifteen blocks, near-capacity retrieval at both ends |
+| 64 | 16 | 512 | 短请求、冷状态及重置检查 |
+| 193 | 64 | 512 | 不规则 65 行尾块及受约束改写 |
+| 384 | 16 | 512 | 3 个完整 M128 块，共用历史对照 |
+| 513 | 16 | 1024 | 1 行尾块，首次跨过 E4B 局部窗口 |
+| 896 | 准入的最大上限 | 输出 ≤128 时 1024，否则 2048 | 7 个整块后持续 Decode |
+| 1025 | 16 | 2048 | 8 个整块加 1 行，W1024 滚动 |
+| 1920 | 16 | 2048 | 15 个整块，近容量上下文两端检索 |
 
-- Apply the time rule to each retained cell. Test every eligible one and
-  report deferred or blocked cases explicitly. Missing capacity is distinct
-  from slow Decode. For example, 896/1024 passes the time screen for 12B
-  Session but exceeds its current C1024. Preserve this gap. A matched
-  896/64 request fits that package. Never mark a shortened test as complete.
-- Run the seven cases on the selected whole-model path per applicable
-  precision. Use only the common control and the affected boundary for
-  individual feature comparisons. Reuse matching evidence. Keep a matched
-  Session comparison at the common feasible cap if the two maxima differ.
-  Measure an independent longer Session case only once per distinct package
-  and workload, without repeating it for each SpecFerry comparison.
-- Remove the separate 192/384 output tiers, 1536 input sweep, redundant
-  aligned and adjacent lengths, and full grids for every feature toggle.
-  Keep last-position, overflow, causality and reset checks in focused tests.
-  Keep the [quality screen](#quality-and-performance) separate. Do not time
-  every quality prompt three times unless it is also a performance case.
-- Choose natural tasks likely to reach the requested length. Keep native EOS,
-  record actual length and stop reason, and report an early stop as a short
-  answer. If necessary use a different long-answer prompt. Label any forced
-  fixed-history replay separately.
+复现历史时分记请求上限和实际停止。短测不能补缺项。
+896 输入时 12B C1024 可测共同上限 64，无法预留 1,024 输出，后续 C2048 可以。
+时间暂缓与容量限制分报。两后端按共同可行上限比较。
+不得只凭 Decode 推断整请求成本，原 14B W6 对照在 384 输入时仅 TTFT 已约 208 s。
 
-**Planning cost.** Using one SpecFerry path per model (0.8B W6, Qwen3.5-9B
-W4, Qwen4 W8, E4B W4, 12B W4 and 14B W6), the previous sweep had 258 eligible
-cases. The revised sweep has **42** if C2048 fits and all short controls qualify.
-At the historical rates with the 1.25 allowance, post-first Decode to the cap
-takes about **9 min 10 s** for one pass or **27 min 31 s** for three, down
-from about 10 h 26 min for the earlier three-pass estimate. This excludes
-Prefill, loading, reset, supervision, other precisions, Session, extra controls
-and quality screening. Actual wall time can be much longer. For instance,
-14B W6 at 384 inputs already took about 208 s to first token. Check the
-whole-request budget before admitting a longer input and report any block.
+## 质量与性能
 
-## Quality and performance
+1. 调度或布局改动须在同精度、固定历史下，验证有效行、有效 KV、递归和卷积状态、选中 ID
+   及重置逐位一致。算术改变时记首个分歧、最大绝对误差、相对 L2、路由和回答差异。
+   执行已有模型专属阈值，诊断结果单独保留。Session 状态只能借公开输出、重置及续写检查。
+2. 选精度用[固定短答对照](model-portfolio.md#短答对照)及
+   [采用标准](model-portfolio.md#采用标准)。分记任务正确性、参考 ID 一致性、状态差异及截断。
+3. 遵守[测量规则](../deployment/inference-roadmap.md#测量规则)和
+   [采样规则](../performance/benchmark-turnaround.md#选择测试层级)。
+   最高实测速率只用于规划，不能报作典型速度。
+4. SpecFerry 收益与同精度纯 SpecFerry 对照比较，纯 Session 和纯 SpecFerry 另按相同请求比较。
+   披露包、头、KV、容量和卡数差异，区分原生与资源匹配对比。TTFT、墙钟时间比用
+   SpecFerry/Session，Decode 比用 Session/SpecFerry。EOS 长度不同另比，不得用片段比整模。
 
-1. For scheduling or layout changes require bitwise same-precision valid rows,
-   live KV, recurrent and convolution state, selected IDs and reset on fixed
-   histories. For changed arithmetic, record first divergence, maximum absolute
-   and relative L2 errors, route changes and answer differences. Enforce existing
-   model-specific guards. Retain diagnostic results separately. Session state
-   can only be checked through exposed outputs, reset and continuation.
-2. Run the [20-task quality screen](model-portfolio.md#precision-decisions)
-   with the same templates, stop policy and BF16 reference. Prefer W6 over W8
-   only with at most one loss, no new critical failure or instability, measured
-   memory savings and no repeatable W8 latency advantage. Record shared failures.
-   The [short-answer fixture](../../../tests/fixtures/rk1828/precision-screen.json)
-   has four prompts per category, with one held out in each. Use the model's
-   non-thinking chat template, greedy override, native stop IDs and cap 16.
-   Record exact ID agreement with BF16 separately from trimmed answer matches.
-   Inspect format violations, truncation and shared failures before judging
-   quality. These short checks alone cannot establish long-answer quality.
-   Preserve W8 controls. Keep W4 as an independent quality and performance line.
-3. Follow the [measurement contract](../deployment/inference-roadmap.md#measurement-contract).
-   Use three or more warm untraced repeats for reported timings, reverse candidate
-   order, and report median and range. Keep setup and reset separate. Include
-   all required work in TTFT and generation wall. Report N/wall and post-first
-   Decode in tok/s, first transition and later steps separately. Time estimates
-   use the observed maximum only for scheduling. Profile off/on/off for attribution.
-4. Publish within-precision gains first. Compare Session and SpecFerry on matched
-   requests, disclose package, head, KV, capacity and card differences, and
-   separate native from resource-matched comparisons. Report TTFT and wall
-   ratios as SpecFerry/Session and Decode as Session/SpecFerry. Compare unequal
-   EOS lengths separately. No fragment-to-model ratios.
+### 安全、证据和复核
 
-### Safety, evidence and review
+遵守[存储](../deployment/storage.md)和[监督恢复](../deployment/inference-roadmap.md#再次上板前)规则。
+按部署实际成本预定预算，保留失败案例、日志、参考状态及停用限制。原报告留在忽略的证据目录。
 
-Before each execution round follow [storage](../deployment/storage.md) and
-[supervision and recovery](../deployment/inference-roadmap.md#before-any-future-board-work).
-Check output filesystems and peak writes, keep 4 GiB free on the board, stage
-one model at a time and preserve deployment records, logs, references and all
-holds. Keep stock CMA and the 1 GiB weight-file cap. Check host headroom, DDR,
-per-core workspace, fixed IO, copies and temporary peaks. No allocation probes
-to failure. Predeclare budgets, stop on new faults and verify delayed release.
-No NP101 work. Keep raw run data under ignored evidence paths.
+初始估算依据[上下文试验](../performance/context-pilots.md#试验证据与下次比较)、
+[Qwen4 C512](../experiments/qwen4-phase-handoff.md#单组图常驻的四卡生成)、
+[Qwen4 W4](../experiments/qwen4-decode-results.md#w4a16-验证与固定历史)
+及 [Gemma 精度记录](deployment-history.md#更大的-gemma-模型)。
+各项峰值查归档请求日志 `context-reference-1738`、`context-pilot-1725`、
+`gemma12-context-1812/resident-1435`、`cpu2-0732`、`gemma14-precision-1216`，
+以及 0.8B 权重位宽和 C512 打包运行。每次准入须引用实际采用的较短请求。
 
-The initial estimates use the [context pilot](../performance/context-scaling.md#pilot-evidence-and-next-comparison),
-[Qwen4 C512](../experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank),
-[Qwen4 W4](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
-and [Gemma precision records](model-portfolio.md#larger-gemma-checkpoints).
-For individual maxima use the archived request logs under the portfolio's
-`context-reference-1738`, `context-pilot-1725`, `gemma12-context-1812/resident-1435`,
-`cpu2-0732` and `gemma14-precision-1216` runs, plus the 0.8B weight-bit and
-C512 packed runs. Report the winning request with each refreshed matrix.
+复核时交付各精度功能表、时间和容量决策、质量结果、端到端对比、受阻原因与重启测试。
 
-At review deliver the per-precision feature table, time and capacity decisions,
-quality results, end-to-end comparisons, blockers and reopening tests.
-
-**llm.npu decision.** A full decoder layer can already share one set of
-constants between two widths in [complete generation](model-portfolio.md#one-weight-allocation-for-two-widths).
-Reserve a separate shared linear block for graphs that cannot retain both
-widths. Charge the extra calls and transfers before promoting that split.
+**llm.npu 判断。** [完整生成](deployment-history.md#双宽度共用一次权重分配)
+中整解码层已能在两宽度间共用一套常量。仅对不能同时保留两宽度的图考虑单独共享线性块。
+采用拆分前须计入额外调用和传输。

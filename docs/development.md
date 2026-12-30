@@ -20,6 +20,25 @@
 
 命令层按目标选择适配器。分析结果的目标由记录读取器提供，无法辨认时保留未知。C++ 生成与 NP101 共用 `inference/sdk_timing.hpp`，原 NP101 头保留兼容名称。Rust 请求协议负责顺序、上限与历史复用条件，状态如何保存、如何确认设备释放由执行器负责。当前 NP101 的 C++ 运行器使用自己的请求通道。
 
+## 代码分工与迁移取舍
+
+本轮按工作树中 Git 跟踪及未忽略的源码统计物理行（含注释、空行，排除已删文件），
+不计构建树和临时脚本。Python 21,951 → 21,509，Rust 75,147 → 76,349，
+C/C++ 含头文件 20,462 → 20,456。行数衡量维护范围，不能直接说明推理性能。
+
+| 模块 | 依赖与重复点 | 决定、平台与后续成本 |
+|---|---|---|
+| `cli/`、`tools/build` | Rust 命令、构建、队列、验证和历史记录 | 两平台共用。沿用[实验报告](cli/reports.md)，旧表按列和运行声明读取，独立策略不另建解析器 |
+| `tools/deploy/export/rk1828` | PyTorch、ONNX、厂商编译器 | Rust 编排请求，Python 调用模型库和 SDK。保留独立数值参考 |
+| `framework/inference`、`framework/cli`、`framework/io` | 请求、生成、历史、计时、二进制输入输出 | 两平台共用 Rust 指标；C++ 原生生成与状态执行已有调用者，跨语言逐 token 回调收益未经证实 |
+| `framework/models`、`framework/devices` | RK1828 原生 Rust，NP101 原生 C++ | RK 共享请求准备、完成记录和计时检查，SDK 原始绑定限库内。NP101 图参数联合体、生命周期和回调保留 C++ |
+| `tests/` | Python 5,970 行、C/C++ 4,229 行、Rust 3,473 行 | 保留交叉验证。涉及转换的路径需独立核对权重 |
+
+**引入或删除绑定的条件。** RK1828 从安装头生成显式列举的函数，添加调用时同步检查
+参数、返回码、张量长度、内存归属和析构顺序。旧版程序只用于对应的历史部署。
+NP101 若后续直接绑定，先用实际 SDK 验证类型大小、偏移、回调、链接及故障释放，
+再决定是否替换原有实现。仅通过主机编译不足以移除兼容层。
+
 ## RK1828 源码与输出
 
 Rust 模块与图约定见[执行器指南](../framework/devices/rk1828/README.md)。模型加载和执行放 `framework/models/<family>/rk1828/`，Python 导出器放 `tools/deploy/export/rk1828/`。见 [fpga03 编译条件](rk1828/deployment/inference-roadmap.md#在-fpga03-离线编译)及[测量约定](rk1828/deployment/inference-roadmap.md#测量规则)。SpecFerry 与 Session 混合路径只用于诊断。
@@ -59,7 +78,7 @@ EP/SoC 共用模型与算子，CMake 在 `framework/devices/np101/api/{ep,soc}/`
 - 完整 M8 复用上层输出作残差输入，只发布最后需要的结果。拒读未发布或过期诊断。前缀修正另见[状态与重算约定](endpoint-correction.md)。
 - SDK 失败即停，不能从部分更新状态继续。显式 `close()` 报释放错误，析构尽力释放且不掩盖异常。
 
-生成后 `framework/inference/report.cpp` 写 `generated_tokens`、`decode_intervals`、`output_tokens_per_second`、`decode_tokens_per_second`。未定义速率为 JSON `null`，Python 独立复核[汇总指标](np101-status.md#计量定义)。逐调用跟踪只供诊断，同负载关/开/关检查开销。
+生成后 `framework/inference/report.cpp` 写 `generated_tokens`、`decode_intervals`、`output_tokens_per_second`、`decode_tokens_per_second`。未定义速率为 JSON `null`，主机 Rust 工具从原始记录复核[汇总指标](np101-status.md#计量定义)。逐调用跟踪只供诊断，同负载关/开/关检查开销。
 
 ### 独立监护
 

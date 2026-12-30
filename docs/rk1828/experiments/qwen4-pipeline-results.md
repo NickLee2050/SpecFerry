@@ -1,658 +1,425 @@
-# Qwen4-9B-A3B single-request prefill on RK1828
+# RK1828 上的 Qwen4-9B-A3B 单请求预填充
 
-> **摘要**　在96输入、16输出的对照中，每卡五个工作线程配合设备内交接最快。第五个线程只再节省0.37s，后续实验需要同时考虑资源争用。
+> **摘要**　96 输入、16 输出时，每卡五线程配设备内交接最快。第五个线程仅再省 0.37 s，后续需兼顾资源争用。
 
-The [four-card generator](../deployment/qwen4.md#native-c128-generation-entry-point) can
-overlap different positions of one prompt across cards. The CLI keeps the original
-serial execution as its default. All runs in this comparison use the frozen C128 package with
-W8A16 decoders, W6 vocabulary head, single-row (M1) graphs and incremental
-key/value (KV) updates. The 40 layers occupy four consecutive ten-layer ranges.
-Layer 9 remains on core 4.
-The board ran RKNN3 1.2.0 with package version 1.2.0a1.
+[四卡生成器](../deployment/qwen4.md#原生-c128-生成入口)并发处理同一提示的不同位置。
+以下对照均用 C128 包、W8A16 解码器、W6 头、单行（M1）图、增量 KV（键值缓存）更新。
+每卡连续十层，第 9 层固定核 4。RKNN3 1.2.0（包 1.2.0a1）。后续调度见[历史记录](../performance/qwen4-history.md)。
 
-## Main result
+## 主要结果
 
-This section compares the original pipeline layouts. The
-[subsequent Decode study](qwen4-decode-followup-results.md)
-keeps the five-worker layout and reduces the latency of individual steps.
+96 输入、16 次预测，每卡五线程用设备行时总耗时最短。
+设备行让激活在同卡同核的图间直接交接。第五线程比四线程再省 0.37 s，略低于本研究的 3% 门槛。
+两者均通过与原单位置流水线的比对。后续研究在 [C512](qwen4-phase-handoff.md#单组图常驻的四卡生成) 用[五线程](qwen4-decode-followup-results.md)和[配对行](qwen4-decode-investigation-results.md)。
 
-For later Decode improvements see the [paired-row comparison](qwen4-decode-investigation-results.md).
-For a single 96-input, 16-output request the fastest configuration in this sweep
-uses five workers per card and device rows. A device row lets one graph
-read an activation directly from another graph on the same card and core.
-The original sweep recommended four workers per card. The fifth saved
-another 0.37 s across the request, just below the original 3% threshold.
-The later [C512 control](qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank)
-uses five workers per card with paired rows. Both configurations passed the acceptance criteria
-against the original one-position pipeline. The CLI default remains serial.
+[自适应对照](../../archive/rk1828-qwen4-m8-pipeline.md)每请求一提示，输入 96 个、贪心输出 16 个，用 RK3588 CPU 4–7。
+均设 `--attention-kv ranged --prefill-pipeline 1`，其余配置见[复现](#复现)。
+一个工作线程负责单卡连续若干层，核组指定层放置。组数多于线程数用于单测放置变化。
 
-The [adaptive comparison](../../archive/rk1828-qwen4-m8-pipeline.md) uses one prompt per
-request, 96 inputs, 16 greedy outputs and RK3588 CPUs 4–7. All rows use
-`--attention-kv ranged --prefill-pipeline 1`. See [reproduction](#reproduction)
-for the complete command. A worker owns consecutive layers on one card. The
-core groups specify where those layers run, so a group count above the
-worker count isolates a placement change.
+合并各调度无跟踪请求得下表中位数及范围，两组放置对照另列。准备取各进程加载的中位数。
+主机对照有三个独立进程，各设备配置两个。
 
-Pooling the untraced runs for each schedule gives the following medians
-and ranges. The two placement controls are reported separately below.
-Setup is the median of the process loads. There were three independent
-processes for the host control and two each for the device configurations.
-
-| Stages and rows | Requests | Setup (s) | Reset (s) | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) |
+| 级数及行路径 | 请求数 | 准备 (s) | 重置 (s) | TTFT (s) | 总耗时 (s) | 输出 (tok/s) | 解码 (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4, host | 9 | 178.96 | 0.106 | 13.60 (13.38–13.74) | 21.63 (21.35–21.70) | 0.740 | 1.873 |
-| 4, device | 6 | 179.24 | 0.108 | 11.69 (11.59–12.08) | 18.47 (18.32–18.86) | 0.866 | 2.216 |
-| 8, device | 6 | 177.54 | 0.107 | 7.97 (7.84–8.21) | 14.94 (14.78–15.07) | 1.071 | 2.158 |
-| 16, device | 6 | 178.17 | 0.107 | 6.09 (6.05–6.19) | 13.05 (12.94–13.09) | 1.226 | 2.161 |
-| 20, device | 6 | 177.87 | 0.108 | 5.74 (5.72–5.79) | 12.68 (12.66–12.70) | 1.262 | 2.163 |
+| 4，主机 | 9 | 178.96 | 0.106 | 13.60 (13.38–13.74) | 21.63 (21.35–21.70) | 0.740 | 1.873 |
+| 4，设备 | 6 | 179.24 | 0.108 | 11.69 (11.59–12.08) | 18.47 (18.32–18.86) | 0.866 | 2.216 |
+| 8，设备 | 6 | 177.54 | 0.107 | 7.97 (7.84–8.21) | 14.94 (14.78–15.07) | 1.071 | 2.158 |
+| 16，设备 | 6 | 178.17 | 0.107 | 6.09 (6.05–6.19) | 13.05 (12.94–13.09) | 1.226 | 2.161 |
+| 20，设备 | 6 | 177.87 | 0.108 | 5.74 (5.72–5.79) | 12.68 (12.66–12.70) | 1.262 | 2.163 |
 
-Compared with the original control, 16 stages reduced TTFT by 55.3% and
-wall by 39.6%. With 20 stages those reductions were 57.8% and 41.4%.
-All six 20-stage requests finished sooner than the fastest 16-stage request.
-Their median wall improved by 2.85%, TTFT by 5.72% and Decode by 0.09%.
-The observed ranges apply to this workload only.
+相对原对照，16 级首 token 延迟（TTFT）降 55.3%、总耗时降 39.6%，
+20 级分别降 57.8%、41.4%。六次 20 级请求均早于最快的 16 级请求完成。
+中位总耗时改善 2.85%，TTFT 改善 5.72%，解码改善 0.09%。实测范围仅适用于该负载。
 
-Generation starts after setup and reset. Time to first token (TTFT)
-includes the first prediction. Output is 16 divided by generation wall.
-Decode is 15 divided by the interval after the first prediction. Compute
-each rate per request before taking medians. All 44 requests with 96 inputs
-matched all 16 BF16 greedy IDs, including after reset. This includes the
-six placement-control samples and five traced requests.
+准备和重置后开始生成，TTFT 含首次预测。输出速率为 16 / 生成总耗时，
+解码速率为 15 / 首次预测后耗时，逐请求计算再取中位数。
+44 次 96 输入请求（含六次放置对照、五次跟踪）的 16 个 ID 均匹配 BF16 贪心参考，重置后仍匹配。
 
-### First process and placement controls
+### 首进程与放置对照
 
-| Row path | Workers/card | Groups/card | Setup (s) | Reset (s) | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) |
+| 行路径 | 每卡线程 | 每卡核组 | 准备 (s) | 重置 (s) | TTFT (s) | 总耗时 (s) | 输出 (tok/s) | 解码 (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Host | 1 | 1 | 178.96 | 0.107 | 13.60 (13.59–13.70) | 21.63 (21.63–21.70) | 0.740 | 1.870 |
-| Device | 1 | 1 | 179.45 | 0.107 | 11.68 (11.59–11.83) | 18.46 (18.32–18.59) | 0.867 | 2.219 |
-| Device | 1 | 2 | 177.49 | 0.107 | 11.73 (11.70–11.82) | 18.63 (18.62–18.63) | 0.859 | 2.175 |
-| Device | 2 | 2 | 177.76 | 0.108 | 7.97 (7.84–7.98) | 14.92 (14.79–14.95) | 1.072 | 2.156 |
-| Device | 2 | 4 | 177.03 | 0.105 | 7.87 (7.78–7.90) | 14.74 (14.74–14.75) | 1.085 | 2.180 |
-| Device | 4 | 4 | 178.65 | 0.107 | 6.07 (6.05–6.19) | 13.04 (13.01–13.09) | 1.227 | 2.154 |
-| Device | 5 | 5 | 178.71 | 0.107 | 5.73 (5.72–5.75) | 12.66 (12.66–12.69) | 1.264 | 2.163 |
+| 主机 | 1 | 1 | 178.96 | 0.107 | 13.60 (13.59–13.70) | 21.63 (21.63–21.70) | 0.740 | 1.870 |
+| 设备 | 1 | 1 | 179.45 | 0.107 | 11.68 (11.59–11.83) | 18.46 (18.32–18.59) | 0.867 | 2.219 |
+| 设备 | 1 | 2 | 177.49 | 0.107 | 11.73 (11.70–11.82) | 18.63 (18.62–18.63) | 0.859 | 2.175 |
+| 设备 | 2 | 2 | 177.76 | 0.108 | 7.97 (7.84–7.98) | 14.92 (14.79–14.95) | 1.072 | 2.156 |
+| 设备 | 2 | 4 | 177.03 | 0.105 | 7.87 (7.78–7.90) | 14.74 (14.74–14.75) | 1.085 | 2.180 |
+| 设备 | 4 | 4 | 178.65 | 0.107 | 6.07 (6.05–6.19) | 13.04 (13.01–13.09) | 1.227 | 2.154 |
+| 设备 | 5 | 5 | 178.71 | 0.107 | 5.73 (5.72–5.75) | 12.66 (12.66–12.69) | 1.264 | 2.163 |
 
-The table shows three untraced requests per process with reset between
-them. Traced processes inserted one extra request on repeat 2. The two
-placement-only controls had no tracing. Both two-worker loads in this
-table overlapped a separate build that finished before the first request.
-The individual contrasts below refer to this table unless they explicitly
-describe a separate confirmation.
+每进程三次无跟踪请求，之间重置。有跟踪的进程在第 2 次插入额外请求。
+两组纯放置对照不跟踪。表中两个双线程进程加载时均与另一次构建重叠，首请求前构建已结束。
+下文除另注独立复测外，单项比较均据此表。
 
-## Same-core device rows
+## 同核设备行
 
-The [device row option](../deployment/qwen4.md#native-c128-generation-entry-point)
-removes redundant hidden uploads and graph-to-graph round trips within a
-decoder layer. Keeping one worker per card and the original placement,
-this reduced median TTFT by 14.1% and generation wall by 14.6%.
-All 16 IDs matched the frozen BF16 reference. On a separate 39-input,
-two-output diagnostic the final hidden row, logits, per-layer embedding
-(PLE) state, 30 DeltaNet convolution and recurrent states and ten layers
-of valid dense and packed KV matched the host path bitwise after Prefill
-and the first Decode step.
+[设备行选项](../deployment/qwen4.md#原生-c128-生成入口)消除解码层内重复隐藏上传和图间主机往返。
+保持每卡单线程和原放置，中位 TTFT 降 14.1%，生成总耗时降 14.6%。
+16 个 ID 全匹配冻结 BF16 参考。另测 39 输入、两输出诊断，
+预填充和首步解码后，末隐藏行、logits、逐层嵌入（PLE）状态、30 个 DeltaNet 层的卷积和递归状态、
+十层有效稠密与打包 KV 均与主机路径逐位一致。
 
-Each position saved 20 reads, 60 writes and 40 paired transfers. Counting
-both directions of each pair, explicit Prefill sync calls fell from 38,212 to
-22,852. The 8,834 graph calls were unchanged. In the traced requests the sum
-of port spans across workers fell from 25.42 to 17.62 s, while synchronous
-graph spans totaled 21.34 and 21.59 s respectively. These spans overlap.
-The traced wall times differed from the mean of the adjacent untraced controls
-by −0.66% and +1.34% respectively.
+每位置省 20 读、60 写和 40 次成对传输。每对双向分别计数，预填充显式同步从 38,212 次降至 22,852 次。
+图调用仍为 8,834 次。跟踪中各线程端口时间之和从 25.42 降至 17.62 s，
+同步图时间合计分别 21.34、21.59 s。这些区间有重叠。
+跟踪总耗时相对相邻无跟踪对照均值偏 −0.66%、+1.34%。
 
-An independent process pair ran the device path first and the host control
-second with the same updated executable, three untraced requests each. Median
-wall times were 18.48 and 21.69 s, and Decode rates were 2.212 and 1.881 tok/s.
+另用同一更新程序分两个独立进程先设备、后主机，各三次无跟踪。
+总耗时中位数 18.48、21.69 s，解码 2.212、1.881 tok/s。
 
-## Two workers per card
+## 每卡双线程
 
-The eight-stage pipeline splits each card's ten layers into two groups of
-five. Each group has its own SDK handles, recurrent state and four decoder
-cores. Every stage runs the same M1 decoder code. This keeps the model, CPU
-set and per-core layer counts fixed while changing the order in which some
-graphs load. The one-worker placement control uses `--core-groups 2`.
-The two-worker option selects the same layout automatically.
+八级流水线将每卡十层拆成两组各五层。各组独占 SDK 句柄、递归状态和四个解码核。
+每级用相同 M1 解码代码。模型、CPU 集合和各核层数不变，部分图加载顺序改变。
+单线程放置对照用 `--core-groups 2`，双线程选项自动选同一布局。
 
-An earlier split without disjoint core sets stopped at position 0, layer 8
-with `rknn3_outputs_get` reporting `ACK_FAIL`. The process exited and released
-its resources without a new kernel fault. The cause remains unknown. The
-one-worker recovery control and both disjoint-core configurations matched
-the 39-input state diagnostic. The shared-core attempt has no timing result.
+早前未分离核集合的方案在位置 0、第 8 层停止，`rknn3_outputs_get` 报 `ACK_FAIL`。
+进程退出且释放资源，无新增内核故障，原因未明。
+单线程恢复对照及两种独占核配置均通过 39 输入状态诊断，共核尝试无计时结果。
 
-Changing to two core groups alone did not improve the median.
-At the same placement, two workers per card reduced TTFT by 32.1% and wall
-by 19.9%, with 0.85% lower Decode. Compared with the previous best
-single-worker layout, wall fell 19.2% and Decode fell 2.85%.
+只分两组核未改善中位数。同放置下，每卡双线程令 TTFT 降 32.1%、总耗时降 19.9%、解码速率降 0.85%。
+相对此前最快单线程布局，总耗时降 19.2%、解码速率降 2.85%。
 
-An independent repeat loaded the eight-stage generator in 177.31 s, followed
-by a fresh four-stage host-row process using the same executable. Three
-untraced requests per process gave 7.97 vs 13.47 s TTFT, 14.95 vs 21.60 s
-wall, 1.070 vs 0.741 tok/s output and 2.162 vs 1.857 tok/s Decode. All
-16 predictions matched BF16. The independent eight-stage Decode rate was
-2.27% below the earlier device-row repeat with four stages.
+独立复测加载八级生成器耗 177.31 s，随后以同一程序新开四级主机行进程。
+各三次无跟踪，TTFT 7.97 对 13.47 s，总耗时 14.95 对 21.60 s，
+输出 1.070 对 0.741 tok/s，解码 2.162 对 1.857 tok/s。
+16 个预测全匹配 BF16。独立八级解码速率低于早前四级设备行复测 2.27%。
 
-The trace shows why more threads help Prefill and have limited value in
-Decode. With device rows, mean active **host** stages rose from 3.64 to
-6.57. Both workers on the same card were active for 54.6–82.5% of Prefill,
-depending on the card. The busiest stage, layers 0–4 including the input
-path, spent 7.54 s active during 7.99 s of elapsed time. Graph and port
-spans summed over all workers increased from 21.59 and 17.62 s to 24.56
-and 23.80 s. These intervals include SDK waits. More overlap outweighed
-the extra time per operation. Prefill still used 8,834 calls and 22,852
-explicit synchronizations. The traced wall time differed by +0.48% from
-the mean of its two neighbors. Decode still averaged one active stage.
+跟踪解释了增加线程对预填充有效而对解码作用有限的原因。
+用设备行时，平均活跃**主机**级数从 3.64 增至 6.57。
+同卡两线程均活跃的时间按卡占预填充 54.6–82.5%。
+最忙级为第 0–4 层含输入路径，7.99 s 中活跃 7.54 s。
+各线程图和端口时间合计从 21.59、17.62 s 增至 24.56、23.80 s，含 SDK 等待。
+重叠增加抵消了单操作变慢。预填充仍为 8,834 次调用和 22,852 次显式同步。
+跟踪总耗时比相邻两次均值高 0.48%，解码仍平均只有一级活跃。
 
-## Finer worker groups
+## 进一步细分线程
 
-The longest five-layer stage included PLE, so the four-worker layout
-gives two layers to the first worker, three each to the middle workers
-and two to the last worker. Each worker has two cores. On the second and
-fourth cards, two attention layers that previously shared a core are four
-layers apart. One switches cores with a DeltaNet layer. This keeps the
-number of layers per core unchanged. The two-worker placement control
-uses `--workers-per-card 2 --core-groups 4`.
+最慢五层级含 PLE，故每卡四线程布局按首尾各两层、中间各三层分工，各线程占两核。
+卡 2、4 上原本同核的两注意力层相距四层，取一层与 DeltaNet 层换核，保持各核层数。
+双线程放置对照用 `--workers-per-card 2 --core-groups 4`。
 
-At fixed placement, four workers per card reduced TTFT by 22.9% and wall
-by 11.6%, with 1.18% lower Decode. Relative to two workers with two groups,
-wall dropped by 12.6% and Decode by 0.10%. The 39-input diagnostic matched
-the original at both checkpoints for each configuration.
+同放置下，每卡四线程 TTFT 降 22.9%、总耗时降 11.6%，解码速率降 1.18%。
+相对双线程双核组，总耗时降 12.6%，解码速率降 0.10%。
+各配置的 39 输入诊断在两个检查点均匹配原版。
 
-The four-worker trace averaged 10.65 active host stages during Prefill.
-The longest stages were layers 2–4 and 5–7 at 5.47 and 5.40 s, respectively.
-Stage 0 spent 0.55 s sending rows downstream. Graphs and ports occupied
-28.53 and 32.19 worker-seconds. FP32 recurrence and format conversion
-took another 3.77 worker-seconds. The traced wall was 0.89% below the mean
-of the two adjacent requests.
+四线程跟踪中，预填充平均 10.65 个主机级活跃。最慢为第 2–4、5–7 层，各耗 5.47、5.40 s。
+第 0 级下发行耗 0.55 s。图和端口占 28.53、32.19 线程秒，FP32 递归和格式转换另占 3.77 线程秒。
+跟踪总耗时低于相邻两请求均值 0.89%。
 
-### Equal two-layer groups
+### 每组两层均分
 
-To reduce work in the two busiest stages, the same scheduler also ran five
-workers per card, two layers each. Local layers 3 and 4 exchanged cores on
-each card so workers could retain exclusive decoder cores. The comparison
-includes this placement difference. Both state checkpoints matched the
-original. The median wall was 2.92% lower than with four workers in the
-first test, close to the 3% threshold for adding the extra threads.
+为减轻最忙两级负载，同一调度器也测每卡五线程、各两层。
+每卡内部编号 3、4 层互换核以保留独占解码核，比较包含此放置变化。
+两状态检查点均匹配原版。首测总耗时中位数比四线程低 2.92%，接近增加线程的 3% 门槛。
 
-Reversing the order in fresh processes gave 12.68 s for 20 stages and
-13.07 s for 16, a 2.95% difference. Both repeats also beat the independent
-four-stage control (21.60 s) by more than 39%, with higher Decode rates.
+新进程逆序复测，20 级 12.68 s，16 级 13.07 s，差 2.95%。
+两者相比独立四级对照（21.60 s）均节省超过 39%，解码速率也更高。
 
-In the 20-stage trace the first two layers and PLE occupied 5.06 s of
-5.70 s Prefill. Their outgoing send time fell from 552 ms to 1.36 ms.
-Mean active host stages reached 12.29. Summed graph and port spans increased
-to 29.98 and 36.11 s, respectively. Decode still needed 94 synchronous graph
-calls per token, with no overlap between successive predictions. The traced
-wall was 0.35% below the adjacent mean.
+20 级跟踪中，首两层和 PLE 在 5.70 s 预填充中占 5.06 s。
+下发耗时从 552 降至 1.36 ms。平均活跃主机级数达 12.29，图和端口时间之和分别增至 29.98、36.11 s。
+解码每 token 仍需 94 次同步图调用，连续预测无重叠。跟踪总耗时低于相邻均值 0.35%。
 
-### Longer prompt and retained history
+### 更长提示与历史保留
 
-Each cell below is a single check in seconds. The 107-position prompt
-produced 16 outputs. All four configurations matched the original board
-sequence. Its first 15 predictions agree with BF16. Prediction 16 remains
-3172 on the board and 2688 in BF16.
+下表每格为一次检查（秒）。107 位置提示生成 16 个输出，四配置均匹配板上原序列。
+前 15 个预测与 BF16 一致，第 16 个板上仍为 3172，BF16 为 2688。
 
-| Device stages | 107 TTFT | 107 wall | Turn 2 replay TTFT | Reuse TTFT | Replay wall | Reuse wall |
+| 设备级数 | 107 TTFT | 107 总耗时 | 第 2 轮回放 TTFT | 复用 TTFT | 回放总耗时 | 复用总耗时 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 4 | 13.04 | 19.95 | 8.52 | 3.06 | 11.64 | 6.18 |
 | 8 | 8.80 | 15.73 | 5.95 | 2.26 | 9.16 | 5.54 |
 | 16 | 6.73 | 13.69 | 4.50 | 1.88 | 7.68 | 5.09 |
 | 20 | 6.33 | 13.26 | 4.28 | 1.83 | 7.56 | 5.08 |
 
-The conversation produced eight outputs per turn. Both replay and reuse
-matched the original IDs on each turn. The second turn had 69 input
-positions. Reuse skipped 46 positions and consumed 23, including the
-previous prediction that had yet to enter the model. These fixtures
-check the state transitions and do not estimate general model quality.
+对话每轮输出八个，两轮回放与复用均匹配原 ID。第二轮输入 69 个位置，
+复用跳过 46 个，消耗 23 个，含上次预测但尚未送入模型的一个。
+这些样本验证状态转换，无法估计模型整体质量。
 
-### Remaining costs and risks
+### 剩余开销与风险
 
-The 20-stage trace spent 6.93 s on 15 steps after the first prediction.
-Each step averaged 461.8 ms, including 226.1 ms in synchronous graph calls,
-180.6 ms in port operations and 50.2 ms in host DeltaNet with casts. The
-intervals outside active stages totaled just 0.67 ms per step. For Prefill,
-the first stage including PLE now limits progress. These host measurements
-include SDK waits and cannot establish kernel utilization or PCIe saturation.
+20 级跟踪首预测后 15 步耗 6.93 s。每步平均 461.8 ms，
+含同步图调用 226.1 ms、端口 180.6 ms、主机 DeltaNet 及转换 50.2 ms。
+活跃级外区间每步合计仅 0.67 ms。预填充现受含 PLE 的首级限制。
+这些主机测量含 SDK 等待，不能确定内核利用率或 PCIe 是否饱和。
 
-The following counts follow from the device-row execution path and match
-the trace totals. Count both directions of a paired transfer. The trace
-does not assign a separate duration to each type of synchronization.
+按设备行执行路径推得下列次数，与跟踪总数一致。成对传输双向各计一次。
+跟踪未分别给出各类同步耗时。
 
-| Decode work per position | Graphs | Explicit syncs |
+| 每个解码位置 | 图调用 | 显式同步 |
 | --- | ---: | ---: |
-| Hidden input and output of 40 decoder layers | — | 80 |
-| 30 DeltaNet projection and suffix pairs, with host recurrence | 60 | 60 |
-| 10 attention layers with incremental KV, four reads and two writes each | 30 | 60 |
-| Rotary inputs and attention mask | — | 30 |
-| PLE and its history update | 2 | 8 |
-| Final stream mixer and vocabulary head | 2 | 4 |
-| **Total** | **94** | **242** |
+| 40 层解码器隐藏输入输出 | — | 80 |
+| 30 对 DeltaNet 投影和后缀，主机递归 | 60 | 60 |
+| 10 层注意力增量 KV，每层四读两写 | 30 | 60 |
+| 旋转输入及注意力掩码 | — | 30 |
+| PLE 和历史更新 | 2 | 8 |
+| 末流混合器及词表头 | 2 | 4 |
+| **合计** | **94** | **242** |
 
-The RKNN3 1.2.0 header does not guarantee that one graph can borrow another
-context's allocation. Recheck the [device row contracts](../deployment/qwen4.md#native-c128-generation-entry-point)
-and both state checkpoints before using a different runtime, graph package
-or placement. No new device or storage fault was observed during the
-comparison. Each process released its workers before the next process started.
+RKNN3 1.2.0 头文件不保证图能借用另一上下文的分配。
+换运行时、图包或放置前，重查[设备行约定](../deployment/qwen4.md#原生-c128-生成入口)及两个状态检查点。
+期间未见新设备或存储故障，各进程均在下个进程启动前释放线程。
 
-## Original scheduling comparison
+## 原调度对照
 
-The following sections describe the earlier scheduling experiments with
-host-mediated rows and one worker per card. They predate device rows and
-multi-worker placement. The faster settings above reuse these M1 graphs.
+以下为设备行和多线程放置前的试验，经主机交接行，每卡单线程。上文更快配置复用这些 M1 图。
 
-Each request consumed 96 input positions and generated 16 tokens. These are
-untraced medians with identical output IDs. Setup is the median across processes,
-reset and generation metrics are medians across requests, and peak resident set
-size (RSS) is the maximum for the host process. The two large-core pipeline
-settings each include two requests from the controlled bracket and three from
-an independent process. The one-position setting took 13.38–13.79 s to first
-token and 21.52–21.83 s for generation.
+每请求 96 输入、生成 16 token，输出 ID 相同。无跟踪准备按进程取中位数，
+重置及生成指标按请求取中位数，峰值常驻集（RSS）取主机进程最大值。
+两种大核流水线配置各含两次前后对照实验中的请求和三次独立进程请求。
+单位置方案 TTFT 13.38–13.79 s，生成 21.52–21.83 s。
 
-| Schedule | RK3588 CPUs | Requests | Setup (s) | Reset (s) | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | Peak RSS (MiB) |
+| 调度 | RK3588 CPU | 请求数 | 准备 (s) | 重置 (s) | TTFT (s) | 总耗时 (s) | 输出 (tok/s) | 解码 (tok/s) | 峰值 RSS (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Original serial | Default | 4 | 185.38 | 0.108 | 63.23 | 73.18 | 0.219 | 1.506 | 1370.0 |
-| Pipeline, 8 positions | Default | 2 | 186.20 | 0.105 | 23.06 | 33.40 | 0.479 | 1.451 | 1370.6 |
-| Original serial | 4–7 | 4 | 179.49 | 0.105 | 49.57 | 57.41 | 0.279 | 1.905 | 1370.1 |
-| Pipeline, 8 positions | 4–7 | 5 | 179.72 | 0.107 | 16.35 | 24.32 | 0.658 | 1.898 | 1371.0 |
-| Pipeline, 1 position | 4–7 | 5 | 179.54 | 0.106 | 13.59 | 21.64 | 0.739 | 1.865 | 1370.4 |
+| 原串行 | 默认 | 4 | 185.38 | 0.108 | 63.23 | 73.18 | 0.219 | 1.506 | 1370.0 |
+| 8 位置流水线 | 默认 | 2 | 186.20 | 0.105 | 23.06 | 33.40 | 0.479 | 1.451 | 1370.6 |
+| 原串行 | 4–7 | 4 | 179.49 | 0.105 | 49.57 | 57.41 | 0.279 | 1.905 | 1370.1 |
+| 8 位置流水线 | 4–7 | 5 | 179.72 | 0.107 | 16.35 | 24.32 | 0.658 | 1.898 | 1371.0 |
+| 1 位置流水线 | 4–7 | 5 | 179.54 | 0.106 | 13.59 | 21.64 | 0.739 | 1.865 | 1370.4 |
 
-Relative to the original with default CPU scheduling, the fastest setting sped
-up TTFT by 4.65× and generation by 3.38×. Part of the gain came from directing
-the process to CPUs 4–7. Holding that CPU choice fixed, the one-position pipeline
-sped up TTFT by **3.65×** and generation by **2.65×**.
+相对默认 CPU 调度的原版，最快配置 TTFT 加速 4.65×，生成 3.38×。
+部分收益来自指定 CPU 4–7。固定该 CPU 集合后，单位置流水线 TTFT 加速 **3.65×**，生成 **2.65×**。
 
-The generation interval starts after setup and reset. TTFT includes the first
-prediction. Output rate is `16 / wall`. Decode is `15 / (wall − TTFT)`.
-Compute each rate per request before taking the median. Loading graphs for each
-request would add about three minutes before generation. Use a resident process
-to realize the measured response times.
+若逐请求加载图，将多耗约三分钟。以下 P0–P2 仅标识这次历史调度研究的步骤。
+当前工作见[有效计划](../../../TODO.md#rk1828当前计划)。
 
-## What changes
+## 改动内容
 
-Each worker opens its own graphs, binds ports, executes in absolute position order and
-closes those graphs on the same thread. Startup is serialized. Stage 0 prepares input
-embeddings and updates the stateful PLE module before decoder layer 1. Each worker
-keeps its layers' KV and FP32 recurrent state. Messages hand off ownership of reusable
-hidden rows (16 KiB each) through channels with one waiting slot per hop. Each group
-contains only valid positions. The output head runs once after the last prompt position.
-Subsequent Decode steps still depend on their immediate predecessor.
+各线程自行打开图、绑定端口、按绝对位置执行，并在同线程关闭所持图。启动串行。
+第 0 级准备输入嵌入，在解码器第 1 层前更新有状态 PLE 模块。
+各线程保管本层 KV 和 FP32 递归状态。消息经每跳单等待槽的通道转交可复用隐藏行的所有权（每行 16 KiB）。
+每组仅含有效位置，在末提示位置后执行一次输出头。后续解码步仍依赖紧邻前步。
 
-The comparison uses the same resident workers and buffers throughout. One message in
-flight forces each group through all stages before dispatching the next. Overlap allows
-up to one active group per worker plus one waiting at each internal hop. The original
-serial runner additionally supplies an independent end-to-end baseline. The scheduling
-group size does not change graph shape, graph count or precision.
+全程使用相同常驻线程及缓冲区。仅一条消息在途时，每组须通过全级才派发下一组。
+允许重叠时每线程至多一个活跃组，内部每跳可另等一组。原串行运行器另提供独立端到端基线。
+调度分组大小不改变图形状、数量或精度。
 
-The [generator](../../../framework/models/qwen4/rk1828/mod.rs) shares its
-[single-position execution](../../../framework/models/qwen4/rk1828/stage.rs)
-between serial and worker paths. The [scheduler](../../../framework/models/qwen4/rk1828/pipeline.rs)
-uses a pool of `2 × stages − 1` messages, including one waiting slot per
-internal hop. Each stage verifies the expected next position. Errors stop the
-request, close the channels and join the workers. A fresh request resets all
-stages in order. The C++ bridge adds a read-only
-copy of the convolution and recurrent states for diagnostics. Normal generation never
-requests those copies.
+[生成器](../../../framework/models/qwen4/rk1828/mod.rs)的串行和线程路径共用[单位置执行](../../../framework/models/qwen4/rk1828/stage.rs)。
+[调度器](../../../framework/models/qwen4/rk1828/pipeline.rs)使用 `2 × stages − 1` 条消息的池，含每个内部跳点的一个等待槽。
+各级核查下个预期位置。错误会停止请求、关通道并等待线程结束。新请求按序重置各级。
+C++ 桥接增加卷积和递归状态的只读副本供诊断，正常生成不请求副本。
 
-The final release build passed six CTest cases. Twelve Rust library and eight
-generator tests passed, including disjoint core ownership, missing and repeated
-positions, the partial final group, retained history, reset, a failed startup
-and a downstream failure with a full queue. The order, reset, retention and
-queue cancellation tests cover up to twenty stages.
+最终发布构建通过六个 CTest 用例，另通过十二个 Rust 库测试和八个生成器测试，
+含分核独占、缺失和重复位置、末组不满、保留历史、重置、启动失败以及满队列时下游故障。
+顺序、重置、保留和队列取消测试覆盖至二十级。
 
-## P0. Serial control
+## P0. 串行对照
 
-The initial unmodified build took 63.368 and 62.925 s to first token and
-73.338 and 72.876 s for the full request. A later rerun on the same default
-CPU policy took 63.093 and 65.274 s to first token and 73.028 and 75.598 s
-for the full request. The main table pools all four. All returned the frozen
-16 BF16 greedy IDs. The serial instrumentation build gave the following
-off/on/off sequence with the same IDs.
+初始未改构建两次 TTFT 为 63.368、62.925 s，整次请求为 73.338、72.876 s。
+之后按相同默认 CPU 策略重测，TTFT 63.093、65.274 s，整次请求 73.028、75.598 s。
+主表合并四次，均返回冻结的 16 个 BF16 贪心 ID。串行插桩构建按关/开/关顺序也得到相同 ID。
 
-| Trace | TTFT (s) | Generation (s) | Post-first Decode (tok/s) |
+| 跟踪 | TTFT (s) | 生成 (s) | 首预测后解码 (tok/s) |
 | --- | ---: | ---: | ---: |
-| Off | 63.584 | 73.595 | 1.498 |
-| On | 64.172 | 74.249 | 1.489 |
-| Off | 63.997 | 74.406 | 1.441 |
+| 关 | 63.584 | 73.595 | 1.498 |
+| 开 | 64.172 | 74.249 | 1.489 |
+| 关 | 63.997 | 74.406 | 1.441 |
 
-The traced sample was 0.60% above the mean of the controls for TTFT and
-0.34% above for generation wall time. This difference includes run variation.
+跟踪样本 TTFT 高于对照均值 0.60%，生成总耗时高 0.34%，差异含运行波动。
 
-| Serial host spans (s) | Calls | Graphs | Port operations | FP32 DeltaNet and casts | Elapsed |
+| 串行主机耗时 (s) | 调用数 | 图 | 端口操作 | FP32 DeltaNet 与转换 | 总耗时 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Prompt and first token | 8,834 | 22.286 | 28.650 | 13.044 | 64.172 |
-| Following 15 steps | 1,410 | 3.519 | 4.527 | 1.944 | 10.077 |
+| 提示及首 token | 8,834 | 22.286 | 28.650 | 13.044 | 64.172 |
+| 后续 15 步 | 1,410 | 3.519 | 4.527 | 1.944 | 10.077 |
 
-The four ranges accounted for 16.88, 15.97, 15.31 and 16.01 s respectively
-through the first prediction. All were scheduled sequentially. Graph durations
-include completion waits. Port times include synchronization and host copies.
+四段至首预测各占 16.88、15.97、15.31、16.01 s，全部串行。
+图耗时含完成等待，端口耗时含同步和主机复制。
 
-The final release binary also repeated the serial path with the pipeline off.
-Its two untraced TTFTs were 64.078 and 63.581 s, with 74.061 and 73.615 s
-generation wall, inside the original observed ranges. The intervening traced
-request took 63.990 and 74.496 s, respectively (+0.25% and +0.89% against
-the adjacent mean). Its Decode rate was 4.74% below that mean. This is another
-reason to restrict throughput comparisons to untraced requests.
+最终发布程序关闭流水线后也重测串行路径。
+两次无跟踪 TTFT 为 64.078、63.581 s，生成总耗时 74.061、73.615 s，在原区间内。
+中间跟踪请求分别为 63.990、74.496 s（比相邻均值高 0.25%、0.89%），
+解码速率比该均值低 4.74%。这也支持仅用无跟踪请求比较吞吐。
 
-## P1. Two-card prefix acceptance
+## P1. 双卡前缀验收
 
-The prefix replay consumes all 96 input IDs on layers 0–19. All 248 files
-(48,451,584 bytes) matched the serial reference byte-for-byte. These include
-192 hidden rows and the states after position 95. Every valid dense device K/V
-element, including the scratch row, also matched its packed host counterpart.
+前缀回放在第 0–19 层消耗全部 96 个输入 ID。
+248 个文件（48,451,584 字节）与串行参考逐字节相同，含 192 行隐藏状态和位置 95 后状态。
+所有有效稠密设备 K/V 元素（含暂存行）也与主机打包值一致。
 
-| In-flight policy | Untraced seconds | Median (s) | Traced (s) |
+| 在途策略 | 无跟踪秒数 | 中位数 (s) | 跟踪 (s) |
 | --- | --- | ---: | ---: |
-| One message, before | 37.154, 36.957 | 37.056 | 37.713 |
-| Overlap, eight positions per message | 21.019, 21.147 | 21.083 | 21.435 |
-| One message, after | 37.509, 37.368 | 37.439 | 37.885 |
+| 单消息，前测 | 37.154, 36.957 | 37.056 | 37.713 |
+| 重叠，每消息八位置 | 21.019, 21.147 | 21.083 | 21.435 |
+| 单消息，后测 | 37.509, 37.368 | 37.439 | 37.885 |
 
-Pooling the four untraced controls gives 37.261 s. Overlap reduced the same
-prefix by 43.4% (1.77×). Both host stages were active together for 17.29 s
-of the traced 21.43 s. This control uses separate worker threads, so compare
-the complete model independently to the original single-threaded runner.
+四次无跟踪对照合并得 37.261 s。重叠将同一前缀耗时缩短 43.4%（1.77×）。
+跟踪 21.43 s 中两主机级同时活跃 17.29 s。该对照使用独立工作线程，
+完整模型须另与原单线程运行器比较。
 
-## P2. Four-card acceptance
+## P2. 四卡验收
 
-The 96-input diagnostic compares all four stage outputs for each input and the
-next consumed position. At positions 95 and 96 it also checks all 30 convolution
-and recurrent states, ten attention states with masks, PLE history and logits.
-All three configurations matched the serial M1 diagnostic byte-for-byte across
-612 files and 188,278,784 bytes each. The dense K/V values in valid device output
-slots also matched the repacked next inputs. All 27 requests in the three timing
-brackets matched all 16 archived BF16 greedy IDs. These checks cover different
-properties. The state comparison uses identical quantized graphs on both sides.
-The BF16 comparison checks the generated IDs only. Across all builds and CPU
-policies, all 47 complete 96-to-16 requests matched the reference, including
-36 untraced and 11 traced requests.
+96 输入诊断对每个输入及下一个消耗位置比较全部四级输出。
+位置 95、96 还检查 30 层卷积和递归状态、十层注意力状态与掩码、PLE 历史及 logits。
+三配置各 612 个文件、188,278,784 字节，均逐字节匹配串行 M1 诊断。
+有效设备输出槽的稠密 K/V 也与重打包的下次输入一致。
+三组前后对照的 27 次请求均匹配归档的 16 个 BF16 贪心 ID。
+状态比较两端用相同量化图，BF16 比较仅检查生成 ID。
+合计各构建和 CPU 策略的 47 次完整 96→16 请求均匹配参考，含 36 次无跟踪、11 次跟踪。
 
-### Three scheduling experiments
+### 三组调度实验
 
-Each row below is one process with all four workers and the same graphs resident.
-Each arm used tracing off/on/off and reset state at each repeat. The table reports
-the medians of the two untraced repeats per arm. Only the middle arm allowed overlap.
-These numbers isolate the schedule within a single process. The main table above
-also includes the independent runs on the performance cores.
+每行一个进程，四线程和相同图全常驻。各组跟踪关/开/关，逐次重置。
+表报每组两次无跟踪的中位数，仅中组允许重叠。此处只分离单进程内调度效果，
+前文主表还含性能核上的独立运行。
 
-| CPU set | Rows per handoff | TTFT before / overlap / after (s) | Overlap wall (s) | Output (tok/s) | Decode (tok/s) |
+| CPU 集合 | 每次交接行数 | TTFT 前测 / 重叠 / 后测 (s) | 重叠总耗时 (s) | 输出 (tok/s) | 解码 (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Default | 8 | 72.75 / 23.06 / 72.76 | 33.40 | 0.479 | 1.451 |
+| 默认 | 8 | 72.75 / 23.06 / 72.76 | 33.40 | 0.479 | 1.451 |
 | 4–7 | 8 | 51.41 / 16.41 / 51.35 | 24.28 | 0.659 | 1.907 |
 | 4–7 | 1 | 49.81 / 13.62 / 49.66 | 21.62 | 0.740 | 1.875 |
 
-With eight positions per message and unrestricted CPU scheduling, the untraced
-TTFT medians in order were 72.75, 23.06 and 72.76 s. Compared with the unmodified
-runner's initial 63.15 s, this reduced TTFT by 63.5%. Generation wall fell from
-73.11 to 33.40 s. Post-first Decode dropped from 1.506 to 1.451 tok/s.
+对比初始串行（TTFT 63.15 s、总耗时 73.11 s），默认亲和性八行交接 TTFT 降 63.5%，
+解码速率由 1.506 降至 1.451 tok/s。
 
-The first traced worker control spent 18.10 s on host DeltaNet and casts through the first
-token, versus 13.04 s in the original serial schedule. Cumulative queue sends took
-1.27 ms. The traced overlapped request averaged 3.10 active host stages and spent
-11.48 s with all four active. Stage 3 started 4.41 s after stage 0, and the final
-prediction arrived 4.36 s after stage 0 finished. These observations motivate two
-separate changes, first process CPU affinity, then earlier transfers between stages.
+首个跟踪线程对照至首 token，主机 DeltaNet 加转换耗 18.10 s，原串行为 13.04 s。
+队列发送合计 1.27 ms。跟踪重叠请求平均 3.10 个主机级活跃，四级同忙 11.48 s。
+第 3 级晚于第 0 级启动 4.41 s，末预测在第 0 级结束 4.36 s 后到达。
+据此分两步先改进程 CPU 亲和性，再提前级间传输。
 
-Restricting the process to the four performance cores reduced the first single-flight
-control's cumulative DeltaNet and cast time from 18.10 to 4.88 s. Port operations
-also fell from 31.15 to 24.91 s. The CPU policy affects SDK threads as well as Rust
-workers. Credit the scheduling benefit separately using the same affinity on both sides.
+限定四个性能核后，首个单消息在途对照的 DeltaNet 及转换累计时间由 18.10 降至 4.88 s，
+端口操作也由 31.15 降至 24.91 s。CPU 策略同时影响 SDK 和 Rust 工作线程。
+须固定两端亲和性，单独核算调度收益。
 
-Switching from eight positions to one cut a further 17.0% off median TTFT. The fourth
-stage started after 0.38 s instead of 3.15 s. From the end of stage 0 to the first
-prediction the remaining time fell from 3.13 to 0.41 s. These intervals describe
-opposite ends of a pipeline and cannot be added to estimate savings. Mean active
-host stages rose from 3.11 to 3.70. All four were active together for 10.34 s of
-the 13.57 s traced prefill. All variants still made 8,834 graph calls.
+八位置改单位置，TTFT 中位数再降 17.0%。第四级启动等待从 3.15 降至 0.38 s。
+第 0 级结束至首预测的剩余时间从 3.13 降至 0.41 s。两区间分处流水线两端，不能相加估算节省量。
+平均活跃主机级数由 3.11 升至 3.70。跟踪预填充 13.57 s 中四级同忙 10.34 s。
+各变体仍调用图 8,834 次。
 
-With one position per message, pooling the four untraced single-flight controls
-gives 49.79 s TTFT and 57.69 s generation wall. Overlap reduced these to 13.62 s
-and 21.62 s, respectively (3.66× and 2.67×). The traced overlap sample differed
-from the two untraced samples' mean by −0.34% for TTFT and −0.11% for wall.
-The host timeline is from that traced sample. Latency and throughput comparisons
-use the untraced requests.
+单位置消息下四次无跟踪单消息在途对照合并 TTFT 49.79 s、生成总耗时 57.69 s。
+允许重叠后分别降至 13.62、21.62 s（3.66×、2.67×）。
+跟踪重叠样本相对两次无跟踪均值，TTFT 偏 −0.34%，总耗时偏 −0.11%。
+主机时间线取该跟踪样本，延迟与吞吐比较用无跟踪请求。
 
-### Independent checks on the performance cores
+### 性能核独立检查
 
-The original executable ran two requests before and two after a fresh process
-with three one-position pipeline requests. Original TTFT medians were 49.38 s
-before and 49.64 s after. Original Decode medians were 1.9051 and 1.9047 tok/s.
-The three additional pipeline requests took 13.38, 13.79 and 13.57 s to first
-token. Combining them with the two untraced pipeline samples in the bracket
-gives 13.59 s TTFT and 21.64 s generation wall, versus the original's 49.57 s
-and 57.41 s on the same cores. That is a 3.65× TTFT and 2.65× generation speedup.
+三次单位置流水线请求前后各一对串行对照。
+两对串行 TTFT 中位数 49.38、49.64 s，解码 1.9051、1.9047 tok/s。
+流水线 TTFT 13.38、13.79、13.57 s 计入[合并比较](#原调度对照)。
 
-The one-position pipeline has a small, repeatable Decode cost on these cores.
-All five Decode rates (1.844–1.876 tok/s) were below the four original rates
-(1.888–1.921 tok/s). The median fell from 1.905 to 1.865 tok/s, a 2.1% drop.
-Generating the final 15 tokens cost 8.045 s instead of 7.874 s, a difference of
-0.171 s. Within the resident bracket, Decode was 1.875 tok/s with overlap versus
-1.903 tok/s with one message in flight during prefill. The Decode schedule itself
-is identical in these two arms. The traced overlap repeat spent 124 ms more in
-active Decode spans than the mean of its two traced controls. Of that difference,
-89 ms was in the FP32 recurrence and casts, 16 ms in ports and 5 ms in graph
-calls. This identifies a location for follow-up. The cause of the extra CPU time
-remains open.
+这些核上单位置流水线有小而可复现的解码开销。
+五次解码速率（1.844–1.876 tok/s）均低于原四次（1.888–1.921 tok/s），
+中位数由 1.905 降至 1.865 tok/s，下降 2.1%。末 15 token 耗时从 7.874 增至 8.045 s，差 0.171 s。
+常驻对照内，预填充重叠时解码 1.875 tok/s，单消息在途时 1.903 tok/s，两者解码调度相同。
+重叠跟踪复测比两跟踪对照均值多 124 ms 活跃解码时间，其中 89 ms 在 FP32 递归和转换、
+16 ms 在端口、5 ms 在图调用。可据此继续排查，CPU 时间增加原因未定。
 
-A second process also repeated the eight-position option three times. Its five
-untraced requests including the bracket gave 16.35 s TTFT, 24.32 s wall and
-1.898 tok/s Decode. The Decode range of 1.876–1.911 tok/s overlaps the original
-range and the median difference is −0.4%. These samples give no evidence of a
-large Decode loss. They do not establish strict equivalence. One-position handoff
-still finished the entire 96-to-16 request 2.68 s earlier. Both settings use the
-same single-row graphs for every position.
+八位置复测含前后对照实验共五次无跟踪。解码范围（1.876–1.911 tok/s）与串行重叠，
+中位数差 −0.4%。同一 M1 图上单位置交接比八位置交接提前 2.68 s 完成请求。
 
-### A short last group
+### 末组不足
 
-With 107 input positions the eight-position pipeline sent thirteen full groups
-and one group of three. Every setting generated the same 16 IDs on CPUs 4–7.
-The first 15 matched BF16. The final ID was 3172 on all three board paths and
-2688 in BF16, the same difference as the previous serial deployment. Each row
-is one correctness and latency check.
+输入 107 位置时，八位置流水线发十三个整组和一个三行组。
+CPU 4–7 各配置生成相同 16 个 ID，前 15 个匹配 BF16。
+三条板上路径末 ID 均为 3172，BF16 为 2688，与此前串行部署差异一致。
+每行一次正确性和延迟检查。
 
-| 107 inputs, 16 outputs | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) |
+| 107 输入，16 输出 | TTFT (s) | 总耗时 (s) | 输出 (tok/s) | 解码 (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| Original serial | 55.01 | 62.86 | 0.255 | 1.911 |
-| Eight positions | 18.10 | 25.99 | 0.616 | 1.903 |
-| One position | 15.26 | 23.30 | 0.687 | 1.867 |
+| 原串行 | 55.01 | 62.86 | 0.255 | 1.911 |
+| 八位置 | 18.10 | 25.99 | 0.616 | 1.903 |
+| 单位置 | 15.26 | 23.30 | 0.687 | 1.867 |
 
-### Retained history
+### 保留历史
 
-The same two turns ran once with full replay and once with exact-prefix reuse
-per configuration. Each turn generated eight IDs. All matched the earlier
-serial fixture and the original runner on CPUs 4–7. The second input includes
-39 prompt positions, eight prior outputs and 22 appended positions. The last
-prediction has yet to enter the model. Reuse therefore skips 46 positions and
-consumes 23, including that prediction. The eight-position schedule handles
-the final seven valid positions without padding.
+各配置对同两轮对话各做一次完整回放和精确前缀复用。
+每轮生成八个 ID，均匹配此前串行样本及 CPU 4–7 上的原运行器。
+第二次输入含 39 个提示位置、八个既有输出和 22 个追加位置。末预测尚未送入模型，
+故复用跳过 46 个位置，消耗含该预测的 23 个。八位置调度对末七个有效位置不填充。
 
-| CPUs 4–7, turn two | Full replay TTFT (s) | Reuse TTFT (s) | Full replay wall (s) | Reuse wall (s) |
+| CPU 4–7，第二轮 | 完整回放 TTFT (s) | 复用 TTFT (s) | 完整回放总耗时 (s) | 复用总耗时 (s) |
 | --- | ---: | ---: | ---: | ---: |
-| Original serial | 35.55 | 11.85 | 39.21 | 15.51 |
-| Eight positions | 12.73 | 6.26 | 16.42 | 9.97 |
-| One position | 9.95 | 3.57 | 13.70 | 7.41 |
+| 原串行 | 35.55 | 11.85 | 39.21 | 15.51 |
+| 八位置 | 12.73 | 6.26 | 16.42 | 9.97 |
+| 单位置 | 9.95 | 3.57 | 13.70 | 7.41 |
 
-These single samples check that both optimizations work together. In the
-one-position pipeline, the second turn with reuse generated 8 outputs in
-7.41 s (1.079 tok/s overall and 1.822 tok/s after the first prediction).
+这些单次样本验证两项优化可合用。单位置流水线第二轮复用时 7.41 s 生成 8 个输出，
+整体 1.079 tok/s，首预测后 1.822 tok/s。
 
-### Remaining costs
+### 剩余开销
 
-| Traced phase | Graph calls | Graphs (s) | Ports (s) | FP32 DeltaNet and casts (s) | Sum of worker spans (s) | Elapsed (s) |
+| 跟踪阶段 | 图调用 | 图 (s) | 端口 (s) | FP32 DeltaNet 与转换 (s) | 线程时间总和 (s) | 总耗时 (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prompt and first prediction | 8,834 | 21.250 | 25.060 | 3.822 | 50.226 | 13.574 |
-| Remaining 15 predictions | 1,410 | 3.363 | 3.883 | 0.713 | 8.019 | 8.022 |
+| 提示及首次预测 | 8,834 | 21.250 | 25.060 | 3.822 | 50.226 | 13.574 |
+| 余下 15 次预测 | 1,410 | 3.363 | 3.883 | 0.713 | 8.019 | 8.022 |
 
-During prefill, explicit port operations and graph calls occupied 49.9% and 42.3%
-of summed active worker time. Port operations comprise 10.820 s of reads, 9.959 s
-of writes and 4.281 s of paired transfers, including synchronization. SDK waits
-can include work already submitted. These measurements do not establish a PCIe
-bandwidth limit. Outgoing channel sends took 2.98 ms across the four stages.
+预填充显式端口操作、图调用各占累计线程活跃时间的 49.9%、42.3%。
+端口含读 10.820 s、写 9.959 s、成对传输 4.281 s，计入同步。
+SDK 等待可能含已提交的工作，不能据此判定 PCIe 带宽上限。四级输出通道发送合计 2.98 ms。
 
-Individual stage spans totaled 13.16, 12.52, 11.89 and 12.66 s. With those costs
-fixed, the longest stage leaves about 0.41 s of exposed wall time for further
-schedule-only improvement. Stage 0 alone spent 6.60 s on ports and 5.45 s on
-graphs. A useful next experiment would reduce per-stage work and compare the
-eight-row (M8) graph bank against **both** eight-position and one-position M1
-handoffs. M8 has to recover the longer fill and drain and preserve Decode speed.
-Keep the per-position injection gate and measure unused resident graph costs
-separately. M8 and single-request pipeline mode remain mutually exclusive here.
+各级累计 13.16、12.52、11.89、12.66 s。固定这些成本后，
+最长级使单改调度仅余约 0.41 s 改善余地。第 0 级端口 6.60 s、图 5.45 s。
+原 M8 图组与此流水线无法同时运行。有效比较须计入流水线填充与排空、注入门控、
+[闲置图成本](qwen4-contention.md#闲置图常驻)和解码。
 
-Decode still makes 94 graph calls per output and waits for the previous prediction.
-Mean active worker count was 1.00. Reducing these calls and their associated
-transfers is a separate optimization. The host trace gives no device-kernel
-timestamps or reliable device memory high-water mark.
+解码每输出仍需 94 次图调用并等待上次预测，平均活跃线程数 1.00。
+减少这些调用及相关传输是独立优化。主机跟踪不提供设备内核时间戳或可靠的设备内存峰值。
 
-## Reproduction
+## 复现
 
-Follow the [board build instructions](../deployment/qwen4.md#board-build) from the checkout
-root. Keep the same shell and `build_dir`. The paths below use the existing board cache.
+[原始证据](#原始调度证据)记录完整命令。下列配置对应历史对照。
+新工作先查[板端构建](../deployment/qwen4.md#板端构建)、[监督与暂停限制](../deployment/inference-roadmap.md#再次上板前)和[测试选择](../performance/benchmark-turnaround.md#选择测试层级)。
+诊断输出与计时请求分开。
 
-```bash
-cache="$PWD/.cache/rk1828"
-package="$cache/qwen4-9b-four-card-packages-20261210-LghCU8/w8a16/package.tsv"
-fixtures="$cache/qwen4-9b-reference-20261210-UrfECI/reference-fixtures"
-conversation="$cache/qwen4-prefill-history-0eqPRB5c/conversation.ids"
-runner="$build_dir/bin/specferry_rk1828_qwen4_generate"
-out=$(mktemp -d "$cache/qwen4-pipeline-replay-XXXXXXXX")
-dinner=("$runner" "$package" "$fixtures/dinner-96.ids")
-```
+| `.cache/rk1828/` 下的输入 | 用途 |
+| --- | --- |
+| `qwen4-9b-four-card-packages-20261210-LghCU8/w8a16/package.tsv` | 原 C128 生成器清单 |
+| `qwen4-9b-reference-20261210-UrfECI/reference-fixtures/` | `dinner-96.ids` 对照及 `dinner.ids` 的 107 token 尾块测试 |
+| `qwen4-prefill-history-0eqPRB5c/conversation.ids` | 39 token 首轮及双轮保留历史测试 |
 
-For the recommended 16-stage configuration set `workers=4`. Use `workers=5`
-for the lowest measured TTFT and generation wall. The following command
-runs three untraced requests with graphs kept resident.
+生成器接收 `PACKAGE INPUT_IDS LIMIT REPEATS --attention-kv ranged`。
+本 RK3588 由外部亲和性控制固定到 CPU 4–7，生成器自身不设亲和性。
+后续扫描每进程三次无跟踪，各 16 输出。时间线用四次请求和 `--trace-request 2 DIR`，
+测速剔除第二次。
 
-```bash
-workers=4
-taskset --cpu-list 4-7 "${dinner[@]}" 16 3 --attention-kv ranged \
-  --prefill-pipeline 1 --device-rows --workers-per-card "$workers"
-```
+| 比较 | 附加参数与检查 |
+|---|---|
+| 串行 | 无流水线选项。`--snapshot DIR` 配两次预测，捕获提示和首步解码。 |
+| 双卡前缀 | `--prefill-pipeline 8 --prefix-only`，零次预测。计时前与串行比对 248 个快照文件。 |
+| 四级 | 先不设亲和性用 `--prefill-pipeline 8`，再设亲和性测 8 和 1。比较整个串行快照目录树。 |
+| 设备行 | `--prefill-pipeline 1 --device-rows --workers-per-card N`，N = 1、2、4、5。主机对照省去设备行和线程数。 |
+| 尾块及保留历史 | 输入 107、预测 16，末 ID 有已知差异（板上 3172，BF16 2688）。两轮对话各预测八个，用 `--conversation compare`。 |
 
-Use `workers=2` for eight stages, or `workers=1` for four with device rows.
-Omit both `--device-rows` and `--workers-per-card` for the host control.
-To reproduce a measured host timeline, select four repeats with
-`--trace-request 2 "$out/trace"`. Exclude repeat 2 from the performance sample.
-Use a fresh trace directory for each configuration.
+前缀检查覆盖 96 位置的两个阶段边界，以及位置 95 的 PLE、15 层 DeltaNet 卷积和递归状态、
+五层注意力状态。比较以槽 127 为最新行的稠密 K/V、下次打包 K/V 及掩码。仅前缀回放零输出。
 
-This selects logical CPUs 4–7 on the tested RK3588. Check the CPU topology first
-on other hosts. The generator applies no affinity on its own. Without the
-`--prefill-pipeline` option the single-threaded serial schedule remains available.
+初始双级、四级调度用 `--compare-pipeline`。顺序执行串行交付、重叠、串行交付三组，
+各三次重置请求。组内仅请求 2 跟踪，取 1 和 3 的计时中位数。
+96 输入预测须另对照 BF16，比较标志仅查各方案间一致性。前缀计时不能换算生成吞吐。
 
-Run commands separately. Check the exit status, device release and kernel logs between
-arms. Preserve the first failure and stop on a new device or storage fault. Each diagnostic
-directory must be new. The two-output diagnostic covers the prompt and the first Decode
-step. All file writes and additional reads in this mode disqualify it from performance
-comparisons.
+## 跟踪解读
 
-```bash
-"${dinner[@]}" 16 3 --attention-kv ranged --trace-request 2 "$out/serial-trace"
-"${dinner[@]}" 2 --attention-kv ranged --snapshot "$out/serial"
-"${dinner[@]}" 0 --attention-kv ranged --prefill-pipeline 8 --prefix-only \
-  --snapshot "$out/first-two"
-```
+CSV 按请求用单调时钟设起点。每行给出主机级、阶段、绝对位置及有效行数。
+级耗时含同步图调用、带同步的端口读写、成对传输、输入准备、带格式转换的 FP32 DeltaNet 更新和其他主机工作。
+`incoming_ns` 从投递消息计至接收方开始处理。`send_ns` 含下游队满时的阻塞，两者可能重叠。
+活跃级时间总和除以实测总耗时得主机平均并发度。
+第 0 级输入延迟含协调器等待有界输入通道的时间，可与本级工作重叠。
+估计级内调用间隙应取上次调用结束和下次调用开始之差。此处 SDK 不提供逐个 NPU 内核的时间区间。
 
-For the two-card check, compare each file in `first-two` to the same name under
-`serial`. Expect both stage boundaries at all 96 positions, the PLE state, the
-convolution and recurrent states of 15 DeltaNet layers, and the attention state
-of five layers at position 95. For each attention layer, compare dense K/V on the
-device's present outputs, the packed K/V sent to the next input and the mask.
-The newest dense position uses slot 127. After checking these tensors, run the
-timing bracket. A zero output count is valid only for this prefix replay.
+## 证据
 
-```bash
-(
-  set -e
-  test "$(find "$out/first-two" -type f | wc -l)" = 248
-  for file in "$out/first-two/"*; do
-    cmp "$file" "$out/serial/${file##*/}"
-  done
-)
-```
+[自适应对照](#主要结果)在 `.cache/rk1828/qwen4-adaptive-YnfmvGhR/`，
+先看 `README.md`、`measurements.md` 和 `timeline.html`。
+交互图按同一位置、同一组解码层比较四、八、十六、二十级，展示跟踪请求的主机耗时。
+原始证据含各进程命令、样本、输出 ID、状态对照和内核观察区间。
+另存相对 `fc1d289` 的源码补丁（含共核失败尝试），`time.jsonl` 为单调时钟各轮耗时。
 
-Proceed only after all comparisons return success.
+分离放置策略、收紧单核行检查后，20 级构建重测 39 输入诊断。
+两检查点均逐位匹配原版（`tidy-state/verified.json`）。
+上文性能数字来自整理前的计时构建。
 
-```bash
-"${dinner[@]}" 0 3 --attention-kv ranged --prefill-pipeline 8 --prefix-only \
-  --compare-pipeline --trace-request 2 "$out/first-two-trace"
-```
+### 原始调度证据
 
-Each timing bracket performs three groups of reset requests. The order is one message
-in flight, overlap, then one message in flight. Only repeat 2 of each group records a
-trace. Compute latency and rate medians from untraced repeats 1 and 3. Do not treat
-the two-stage prefix timing as output throughput.
+本地目录 `.cache/rk1828/qwen4-pipeline-hSY19qEU/` 含初始和实测构建源码归档、包及程序标识、
+命令、原始样本、进程与内核检查、状态快照和 CSV 跟踪。
+这些忽略文件仅对应板上检出版本。中位数及范围先看 `paired.md`，全部运行见 `index.md`。
+`measurements.csv` 记录每个计时样本及跟踪标志。
+`commands.md` 列各进程的确切执行文件、桥接、CPU 集合与参数。
+原跟踪及快照目录名保留，复测须另取新名。离线打开 `timeline.html` 可同尺度比较预填充和解码，
+也可切换各常驻调度前后对照及无输出头的两级前缀。
+`workloads.md` 列 107 位置用例和两轮对话。原命令用各程序旁的库。
+各次运行的 `verified.json` 和 `snapshots.sha256` 记载状态对照。
 
-For four stages, use a new output directory per configuration. Run the first
-comparison with `cpus=()` and `rows=8`. Repeat with `cpus=(taskset --cpu-list 4-7)`
-and `rows=8`, then the same CPU set and `rows=1`. Compare the complete tree with
-the serial diagnostic before timing. Include the three-position tail at group size
-eight and check the second conversation turn both with and without retained history.
-
-```bash
-cpus=(taskset --cpu-list 4-7)
-rows=1
-arm=$(mktemp -d "$out/four-$rows-XXXXXXXX")
-"${cpus[@]}" "${dinner[@]}" 2 --attention-kv ranged --prefill-pipeline "$rows" \
-  --snapshot "$arm/state"
-diff -qr "$out/serial" "$arm/state"
-"${cpus[@]}" "${dinner[@]}" 16 3 --attention-kv ranged --prefill-pipeline "$rows" \
-  --compare-pipeline --trace-request 2 "$arm/trace"
-"${cpus[@]}" "$runner" "$package" "$fixtures/dinner.ids" 16 --attention-kv ranged \
-  --prefill-pipeline "$rows"
-"${cpus[@]}" "$runner" "$package" "$conversation" 8 --conversation compare --attention-kv ranged \
-  --prefill-pipeline "$rows"
-```
-
-The comparison flag rejects different generated IDs across its timing arms.
-Independently check the 96-input outputs against the archived reference. The 107-input
-serial control has a known difference at output 16 (3172 on the board, 2688 in BF16).
-Report actual output rate as generated count divided by generation wall time.
-Post-first Decode uses the remaining count divided by generation wall minus TTFT.
-
-## Reading the trace
-
-The CSV uses a per-request monotonic time origin. Each row names the host stage, phase,
-absolute position and valid row count. Stage spans include synchronous graph calls,
-port reads and writes including sync, paired transfers, input preparation, the FP32
-DeltaNet update with format conversion and other host work. `incoming_ns` covers the
-elapsed time from posting a message to the receiver starting it. `send_ns` includes
-blocking on a full downstream queue. These intervals can overlap. The sum of active
-stage durations divided by the observed elapsed time measures mean host concurrency.
-For stage 0 the incoming delay includes the coordinator waiting for the bounded
-input channel. It can overlap active work on that same stage. To estimate gaps
-between stage calls, use the end of the prior call and start of the next one.
-The SDK does not expose individual NPU kernel intervals here.
-
-## Evidence
-
-The [adaptive comparison](#main-result) is in
-`.cache/rk1828/qwen4-adaptive-YnfmvGhR/`. Start with `README.md`,
-`measurements.md` and `timeline.html`. The interactive chart follows one
-position through the same decoder layers across four, eight, sixteen and
-twenty stages. It displays host spans for the traced requests. See the
-per-process commands, samples, output IDs, state comparisons and kernel
-windows for the underlying evidence. The directory also holds the source
-patches against `fc1d289`, including the failed shared-core attempt, and
-the monotonic round times in `time.jsonl`.
-
-After isolating placement policy and tightening the single-core row checks,
-the 20-stage build repeated the 39-input diagnostic. Both checkpoints
-matched the original bitwise (`tidy-state/verified.json`). Performance
-figures above come from the timed builds before that cleanup.
-
-### Original scheduling evidence
-
-The local evidence directory is `.cache/rk1828/qwen4-pipeline-hSY19qEU/`. It includes
-source archives of the initial and measured builds, package and binary identities,
-commands, raw samples, process and kernel checks, state snapshots and CSV traces.
-These ignored artifacts are specific to the board checkout. Start with `paired.md`
-for medians and ranges and `index.md` for all runs. `measurements.csv` records
-every timing sample, including the trace flag. `commands.md` gives the exact
-executable, bridge, CPU set and arguments for each process. The original names
-of trace and snapshot directories are reserved. Choose new ones for repeats.
-Open `timeline.html` offline to compare Prefill and Decode at the same scale.
-Its selector also shows each resident scheduling bracket and the two-stage
-prefix with no output head. `workloads.md` lists the 107-position case and
-both conversation turns. The raw commands use the libraries beside each binary.
-The per-run `verified.json` and `snapshots.sha256` files describe state comparisons.
-
-All 23 board processes exited successfully. No generator remained at the end,
-all four PCIe endpoints were still enumerated, and the test interval contained
-no new kernel device or storage fault. The local `qwen4-prefill-results.tgz`
-bundle contains the results, fixture IDs, model manifest, tested executables,
-source difference against the initial working tree and offline analysis tools.
-Full snapshots and system logs stay in the board's evidence directory.
+23 个板上进程全成功退出，结束时无残留生成器，四个 PCIe 端点仍在枚举列表中，
+测试期间无新内核设备或存储故障。本地 `qwen4-prefill-results.tgz` 包含结果、
+测试数据 ID、模型清单、受测程序、相对初始工作树的源码差异及离线分析工具。
+完整快照和系统日志留在板上证据目录。

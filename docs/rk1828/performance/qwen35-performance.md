@@ -1,387 +1,239 @@
-# Qwen3.5-0.8B on one RK1828
+# 单卡 RK1828 上的 Qwen3.5-0.8B
 
-> **摘要**　混合宽度图在九条输入上生成的99个token均与对照一致，但重复Prefill时内部状态仍可能不同。正式对照沿用单行图，混合宽度结果仅供定位问题。
+> **摘要**　早期 C128 多宽度图的 99/99 个生成 ID 与对照一致，但重复执行时内部状态变化。后续 C2048 M64 替代图在 L21 稳定，整模卷积和 KV 仍有超差。
 
-**Use the mixed-width run as a latency reference only.** It matched 99/99 greedy
-IDs across nine prompts, but repeated Prefill can produce different states.
-The mixed graph and its six handoff variants are available for controlled
-diagnostics only. The [C512 length study](context-scaling.md) uses
-the packed single-row decoder with streamed embedding and direct head input.
+**禁止重跑原第 21 层图或任何使用该图的调度。** 下文归档的多宽度结果来自纯 SpecFerry 路径，和 6 种交接变体均仅供诊断。[后续长度研究](context-scaling.md#跨模型-prefill)的打包 M1 对照使用流式嵌入和输出头直连。
 
-See the [package and precision guide](qwen.md), the
-[measurement contract](../deployment/inference-roadmap.md#measurement-contract) and
-the [next experiments](../../../TODO.md#rk1828-qwen35-08b-decode-gap).
-All layer numbers start at zero. Each of six groups consists of three gated
-DeltaNet layers and one full attention layer. All 24 contain a feed-forward
-network (FFN). M denotes rows processed together, C denotes context capacity.
+参见[精度指南](qwen.md)、[测量约定](../deployment/inference-roadmap.md#测量规则)与[当前计划](../../../TODO.md#rk1828当前计划)。
 
-## End-to-end comparisons
+层号从 0 起。6 组各有 3 个门控 DeltaNet 层和 1 个完整注意力层，全部 24 层均含前馈网络（FFN）。M 为一次处理的行数，C 为上下文容量。
 
-RKNN3 1.2.0, W6A16 with groups of 32 weights, one dinner invitation, 96 input
-and 16 greedy output tokens. TTFT includes the first prediction. Decode
-includes any switch after that prediction. The later three SpecFerry rows
-below use medians of three warm runs. Exclude preparation and reset.
+## 端到端比较
 
-| Path | TTFT ms | Wall ms | Output tok/s | Decode tok/s |
+RKNN3 1.2.0，W6A16，每 32 个权重一组。晚餐邀请单请求，输入 96 个 token，贪心输出 16 个。TTFT 含首次预测，Decode 含之后的所有切换。表中后 3 个 SpecFerry 方案取预热后 3 次中位数，均排除准备和重置。
+
+| 路径 | TTFT ms | 总耗时 ms | 输出 tok/s | Decode tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| Initial six groups, two cores each | 8999.77 | ~10479 | 1.527 | 10.14 |
-| Packed M1, paired control | 5961 | 6988 | 2.29 | 14.69 |
-| Parallel M16 with serial layer 8 | 1820 | 3108 | 5.15 | 11.65 |
-| Balanced mixed widths | 1149 | 2435 | 6.57 | 11.67 |
-| Historical vendor LLM Session | 66.75 | ~197 | 81.06 | 114.82 |
+| 初始 6 组，每组 2 核 | 8999.77 | ~10479 | 1.527 | 10.14 |
+| 打包 M1，配对对照 | 5961 | 6988 | 2.29 | 14.69 |
+| 并行 M16，L8 串行 | 1820 | 3108 | 5.15 | 11.65 |
+| 平衡求解的混合宽度，仅诊断 | 1149 | 2435 | 6.57 | 11.67 |
+| 历史厂商 LLM Session | 66.75 | ~197 | 81.06 | 114.82 |
 
-Initial and Session rates pool three fresh runs. Approximate wall times
-use 16 / output rate. The Session used eight cores and C512 with M128/M1
-graphs. SpecFerry used C128. Session matched the 16 IDs but exposed no
-equivalent internal snapshots. Its internal execution schedule is unknown.
-The mixed path cut TTFT by 81% and wall time by 65% against its M1 control.
-For the chronology and local evidence see [artifacts](#artifact-index).
+初始方案和 Session 的速率合并 3 次独立运行计算，总耗时按 16 / 输出速率估算。Session 用 8 核、C512、M128/M1 图，SpecFerry 用 C128。Session 匹配全部 16 个 ID，未公开等价内部快照，内部调度未知。混合宽度路径在 9 个提示上的 99 个贪心 ID 全部匹配，但因[状态偏差](#重复性)不合格。对照记录见[产物索引](#产物索引)。
 
 ## Prefill
 
-The mixed path pads on the left to 128 rows. Only real rows commit KV and
-their positions start at zero. Zero padded rows again after attention.
-Use the last valid row for the first prediction.
+混合宽度用 128 行、左侧填充。仅真实行从位置 0 起进入 KV，注意力后再次清零填充行，用最后一个有效行作首次预测。
 
 ```text
-Embedding M128
-  -> 6 groups of [DeltaNet x 3, causal attention M128]
-  -> output head -> first ID
-  -> state handoff -> packed M1 decoder + separate vocabulary head
+嵌入 M128
+  → 6 组 [DeltaNet × 3，因果注意力 M128]
+  → 输出头 → 首个 ID
+  → 状态交接 → 打包 M1 解码器 + 独立词表头
 ```
 
-Of the 18 recurrent layers, five use two M64 passes to fit the core budget.
-Twelve combine two M64 solves with M128 projections and FFN. Layer 8 uses
-serial M16. The 46 resident graphs have 1,060,668,928 weight bytes. Peak
-compiler cost on a Prefill-only core was 186,386,944 bytes.
+18 个递归层中，5 层为满足单核预算分两次执行 M64，12 层用两次 M64 求解搭配 M128 投影和 FFN，L8 用串行 M16。46 张常驻图共 1,060,668,928 字节权重。Prefill 专用核的编译器估算峰值为 186,386,944 字节。
 
-### What reduced TTFT
+### 哪些改动缩短了 TTFT
 
-These are paired observations from different builds. Do not add the savings.
+下列各对来自不同构建，节省时间不可相加。
 
-| Change | Before → after | Interpretation |
+| 改动 | 前 → 后 | 说明 |
 | --- | --- | --- |
-| Serial M16, layer 0 only | 385 → 167 ms | Matched device M1. Faster local work alone did not justify the modular graph boundaries. |
-| Batched causal attention, six layers | 3620 → 287 ms | TTFT fell from 6638 to 3302 ms with M16 DeltaNet. |
-| Batched embedding | 464 → 35 ms | TTFT fell from 3312 to 2892 ms. CPU lookup was a diagnostic. |
-| Parallel M16 recurrence | 2892 → 1762 ms TTFT | Only 6/9 prompts matched. A serial fallback at layer 8 recovered all nine at 1820 ms. |
-| Balanced mixed widths | 1820 → 1149 ms TTFT | Attention fell from 290 to 133 ms and lookup from 32 to 18 ms. The remaining ~500 ms saved includes projections, recurrence, FFNs and handoffs. |
+| 仅 L0 串行 M16 | 385 → 167 ms | 与设备 M1 匹配。局部提速不足以支持按模块拆图。 |
+| 6 层批量因果注意力 | 3620 → 287 ms | 配 M16 DeltaNet 时 TTFT 从 6638 降至 3302 ms。 |
+| 批量嵌入 | 464 → 35 ms | TTFT 从 3312 降至 2892 ms。CPU 查表仅供诊断。 |
+| 并行 M16 递推 | 2892 → 1762 ms TTFT | 仅 6/9 个提示匹配。L8 退回串行后 9 个均匹配，耗时 1820 ms。 |
+| 平衡求解的混合宽度 | 1820 → 1149 ms TTFT | 注意力从 290 降至 133 ms，查表从 32 降至 18 ms。其余约 500 ms 节省含投影、递推、FFN 和交接。 |
 
-### Choosing a chunk length
+### 选择分块长度
 
-Layer-zero module sweep on 128 rows (96 real rows and 32 repeated prefix
-rows). Entries give graph / replay wall in ms. The width sweep predates
-the balanced solver. The rejected M128 result does not test balanced M128.
+L0 各模块测 128 行（96 个真实行、32 个重复前缀行），列出图执行 / 回放总耗时（ms）。宽度测试早于平衡求解器，被拒的 M128 未测试平衡版 M128。
 
-| Module | M16 | M32 | M64 | M128 |
+| 模块 | M16 | M32 | M64 | M128 |
 |---|---:|---:|---:|---:|
-| Gate projection | 5.66 / 18.52 | 3.20 / 12.31 | 2.76 / 9.91 | 2.20 / 8.26 |
+| 门控投影 | 5.66 / 18.52 | 3.20 / 12.31 | 2.76 / 9.91 | 2.20 / 8.26 |
 | FFN | 8.14 / 18.71 | 5.97 / 14.03 | 5.26 / 11.23 | 4.62 / 10.08 |
-| Lookup | 4.86 / 30.11 | 2.97 / 13.75 | 1.61 / 7.59 | 1.06 / 5.09 |
-| Attention layer | 20.17 / 42.51 | 15.24 / 28.50 | 13.47 / 23.42 | 12.59 / 19.39 |
-| Recurrence | 23.44 / 61.49 | 14.45 / 43.10 | 10.30 / 33.39 | 11.19 / 31.59 rejected |
+| 查表 | 4.86 / 30.11 | 2.97 / 13.75 | 1.61 / 7.59 | 1.06 / 5.09 |
+| 注意力层 | 20.17 / 42.51 | 15.24 / 28.50 | 13.47 / 23.42 | 12.59 / 19.39 |
+| 递推 | 23.44 / 61.49 | 14.45 / 43.10 | 10.30 / 33.39 | 11.19 / 31.59 未通过 |
 
-### Stable block recurrence
+### 稳定的分块递推
 
-[Chunkwise Gated DeltaNet](https://arxiv.org/abs/2412.06464) replaces serial
-updates within a block by a triangular solve. Blocks still carry state in
-order. Build pairwise decay products without dividing by cumulative decay.
-Use the key Gram matrix, decay and beta to form a strictly lower correction
-matrix L. Solve (I − L)U = R for all corrections, then compute the output
-rows and one final state. FP32 graph ports do not specify internal precision.
+[分块门控 DeltaNet](https://arxiv.org/abs/2412.06464)以三角求解代替块内串行更新，块间仍顺序传递状态。直接构造两两位置间的衰减乘积，避免除以累计衰减。用键的 Gram 矩阵、衰减及 beta 构造严格下三角修正矩阵 L，解 (I − L)U = R 得全部修正，再计算各输出行和一个最终状态。FP32 图端口无法表明内部精度。
 
-Repeated squaring was unstable even in unquantized CPU ONNX. Error against
-the M16 trajectory grew from 0.05% at layer 4 to 13.10% at layer 5 and
-30.13% at layer 23. One board run stopped with nonfinite values. The first
-failing operator was not captured.
+反复平方即使在未量化 CPU ONNX 上也不稳定。相对 M16 轨迹的误差从 L4 的 0.05% 升至 L5 的 13.10% 和 L23 的 30.13%。一次板测遇非有限值停止，未捕获首个出错算子。
 
-The balanced solver doubles the diagonal block size from 1 to 64. Given
-inverse diagonal blocks U and V and lower coupling C in I − L, the inverse
-off-diagonal block is −VCU. Compare the same front outputs over 17 layers
-and two consecutive M64 blocks per layer with serial FP64.
+平衡求解器将对角块大小从 1 逐次加倍至 64。若 I − L 的对角块之逆为 U 和 V，下方耦合块为 C，则逆矩阵的非对角块为 −VCU。17 层用相同前段输出，各连续执行两个 M64 块，与串行 FP64 比较。
 
-| Scope | Balanced result |
+| 范围 | 平衡求解结果 |
 | --- | --- |
-| CPU ONNX core | Worst relative L2 below 2.71e-7 on rows and state |
-| CPU ONNX, 24 layers | Final hidden relative L2 vs M16 fell from 30.13% to 0.091% |
-| Board, isolated solve | Worst row and state errors 0.205% and 0.239%, both layer 4. Four repeats agreed bitwise. |
-| Board, two blocks | Median 10.48 ms graph, 34.58 ms with staging. Layer 0 took 10.45 ms vs 10.30 ms previously. |
+| CPU ONNX 核心 | 行和状态最大相对 L2 均低于 2.71e-7 |
+| CPU ONNX，24 层 | 最终隐藏状态相对 M16 的相对 L2 从 30.13% 降至 0.091% |
+| 板端独立求解 | 行和状态最大误差 0.205%、0.239%，均在 L4。4 次逐位一致。 |
+| 板端两块 | 图耗时中位数 10.48 ms，含暂存 34.58 ms。L0 为 10.45 ms，之前 10.30 ms。 |
 
-To reconstruct the isolated ONNX core, run
-`python -m tools.deploy.export.rk1828.qwen_delta_chunk --width 64 chunk.onnx`
-in the reference environment. Widths 32 and 64 use the same balanced solve.
-The [CPU test](../../../tests/unit/tools/test_qwen_delta_chunk.py) checks two
-consecutive chunks against serial FP64, including zero decay. Inputs come
-from the front projection and convolution. The core has no weights and
-does not include those operations, the FFN or the layer 8 fallback.
+在参考环境运行
 
-### Repeatability
+```sh
+specferry manage artifacts rk1828 <<'JSON'
+{"task":"qwen","request":{"action":"delta-chunk","width":64,"output":"chunk.onnx"}}
+JSON
+```
 
-Keep the two known problems separate.
+重建独立 ONNX 核心。宽度 32 和 64 用同一平衡求解器。[CPU 测试](../../../tests/unit/tools/test_qwen_delta_chunk.py)以串行 FP64 核对连续两块，含零衰减。输入来自前段投影和卷积。核心无权重，不含这两项、FFN 或 L8 的串行替代路径。
 
-- **Layer 8.** At fixed front outputs and incoming state, the M16 parallel
-  state differed from FP64 by 12.202% versus 0.145% for serial. Layers 9
-  and 10 stayed below 0.1% in the same comparison. Keep the fallback.
-- **Layers 17–21.** Two identically inspected serial passes first differed
-  in layer 17 state. At layer 21 the value peak changed from 6.02 to 14.79
-  and recurrent relative L2 reached 36.6%. All 48 copies matched their own
-  sources. This occurred before concurrent transfer.
+### 重复性
 
-Use the 96-token dinner input with 32 leading zero rows and hidden inputs
-from the balanced CPU ONNX trajectory. These are independent fixtures,
-not captures of the failed run. Reset history and recurrence before each
-of eight passes per layer. Use borrowed bindings on six passes and host
-copies on two. All inspected outputs at layers 16, 17 and 20 matched
-bitwise. At layer 21 the first three passes matched. The remaining five
-differed from the first, including both binding modes. The largest
-relative L2 was 0.00205% for recurrence and 0.0105% for next hidden.
-The earlier 36.6% deviation has not been reproduced.
+**原 C128 的 L21 前段仍禁跑。** [C2048 M64 替代构建](../models/whole-model-coverage.md#qwen35-08b-多宽度可重复性)在 W4、W6、W8 下重复运行 L21 均逐位一致。但采用串行 L8 时，三者在全部 24 层的检查中仍有卷积和 KV 元素超差。重复性与状态正确性须分别判断。
 
-The original layer 21 front alone on core 6 changed on the second pass
-with constant hidden input and zero convolution history. Relative to the
-first pass, all 31 later passes first differed at zero-based row 77
-(prompt offset 45), affecting 34 key, 74 query and 40 value elements.
-Maximum absolute value difference was 0.000244141. This precedes the
-recurrent solve and does not require a tail or asynchronous transfer.
-An extra-output build exposing normalization, QKV and convolution sum
-was stable across two runs of 32 passes. Its weights match the original
-bitwise. The compiled operator counts differ by three extra reshapes, and
-reported memory rose from 39,680,000 to 43,090,432 bytes. Check temporary
-buffer lifetimes and layout before changing the weight precision. These
-differences do not identify the failing operation.
+早期 C128 对照区分出两类问题。
 
-**Position control.** Move rows 74–77 as a unit to preserve the four-tap
-convolution window, swapping with windows ending at 96 and 50. Use a
-fresh context for each arrangement and compare against that arrangement's
-first output. In three 12-pass sequences the differences in Q, K and V
-always began at row 77 when present and ended at 80. They did not move
-with the text. On restoring the original input, the fourth pass reached
-rows 77–84 and 3,443 value differences. The peak of 0.07422 tripped the
-0.05 diagnostic guard. Preserve the numerical hold. See the local
-`.cache/rk1828/triage-8XYSJHcu/results/shift/` records.
+- **L8**。固定前段输出与输入状态后，M16 并行状态相对 FP64 偏差 12.202%，串行为 0.145%。同条件下 L9、L10 均低于 0.1%。保留串行替代。
+- **L17–21**。检查方式相同的两次串行运行最早在 L17 状态出现差异。L21 的 V 峰值从 6.02 变至 14.79，递归相对 L2 达 36.6%。48 份副本均匹配各自来源，偏差出现时尚未并发传输。
 
-For a separate CPU ONNX control, perturb hidden inputs with six seeded
-noise samples per scale and region, over all live rows, rows 74–77 or
-the last four rows. At nominal relative L2 of 0.1114% in the affected
-region the largest recurrent discrepancy was 0.1234%. Even 1% noise
-gave at most 0.987%. The 54 synthetic tests did not reproduce the previous
-36.6% drift. The failed run's actual hidden perturbation is unknown.
-The compiled task exposes a 128-position QKV projection followed by the
-convolution path. The available shapes do not locate a split at row 77.
-Check the projection and convolution separately before attributing this
-to weights or numerical amplification. See `scratch/archive/injection.json`
-in the [layer diagnostics](context-scaling.md#evidence).
+独立测试用 96 个 token 的晚餐输入、前置 32 个零行和平衡版 CPU ONNX 隐藏轨迹。每层执行 8 遍，每遍重置历史和递归状态，6 遍借用绑定，2 遍经主机复制。L16、17、20 所查输出均逐位一致。L21 前 3 遍一致，后 5 遍与首遍不同，两种绑定方式均有差异。递归与下一隐藏状态最大相对 L2 为 0.00205%、0.0105%，未复现此前的 36.6%。
 
-## State handoff and Decode
+单独在核心 6 执行原 L21 前段，固定隐藏输入、卷积历史清零，第 2 遍即出现差异。后 31 遍相对首遍均从第 77 行（从 0 起，提示偏移 45）开始偏离，影响 34 个 K、74 个 Q、40 个 V 元素，最大绝对差 0.000244141。此时尚未递推求解，也无需尾段或异步传输。另一个构建额外输出归一化、QKV 和卷积和，两次各 32 遍均稳定。其权重与原版逐位一致，编译后多 3 个 reshape，报告内存从 39,680,000 增至 43,090,432 字节。改变权重精度前先查临时缓冲区生命周期和布局。现有差异不足以定位故障操作。
 
-The separate Prefill and Decode graphs use different cores. No direct
-binding passed the compatibility checks for these 48 states. This transfer
-occurs once, after the first token. Subsequent M1 steps reuse on-card state.
+**位置对照**将 74–77 行整体与结束于 96 或 50 的窗口交换，保留四抽头卷积窗口。每种排列用新上下文，以本组首次输出为参照。3 组各 12 遍中，Q、K、V 一旦有差异总是从行 77 开始、到 80 结束，不随文本移动。恢复原输入后第 4 遍差异覆盖 77–84 行，V 有 3,443 处差异。峰值 0.07422 触发 0.05 诊断保护阈值。数值问题仍未解除，记录见 `.cache/rk1828/triage-8XYSJHcu/results/shift/`。
 
-| State | MiB | Device read | Host copy | Device write |
+另一次 CPU ONNX 对照将噪声加到全部有效行、74–77 行或最后 4 行的隐藏输入。每种幅度和区域用 6 个指定种子的噪声样本。受影响区名义相对 L2 为 0.1114% 时，最大递归偏差 0.1234%，即使噪声达 1% 也最多 0.987%。54 次合成测试均未复现 36.6% 漂移。故障运行中实际隐藏扰动未知。编译任务显示 128 个位置的 QKV 投影后接卷积，已有形状无法确定行 77 处有切分。判断权重或数值放大影响前，须分别检查投影与卷积。见[层诊断](context-pilots.md#证据)中的 `scratch/archive/injection.json`。
+
+## 状态交接和 Decode
+
+Prefill 与 Decode 图分属不同核心，48 个状态均未通过直接绑定兼容性检查。仅在首 token 后传输一次，后续 M1 步复用卡上状态。
+
+| 状态 | MiB | 设备读 | 主机复制 | 设备写 |
 | --- | ---: | ---: | ---: | ---: |
-| Recurrent | 18 | 101.19 | 7.57 | 76.77 |
-| Convolution history | 0.844 | 29.03 | 0.20 | 12.48 |
-| Attention KV | 1.5 | 24.31 | 0.49 | 11.51 |
+| 递归 | 18 | 101.19 | 7.57 | 76.77 |
+| 卷积历史 | 0.844 | 29.03 | 0.20 | 12.48 |
+| 注意力 KV | 1.5 | 24.31 | 0.49 | 11.51 |
 
-Transfer times are in ms. The replay table reports independent medians,
-so component times need not add to the combined median.
-A separate replay froze a single completed Prefill per process. For
-embedding, set a fixed selector and update only one 2048-byte row instead
-of all 128. Bind the decoder result directly to the head. For overlap,
-one worker reads from completed producer contexts while the main thread
-writes to the decoder. Join before running Decode. Each row below uses
-three timed repeats after a separate audited pass. Medians are independent.
+传输耗时单位 ms。下表回放各列取独立中位数，分项和未必等于总值。每进程固定一次完成的 Prefill。嵌入改用固定选择器，128 行中仅更新 1 行（2048 字节）。词表头直绑解码器结果。重叠模式由工作线程读取已完成的生产端上下文，主线程同时写解码器，Decode 前汇合。每行审计一遍后计时 3 次。
 
-| Mode | Handoff ms | 15 steps ms | Combined ms | Post-first tok/s |
+| 模式 | 交接 ms | 15 步 ms | 合计 ms | 首 token 后 tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| Serial baseline | 270.5 | 1018.1 | 1294.2 | 11.59 |
-| Single embedding row | 270.5 | 990.4 | 1265.0 | 11.86 |
-| Direct head binding | 270.0 | 999.3 | 1267.7 | 11.83 |
-| Both Decode changes | 266.8 | 970.4 | 1237.3 | 12.12 |
-| Both plus group overlap | 220.7 | 968.1 | 1188.4 | 12.62 |
-| Both plus tensor overlap | 205.8 | 973.3 | 1179.1 | 12.72 |
+| 串行基线 | 270.5 | 1018.1 | 1294.2 | 11.59 |
+| 单行嵌入 | 270.5 | 990.4 | 1265.0 | 11.86 |
+| 输出头直绑 | 270.0 | 999.3 | 1267.7 | 11.83 |
+| 两项 Decode 改动 | 266.8 | 970.4 | 1237.3 | 12.12 |
+| 两项改动加组间重叠 | 220.7 | 968.1 | 1188.4 | 12.62 |
+| 两项改动加张量间重叠 | 205.8 | 973.3 | 1179.1 | 12.72 |
 
-All 24 continuations matched greedy IDs. All six audited modes agreed
-bitwise on all 48 states at transfer and after 15 steps. Overlap ranges
-intersect. No measured end-to-end result combines these changes with
-repeated wide Prefill. Steady Decode in the last row was 15.41 tok/s.
+24 次续推均匹配贪心 ID。审计的 6 种模式在传输时及 15 步后全部 48 个状态逐位一致。两种重叠模式的范围相交。尚无合并这些改动与多次宽 Prefill 的端到端实测。末行稳态 Decode 为 15.41 tok/s。
 
-## Graph placement and core count
+## 图部署与核心数
 
-### What the original gap measured
+### 最初的差距测到了什么
 
-The first six-group trace took 98.07 ms per step, within 0.12% of its
-adjacent controls. Decoder calls occupied 73.24 ms. The 41 synchronizations
-took 19.69 ms **within** the measured regions. Eliminating synchronization
-alone would yield at most 1.25×. A free decoder would still leave about
-24.84 ms against the Session's 8.71 ms total.
+首次 6 组跟踪为 98.07 ms/步，与相邻对照差异在 0.12% 内。解码器调用 73.24 ms。41 次同步耗时 19.69 ms，**已计入**各测量区间。仅消除同步最多加速 1.25×。即使解码器免费也剩约 24.84 ms，Session 整步为 8.71 ms。
 
-For a roofline estimate, 497.6M dense coefficients imply 0.995 GFLOP per
-step, excluding state and attention arithmetic. One ideal W6 read needs
-373.2 MB (2.67 FLOP/B). Using 421 MB of packaged weights gives 2.36 FLOP/B
-and 5.75 GB/s equivalent versus 57.41 GB/s for the eight-core head.
-These file ratios do not measure DRAM traffic or a hardware limit.
+按屋顶线模型估算，497.6M 个稠密系数对应每步 0.995 GFLOP，不含状态和注意力运算。理想 W6 单次读取需 373.2 MB（2.67 FLOP/B）。按打包权重 421 MB 算为 2.36 FLOP/B，等效带宽 5.75 GB/s，8 核输出头为 57.41 GB/s。文件大小推算无法衡量实际 DRAM 流量或硬件极限。
 
-### What changed with graph placement
+### 图部署带来的变化
 
-The earlier placement sweep used a different build from the mixed
-comparison above. The two-core combined graph ran the vocabulary head on
-each prompt row. Other layouts used a separate head only for predictions.
+早期部署测试与上文混合宽度比较采用不同构建。双核合图对提示每行执行词表头，其他布局仅在预测时调用独立输出头。
 
-| Decoder placement | Head | TTFT (s) | Wall (s) | Output tok/s | Decode tok/s | ms/step |
+| 解码器部署 | 输出头 | TTFT（s） | 总耗时（s） | 输出 tok/s | Decode tok/s | ms/步 |
 |---|---|---:|---:|---:|---:|---:|
-| Six groups, 2 cores each | Separate, 8 cores | 8.985 | 10.479 | 1.527 | 10.04 | 99.63 |
-| Six groups, 1 core each | Separate, 8 cores | 7.387 | 8.633 | 1.853 | 12.04 | 83.09 |
-| One graph including embedding and head, 2 cores | In graph, 2 cores | 7.135 | 8.256 | 1.938 | 13.38 | 74.74 |
-| One 24-layer decoder, 1 core | Separate, 8 cores | 5.596 | 6.544 | 2.445 | **15.82** | **63.21** |
+| 6 组，各 2 核 | 独立，8 核 | 8.985 | 10.479 | 1.527 | 10.04 | 99.63 |
+| 6 组，各 1 核 | 独立，8 核 | 7.387 | 8.633 | 1.853 | 12.04 | 83.09 |
+| 含嵌入和输出头的单图，2 核 | 图内，2 核 | 7.135 | 8.256 | 1.938 | 13.38 | 74.74 |
+| 单个 24 层解码器，1 核 | 独立，8 核 | 5.596 | 6.544 | 2.445 | **15.82** | **63.21** |
 
-Host timing with tracing off/on/off, ms per Decode step. The rate column
-uses untraced runs. Component times include completion waits.
+主机按关/开/关跟踪计时（ms/Decode 步）。速率取无跟踪运行，分项含完成等待。
 
-| Decoder | Off / on / off | Untraced tok/s | Decoder calls | Position | Hidden IO | Embedding | Head incl. IO | Other |
+| 解码器 | 关 / 开 / 关 | 无跟踪 tok/s | 解码器调用 | 位置 | 隐藏 IO | 嵌入 | 输出头含 IO | 其他 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| 6 groups, 2 cores | 100.15 / 103.13 / 98.64 | 10.06 | 73.60 | 11.30 | 8.51 | 4.21 | 5.46 | 0.05 |
-| 6 groups, 1 core | 82.42 / 81.88 / 80.45 | 12.28 | 56.67 | 9.23 | 7.23 | 3.83 | 4.87 | 0.05 |
-| 1 group, 1 core | 62.61 / 63.65 / 63.19 | 15.90 | 52.18 | 1.61 | 1.15 | 3.66 | 5.03 | 0.02 |
+| 6 组，2 核 | 100.15 / 103.13 / 98.64 | 10.06 | 73.60 | 11.30 | 8.51 | 4.21 | 5.46 | 0.05 |
+| 6 组，1 核 | 82.42 / 81.88 / 80.45 | 12.28 | 56.67 | 9.23 | 7.23 | 3.83 | 4.87 | 0.05 |
+| 1 组，1 核 | 62.61 / 63.65 / 63.19 | 15.90 | 52.18 | 1.61 | 1.15 | 3.66 | 5.03 | 0.02 |
 
-Merging single-core groups removed five calls and 30 synchronizations.
-The logical payload fell only from 295,684 to 271,364 bytes. Position
-and hidden movement fell by 13.71 ms. The packed decoder still occupied
-52.18 of 63.65 ms. Eliminating all 6.47 ms of explicit synchronization
-would yield only about 17.5 tok/s at otherwise fixed costs.
+合并单核组减少 5 次调用和 30 次同步。逻辑载荷仅从 295,684 降至 271,364 字节，位置和隐藏数据传输少用 13.71 ms。打包解码器仍占 63.65 ms 中的 52.18 ms。固定其他开销，免去 6.47 ms 的全部显式同步也仅约 17.5 tok/s。
 
-### Why isolated speedups disappeared
+### 局部提速为何消失
 
-| Component | 1 core | 2 cores | 4 cores | 8 cores |
+| 组件 | 1 核 | 2 核 | 4 核 | 8 核 |
 |---|---:|---:|---:|---:|
-| Layer 0 gate projection | 0.651 | 0.451 | 0.592 | 0.563 |
-| Layer 0 FFN, matched second pass | 0.685 | 0.619 | 0.654 | 0.551 |
-| Layer 0 DeltaNet | 2.917 | 3.758 | 3.651 | 3.552 |
-| Layer 3 attention | 1.465 | 1.289 | — | — |
+| L0 门控投影 | 0.651 | 0.451 | 0.592 | 0.563 |
+| L0 FFN，条件相同的第二遍 | 0.685 | 0.619 | 0.654 | 0.551 |
+| L0 DeltaNet | 2.917 | 3.758 | 3.651 | 3.552 |
+| L3 注意力 | 1.465 | 1.289 | — | — |
 
-All entries are graph ms. A four-layer replay took 9.03, 12.12, 10.81 and
-10.95 ms on 1, 2, 4 and 8 cores. Splitting layer 0 into mixer and FFN
-raised complete latency from 4.066 ms to 5.684 ms on 1+1 cores or 5.886 ms
-on 1+8. Dispatch, new graph boundaries and handoffs outweighed the FFN gain.
+表内均为图耗时（ms）。4 层回放用 1、2、4、8 核分别需 9.03、12.12、10.81、10.95 ms。L0 拆分混合器与 FFN 后，完整延迟从 4.066 ms 升至 1+1 核的 5.684 ms 或 1+8 核的 5.886 ms。分发、新增图边界与交接成本超过 FFN 收益。
 
-For the projection sweep, use layer 0 W6A16 weights with six normalized
-rows from the layer 21 fixture. This tests shape and execution cost,
-not model accuracy. Median graph time in ms of five sets of 64 calls
-after one warm set. Transfers and downstream unpacking excluded.
+投影测试用 L0 W6A16 权重和 L21 测试归档的 6 个归一化行，无需运行 L21 图。预热一组后测 5 组，每组调用 64 次。下表为图耗时中位数（ms），不含传输及下游解包。
 
-| Cores | Four Gemms | One packed Gemm | Max relative L2 vs same-core control |
+| 核数 | 4 个 Gemm | 1 个打包 Gemm | 相对同核数对照的最大相对 L2 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.633 | 0.595 | bitwise equal |
-| 2 | 0.592 | 0.539 | bitwise equal |
-| 4 | 0.551 | 0.508 | bitwise equal |
+| 1 | 0.633 | 0.595 | 逐位一致 |
+| 2 | 0.592 | 0.539 | 逐位一致 |
+| 4 | 0.551 | 0.508 | 逐位一致 |
 | 8 | 0.588 | 0.515 | 0.0924% |
 
-Joining QKV and Z or all four projections followed by Split compiled
-back into four exMatMul operations per core. Keeping one 8224-element
-output retained a single exMatMul per core. Only A and B differed at
-eight cores. Do not apply the standalone timing directly to the model.
-Four- and eight-core ranges overlap.
-### Decode projection through the complete first layer
+合并 QKV 和 Z 或全部 4 个投影后立即 Split，编译后仍为每核 4 个 exMatMul。保留单个 8224 元素输出时每核仅 1 个 exMatMul。8 核下只有 A、B 不同。4 核和 8 核耗时范围重叠，不能把独立计时直接套用到整模。
 
-Replay W6A16 layer 0 on 96 archived prompt embeddings at M1 with
-convolution and recurrence feedback. Compare all hidden rows and final
-states. Time graph execution and state binding swaps separately from
-explicit IO. Each measurement covers 48 successive steps. The initial
-screen used five sets. The paired repeat used seven sets and the same
-four-tap convolution in every variant. No generation rate was measured.
+### 在完整首层中测 Decode 投影
 
-| Paired repeat | Matmuls on core 0 | 1 core ms | 4 cores ms | Hidden relative L2, 1 / 4 cores |
+用 96 个归档提示嵌入以 M1 回放 W6A16 的 L0，反馈卷积和递归状态。比较全部隐藏行和最终状态。图执行、状态绑定交换与显式 IO 分开计时。每次测连续 48 步。初筛 5 组，配对复测 7 组，复测各方案均用相同四抽头卷积。未测生成速率。
+
+| 配对复测 | 核心 0 矩阵乘数 | 1 核 ms | 4 核 ms | 隐藏相对 L2，1 / 4 核 |
 | --- | ---: | ---: | ---: | ---: |
-| Separate control | 11 | 3.083 | 3.818 | reference |
-| QKV and Z with joint output retained | 10 | 3.145 | 3.761 | 0.064% / exact |
-| QKV and Z with immediate Split | 11 | 3.151 | 3.676 | exact / exact |
-| All four with immediate Split | 11 | 3.119 | 3.730 | 2.298% / 2.301% |
+| 分开投影对照 | 11 | 3.083 | 3.818 | 参考 |
+| QKV 和 Z 保留联合输出 | 10 | 3.145 | 3.761 | 0.064% / 完全一致 |
+| QKV 和 Z 立即 Split | 11 | 3.151 | 3.676 | 完全一致 / 完全一致 |
+| 4 个投影立即 Split | 11 | 3.119 | 3.730 | 2.298% / 2.301% |
 
-Only retaining the 8192-wide joint output preserved the QKV and Z
-merge. It cost 2.0% on one core and saved 1.5% on four. The first
-screen gave 3.161 vs 3.166 ms and 3.778 vs 3.773 ms respectively.
-Timing ranges overlapped. Keep the original layer. Four-way Split
-also changed the final recurrent state by about 1.9%. Matched controls
-rule out the convolution rewrite as the sole explanation.
+仅保留宽 8192 的联合输出才保住 QKV 与 Z 的合并，单核慢 2.0%，4 核快 1.5%。初筛分别为 3.161 对 3.166 ms 和 3.778 对 3.773 ms，计时范围重叠。保留原层。四路 Split 还使最终递归状态变化约 1.9%。同条件对照排除了单由改写卷积造成差异的解释。
 
-The compiler decomposed direct Slice and Gather as well. Reshaped
-extraction timed out at 210–240 s. Exposing all four joined projections
-or separating the consumer graph triggered unsupported MatMul lowering
-for the original convolution. Four-tap alternatives and padded small
-projections reached code generation but exceeded 120–160 s limits.
-No completed full-layer measurement retained all four in one MatMul.
+直接 Slice 和 Gather 也被编译器拆分。变形后提取在 210–240 s 超时。暴露全部 4 个合并投影或分离消费图时，原卷积触发不支持的 MatMul 降级转换。四抽头替代和补齐的小投影进入代码生成，但超过 120–160 s 限时。无完整层实测保留 4 个投影合为 1 个 MatMul。
 
-## Recurrent state ablation
+## 递归状态消融
 
-On one core, run layers 0–2 together. Pass 32 real dinner prompt
-embeddings through the intact graph with feedback, then freeze each
-layer's history and state at that boundary for every variant. Replay
-two alternating sets of 32 later prompt rows. Each number is the median
-of five batch means after one warm set, excluding explicit IO. These
-are counterfactual graph times, not valid generation rates.
+单核合跑 L0–2。先让完整图带反馈处理晚餐提示的 32 个真实嵌入，各方案均固定该边界的逐层历史与状态，再交替回放两组后续提示行，每组 32 行。预热一组后取 5 个批均值的中位数，不含显式 IO。以下仅为假设改图后的耗时，不能换算成有效生成速率。
 
-| Variant | ms per three layers |
+| 方案 | 每 3 层 ms |
 | --- | ---: |
-| Intact before / after | 8.109 / 8.133 |
-| Keep state reads and prediction, omit update and state output | 5.823 |
-| Replace recurrence with a pointwise surrogate | 3.687 |
-| Remove FFNs only | 7.446 |
-| Remove FFNs and replace recurrence | 3.013 |
+| 完整图，前 / 后 | 8.109 / 8.133 |
+| 保留状态读取与预测，省更新和状态输出 | 5.823 |
+| 逐点运算替代递推 | 3.687 |
+| 仅移除 FFN | 7.446 |
+| 移除 FFN 并替代递推 | 3.013 |
 
-The surrogate keeps Q, K, V, beta and decay live. Packaged weights
-change by 1536 bytes out of 54,662,144. Relative to the mean of the two
-intact medians, state removal saves 4.434 ms with FFNs and 4.433 ms
-without. Omitting update and state output saves 2.298 ms with unchanged
-weight size. Removing FFNs reduced the file by 27.88 MB but saved only 0.675 ms.
-The state terms include changed compiler decisions and IO. If the
-three-layer marginal cost scaled to all 18 recurrent layers, it would
-account for about 26.6 ms of the 64.9 ms fixed-state step. Even saving
-that entire estimate leaves about 38 ms versus 8.71 ms for Session.
-This is a planning estimate, not a hardware ceiling or a valid model.
+替代运算仍使用 Q、K、V、beta 和衰减。打包权重 54,662,144 字节中变化 1536 字节。以完整图两次中位数的均值为基准，移除状态在有、无 FFN 时分别省 4.434、4.433 ms。仅省更新和状态输出，权重大小不变，省 2.298 ms。移除 FFN 使文件缩小 27.88 MB，仅省 0.675 ms。
 
-### Recurrent state layout
+状态项包含编译器决策及 IO 变化。若 3 层边际开销能外推至 18 个递归层，约占固定状态每步 64.9 ms 中的 26.6 ms。即使全省仍约 38 ms，而 Session 为 8.71 ms。仅供规划，不能据此判断硬件上限或视为有效模型。
 
-Layer 0 ran 96 M1 positions with FP32 state. Complete time uses three warm
-passes. Graph time uses a separate collection. Each layout repeated bitwise
-internally. Neither exact alternative reduced complete time.
+### 递归状态布局
 
-| Shape | Complete ms/row | Graph ms/row | Matches original |
+L0 用 FP32 状态执行 96 个 M1 位置。完整耗时取 3 遍预热后结果，图耗时另采。各布局内部重复均逐位一致，与原版完全相同的两个替代布局都未缩短完整耗时。
+
+| 形状 | 完整 ms/行 | 图 ms/行 | 匹配原版 |
 | --- | ---: | ---: | --- |
-| 16 × 128 × 128 | 3.775 | 3.078 | Yes |
-| 2048 × 128 | 3.913 | 2.988 | Yes |
-| 16 × 16384 | 3.881 | 3.013 | Yes |
-| 1 × 16 × 128 × 128 | 3.495 | 2.662 | No |
+| 16 × 128 × 128 | 3.775 | 3.078 | 是 |
+| 2048 × 128 | 3.913 | 2.988 | 是 |
+| 16 × 16384 | 3.881 | 3.013 | 是 |
+| 1 × 16 × 128 × 128 | 3.495 | 2.662 | 否 |
 
-## Profiling and safety limits
+## 性能分析与安全限制
 
-The operator profiler repeatedly ranked the mixer high but distorted time
-unevenly. On four layers and two cores, collection took 5267 ms versus
-12.29 ms per ordinary call. Core sums were 145% and 51% of ordinary wall.
-It predicted a 0.0495 ms split penalty versus 0.650 ms without collection.
-Use rankings to select ablations. Never add per-core sums as wall time.
+算子分析器多次将混合器排在前列，但对不同耗时的影响不均。4 层双核采集要 5267 ms，普通调用每次 12.29 ms。两核各自分项和为普通总耗时的 145% 和 51%。分析器预计拆分代价 0.0495 ms，关闭采集为 0.650 ms。排名可助选消融对象，禁止将各核总和当实际耗时。
 
-The vendor exporter supplies an explicit linear attention operator.
-In four layers, direct substitution reduced compiler barrier count from
-90 to 39 per core. Session had 24. Direct substitution failed state checks
-and a diagnostic process later received SIGSEGV. There is no valid fused
-timing. A single-core graph including the head also failed allocation
-before generation. Both paths and the failed M32 and wide runs remain
-on hold. Consult the [board rules](../deployment/inference-roadmap.md#before-any-future-board-work).
+厂商导出器提供显式线性注意力算子。4 层直接替换后每核编译屏障从 90 减至 39，Session 有 24 个。直接替换未通过状态检查，随后一个诊断进程收到 SIGSEGV，无有效融合计时。含输出头的单核图也在生成前分配失败。两条路径及失败的 M32 和宽图运行均继续暂停。查阅[板端规则](../deployment/inference-roadmap.md#再次上板前)。
 
-## Artifact index
+## 产物索引
 
-These local directories under `.cache/rk1828/` hold recipes, raw outputs and
-failed runs. They are outside Git. Remote scratch directories are temporary.
-Do not relaunch recorded supervisors.
+下列本地目录位于 `.cache/rk1828/`，保存复现方法、原始输出和失败记录，不纳入 Git。远程暂存目录为临时目录。禁止重启记录中的监督程序。
 
-| Comparison | Local directory suffixes after `qwen35-` |
+| 对照 | 本地目录在 `qwen35-` 后的后缀 |
 | --- | --- |
-| Session and M1 | `gap-tRjgXo75`, `scaling-204558`, `decode-attribution-2122` |
-| Profiling and fusion | `profile-194554`, `profcheck-1214-0924`, `fusion-int32-1959`, `diagnostic-201803` |
-| Early widths and state continuation | `batch-1214-0934`, `continuation-1214-0957`, `width-1214-1003`, `recurrence-1214-split`, `paired-G0f4`, `bind-Uvjg`, `layers-0S6c` |
-| Modular Prefill | `quality-AN1J`, `generation-u5Yo`, `prefill-breakdown-QBJ8`, `causal-HKiv`, `lookup-Jvjh` |
-| Chunking and drift | `chunk-GaWW`, `chunk-full-59Yp`, `chunk-selective-gb6K`, `drift-jSSk`, `single-fallback-w7ym`, `layout-WW0P`, `wide-JySp` |
-| Mixed widths | `hybrid-3Yyi`, `balanced-ZdcR`, `balanced-full-C77P` |
-| Handoff | `handoff-djFR`, `serial-audit-djFR`, `pipeline-audit-djFR`, `schedule-U536`, `frozen-U536`, `stream-U536` |
-| Layer and state controls | `repeat-lk39`, `projections-U536`, `packed-U536`, `consume-9svV`, `consume-paired-9svV`, `marginal-HHhP` |
+| Session 与 M1 | `gap-tRjgXo75`, `scaling-204558`, `decode-attribution-2122` |
+| 性能分析与融合 | `profile-194554`, `profcheck-1214-0924`, `fusion-int32-1959`, `diagnostic-201803` |
+| 早期宽度与状态续推 | `batch-1214-0934`, `continuation-1214-0957`, `width-1214-1003`, `recurrence-1214-split`, `paired-G0f4`, `bind-Uvjg`, `layers-0S6c` |
+| 模块化 Prefill | `quality-AN1J`, `generation-u5Yo`, `prefill-breakdown-QBJ8`, `causal-HKiv`, `lookup-Jvjh` |
+| 分块与漂移 | `chunk-GaWW`, `chunk-full-59Yp`, `chunk-selective-gb6K`, `drift-jSSk`, `single-fallback-w7ym`, `layout-WW0P`, `wide-JySp` |
+| 混合宽度 | `hybrid-3Yyi`, `balanced-ZdcR`, `balanced-full-C77P` |
+| 交接 | `handoff-djFR`, `serial-audit-djFR`, `pipeline-audit-djFR`, `schedule-U536`, `frozen-U536`, `stream-U536` |
+| 层与状态对照 | `repeat-lk39`, `projections-U536`, `packed-U536`, `consume-9svV`, `consume-paired-9svV`, `marginal-HHhP` |

@@ -1,740 +1,474 @@
-# Qwen4-9B-A3B on four RK1828 cards
+# 四卡 RK1828 部署 Qwen4-9B-A3B
 
-> **摘要**　四张卡各负责连续的十层。本文给出模型包、输入、运行器和回放工具的使用方法。设备实验前仍须检查当前限制。
+[Qwen4-9B-A3B](https://huggingface.co/Theunixroot/Qwen4-9B-A3B) 是社区混合专家（MoE）
+衍生模型。首版在 RK3588 上用 4 张 RK1828，每卡连续 10 个解码层，第 4 卡另放最终混合器和词表头。
+原 C128 请求占 128 个输入位置中的 96 个，生成 16 个 token。
 
-SpecFerry runs single-request text generation with
-[Theunixroot/Qwen4-9B-A3B](https://huggingface.co/Theunixroot/Qwen4-9B-A3B),
-a community mixture-of-experts (MoE) derivative. The first full-model deployment uses
-four RK1828 cards attached to the RK3588. Each card keeps a consecutive range of decoder
-layers and their weights resident. The last card owns the final stream mixer and vocabulary
-head. The reference workload has a context capacity of 128 tokens (C128), 96 input
-tokens and 16 generated tokens.
+| 用途 | 资料 |
+| --- | --- |
+| 包与请求格式 | [C128 来源](#原生-c128-生成入口)、[运行器约定](../../../framework/devices/rk1828/README.md#qwen4-9b-a3b-输入) |
+| 实现对比 | [SpecFerry 历史](../performance/qwen4-history.md)、[后续结果](../performance/context-scaling.md#跨模型-prefill)、[Session 诊断](../models/whole-model-coverage.md#qwen4-9b-a3b-session) |
+| 部署决策 | [权重估算](../experiments/qwen4-capacity.md)、[已验证放置](../models/whole-model-coverage.md#c512-至-c2048)、[设备停机限制](inference-roadmap.md#再次上板前) |
+| 新实验 | [当前计划](../../../TODO.md#rk1828当前计划)、[测试选择](../performance/benchmark-turnaround.md#选择测试层级) |
 
-See the [performance history](../performance/qwen4-history.md) for the path from serial
-generation to the current four-card schedule and the competing designs.
-Start with the [board build](#board-build) and [package format](#native-c128-generation-entry-point).
-The fastest measured full W8A16 Decode schedule uses [paired device rows](../experiments/qwen4-decode-investigation-results.md#reproduction).
-For the C512 diagnostic runner, see the [four-layer phase study](../experiments/qwen4-phase-results.md).
-For live C512 generation see [compact KV and joined pairs](../experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank)
-and the [selective Prefill experiment](../experiments/qwen4-phase-handoff.md#live-selective-prefill).
-Keep the [original pipeline](../experiments/qwen4-pipeline-results.md#reproduction) as a control.
-Check [device holds](inference-roadmap.md#before-any-future-board-work) before any run.
-For C512 packages, independent prompts, stopping and timing, use the
-[context study](../performance/context-scaling.md) and [runner contracts](../../../framework/devices/rk1828/README.md).
-The [capacity estimates](../experiments/qwen4-capacity.md) cover other model sizes and precision choices.
+下列参数用于历史测试，执行前查[当前 CLI 支持](../../cli/workflows.md)和上板条件。
 
-## Board build
+## 板端构建
 
-Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.85 or later and the matching RKNN3
-runtime and headers. The board binary reads token IDs. Model conversion, tokenization
-and CPU reference generation happen separately. Run `cargo fetch --locked` once before offline builds.
-For Qwen4 and Gemma Session comparisons, use [the CLI build](../../specferry.md#backend-parity-workflow)
-with `specferry compile program --name runtime --target rk1828 --implementation all`. The manual C++ bridge example below
-assumes the locally archived RKNN3 1.2.0 headers and a system RKNN3 library.
-If Cargo is outside `PATH`, add its toolchain directory first.
-
-```bash
-build_dir="$PWD/build/checks/rk1828-bridge"
-cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSPECFERRY_TARGET=rk1828 -DSPECFERRY_BUILD_RK1828_RUST=ON \
-  -DRKNN3_INCLUDE_DIR="$PWD/.cache/rk1828/sdk-1.2.0/include"
-cmake --build "$build_dir"
-ctest --test-dir "$build_dir" --output-on-failure
-SPECFERRY_RK1828_BRIDGE_DIR="$build_dir/bin" \
-  LD_LIBRARY_PATH="$build_dir/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  cargo test --offline --locked --release --lib --bin specferry_rk1828_qwen4_generate \
-  --manifest-path framework/devices/rk1828/Cargo.toml --target-dir "$build_dir/cargo"
-```
-
-For the C++ backend keep `libspecferry_rk1828_bridge.so` next to each executable. The normal Rust
-build produces the generator. The [diagnostics](../../../framework/devices/rk1828/probes)
-have separate targets. Build one with `cmake --build "$build_dir" --target NAME`,
-or request `specferry_rk1828_rust` to build the generator, five probes and the offline length report.
-Each executable supports `--help` without opening a card.
-
-### Native Rust comparison
-
-Configure a separate build directory with `-DSPECFERRY_NATIVE_RKNN3=ON`.
-This enables Rust runners, direct RKNN3 graph and Session calls, and Rust
-DeltaNet. Install the bindgen CLI and libclang on the build host. Set
-`-DSPECFERRY_BINDGEN=/path/to/bindgen` and `LIBCLANG_PATH` if needed.
-Bindings are generated in Cargo's build directory from the selected headers.
-The generator and all three Session targets keep their executable names.
-The CLI defaults to Rust for the qualified Gemma4-12B W4 Session and Qwen4-9B-A3B
-W6 profiles. Keep explicit C++ controls for comparison. Raw CMake preserves
-its compatible defaults for other users.
-
-For an offline comparison, point `SPECFERRY_RK1828_BRIDGE_DIR` and
-`LD_LIBRARY_PATH` at the control build's library directory. Export
-`RKNN3_INCLUDE_DIR` and, if needed, `BINDGEN`. Run
+需 CMake、Ninja、Cargo、Rust ≥1.85、bindgen、libclang 及配套 RKNN3 头文件与运行库。
+SDK 链接检查及跨平台 CPU 测试还需 C++17 编译器。
+板端读 token ID，转换、分词和 CPU 参考另行运行。
 
 ```sh
-cargo test --offline --locked --release --workspace --features native-sdk,delta-reference-test
+specferry compile program --name runtime --target rk1828 --dry-run
+specferry manage workspace --test --target rk1828 --dry-run
 ```
 
-The reference feature links the old bridge for a three-step comparison of
-DeltaNet outputs and recurrent state. Use `native-sdk,native-delta` instead
-to build without that bridge. Host tests do not validate on-device scheduling,
-callback ordering or throughput. Compare both builds with the same deployment,
-token IDs, precision and supervision before extending native defaults.
+去掉 `--dry-run` 执行。默认 Release，程序位于 `build/runtime/rk1828/rust/release/`。
+一次 Cargo 调用构建[七个运行器](../../../cmake/devices/rk1828/runners.txt)，含稠密生成、Qwen4 生成、
+Qwen3.5 固定与混合宽度生成、Gemma Session 和两个 Qwen Session。RK 执行器只用 Rust。
+Qwen3.5-0.8B 的 `specferry_rk1828_qwen_generate` 支持六组或打包解码器，
+`specferry_rk1828_qwen_mixed` 只供既有诊断，原设备限制不变。
+额外的[诊断目标](../../../framework/devices/rk1828/probes)用
+`cmake --build "$build_dir" --target NAME` 指向已配置的 RK1828 构建目录。
 
-| Target | Purpose |
+### 原生 Rust 对照
+
+bindgen 和 libclang 从 RKNN3 头文件生成图与 Session 绑定，写入 Cargo 构建目录。
+找不到工具时配置 `BINDGEN`、`LIBCLANG_PATH`。离线测试用独立 Rust 参考核对两种门函数的
+FP32 输出、卷积历史与递归状态。历史 C++ 结果留作[乘加收缩差异记录](../performance/context-scaling.md#c2048-下-qwen4-的紧凑-kv-与相邻层合图)。
+
+Qwen3.5-9B 和 Gemma 的[稠密参考工具](../../../tools/reference/rk1828_dense.py)复用单个
+[主机离线程序](../../../framework/devices/rk1828/README.md#主机离线工具)
+`specferry_rk1828_dense_reference`，默认读取本机 Cargo Release 产物，可用 `--runner` 指定。
+Transformers 独立执行参考计算，Rust 按层检查张量和输出，Qwen 递推复用部署代码。
+离线检查不链接 RKNN3，无法验证调度、回调顺序或设备速度。
+
+| 目标 | 用途 |
 | --- | --- |
-| `specferry_rk1828_qwen4_generate` | Complete C128 generation, history reuse, prefill scheduling and tracing |
-| `specferry_rk1828_projection` | [FP16 projection benchmark](#rust-projection-runner) and [isolated MoE](../experiments/qwen4-decode-results.md#real-layer-0-mixture-of-experts) |
-| `specferry_rk1828_pipeline` | [Graph handoff replay](#four-card-pipeline-replay) with explicit state and external inputs |
-| `specferry_rk1828_attention` | [Attention core and complete layer replay](#incremental-w8a16-attention-kv-synchronization) |
-| `specferry_rk1828_delta` | Replay a DeltaNet layer with optional frozen convolution and recurrent states |
-| `specferry_rk1828_output` | Compare mixer logits and selected IDs for fixed hidden rows |
+| `specferry_rk1828_qwen4_generate` | 生成、历史复用、Prefill 调度和跟踪 |
+| `specferry_rk1828_projection` | [FP16 投影基准](#rust-投影运行器)和[独立 MoE](../experiments/qwen4-decode-results.md#第-0-层真实混合专家) |
+| `specferry_rk1828_pipeline` | 显式状态和外部输入的[图间交接回放](#四卡流水线回放) |
+| `specferry_rk1828_attention` | [注意力核心与整层回放](#w8a16-注意力-kv-增量同步) |
+| `specferry_rk1828_delta` | 回放 DeltaNet 层，可固定卷积及递归状态 |
+| `specferry_rk1828_output` | 固定隐藏行比较混合器 logits 和选中 ID |
 
-For device comparisons use the same release build, stage placement, package
-and frozen token IDs. Record source changes, binary and SDK identities and
-raw timings in a new ignored directory. Check device availability before
-starting. Run one board process at a time, verify release and inspect kernel
-logs before continuing. Stop on a timeout, failed release or new kernel or
-storage fault. Preserve the evidence.
+设备对比固定发布配置、各阶段放置、包和 token ID。保留二进制与 SDK 标识、原始计时。
+全部运行器（含诊断）须遵守[上板监督规则](inference-roadmap.md#再次上板前)。
 
-## Reference and component checks
+## 参考与组件检查
 
-Use [fpga03 for new conversions](inference-roadmap.md#offline-compilation-on-fpga03).
-The original x86 RKNN3 1.2.0 conversion ran on fpga02. The Qwen4
-checkpoint is pinned to `bc7fad8d9ce46b2229d8031506c2d3c3950fb810` with five BF16 weight
-shards. Its config confirms 40 decoder layers and eight selected experts out of 48 for
-each token. The model config loads with Transformers source revision
-`568f1f41a11f65e65b4e5894297812c98e263ed6` and an isolated dependency overlay.
-The fpga02 work directory is `~/.cache/specferry/qwen4-rk1828/`. The checkpoint,
-reference queue, and per-layer converter queues survive a reboot in this directory.
-The pinned configs, download checksums, tokenizer fixtures and precision probes are
-in the board cache at `.cache/rk1828/qwen4-9b-reference-20261210-UrfECI/`.
-The original dinner prompt encodes to 107 input tokens with the native tokenizer.
-The frozen performance fixture uses a shortened 96-token dinner prompt, with
-thinking disabled. All five shards total 17,999,905,896 bytes and passed their pinned
-SHA-256 checks. The official eager CPU BF16 reference loaded all 975 checkpoint
-tensors and produced 16 greedy output IDs per fixture, with no loading discrepancies.
-The first 15 output IDs agree between the two dinner prompts. The city fixture has
-repetitive Chinese output and serves as a numerical alignment case.
+新转换[只用 fpga03](inference-roadmap.md#在-fpga03-离线编译)。
+最初 x86 RKNN3 1.2.0 转换在 fpga02，权重和队列原存 `~/.cache/specferry/qwen4-rk1828/`，仅供追溯。
+Qwen4 固定版本 `bc7fad8d9ce46b2229d8031506c2d3c3950fb810`，5 个 BF16 分片共
+17,999,905,896 字节，均通过指定 SHA-256 校验。配置确认 40 个解码层，每 token 从 48 个专家选 8 个。
+用 Transformers 源码 `568f1f41a11f65e65b4e5894297812c98e263ed6` 和隔离依赖加载配置。
+板端缓存 `.cache/rk1828/qwen4-9b-reference-20261210-UrfECI/` 保存固定配置、下载校验值、
+分词样例和精度探测。
 
-| BF16 CPU fixture | Input tokens | Output tokens | First forward | Next 15 forwards |
+原生分词器将原晚餐邀请编码为 107 个 token，性能样例固定为精简版 96 个并关闭思考。
+官方 eager CPU BF16 参考无差异加载 975 个张量，各样例贪心生成 16 个 ID。
+两种邀请前 15 个 ID 一致。城市样例中文输出重复，仅用于核对数值。
+
+| BF16 CPU 样例 | 输入 token | 输出 token | 首次前向 | 后 15 次前向 |
 | --- | ---: | ---: | ---: | ---: |
-| City | 34 | 16 | 3.627 s | 5.244 s |
-| Shortened dinner invitation | 96 | 16 | 5.701 s | 5.388 s |
-| Original dinner invitation | 107 | 16 | 6.201 s | 5.665 s |
+| 城市 | 34 | 16 | 3.627 s | 5.244 s |
+| 精简晚餐邀请 | 96 | 16 | 5.701 s | 5.388 s |
+| 原晚餐邀请 | 107 | 16 | 6.201 s | 5.665 s |
 
-These timings include forward hooks and exclude trace serialization. The board
-cache's `full-bf16-reference-evidence/` directory contains the token IDs, texts,
-loading report, logs and file digests. The elementwise traces of logits, routers
-and states remain in `reference/reference-full-20261210-185733/` on fpga02.
+计时含前向钩子，不含跟踪序列化。板端 `full-bf16-reference-evidence/` 存 ID、文本、加载报告、
+日志和文件摘要。fpga02 原跟踪（logits、路由和状态）在 `reference/reference-full-20261210-185733/`。
 
-RKNN3 1.2.0 compiled a synthetic `exUnifiedMoE` block with 48 routed experts and eight
-selected experts in both W8A16 and W4A16. The converter log shows top-k, gather, FFN,
-and result-combination nodes. This checks general-graph conversion at reduced tensor
-dimensions. The probe has no board execution or Qwen4 parity result. The source,
-compiler logs, and artifacts are in the board cache's `moe-compiler-probe/` directory.
+- **合成 MoE。** RKNN3 1.2.0 将 `exUnifiedMoE`（48 选 8）编成 W8A16 和 W4A16，
+  日志含 top-k、gather、FFN 和合并节点。只验证缩小张量的通用图转换，未上板或核对 Qwen4。
+  源码、编译日志和产物见板端 `moe-compiler-probe/`。
+- **真实首层 MLP。** 分片仍在下载时读取完整字节区间内的 MoE 权重（含共享专家），
+  在 RK1828 用 16 个固定单 token 向量运行。相对 CPU FP32 输出的 L2 误差，
+  W8A16 为 2.53%，W4A16 为 11.84%。参考、误差和摘要见 `real-layer0-moe/comparison.json`。
+- **完整首层。** 固定非零状态时，W8A16/W4A16 隐藏输出相对 L2 为 5.92%/6.23%，
+  递归状态均为 23.93%。SDK 报 FP32 状态端口，但各输出全部 524,288 个元素均能用 FP16 精确表示。
+  独立未量化 DeltaNet 对照也如此，状态误差 26.74%，故改用主机 FP32。见 `layer0-state-probe/`。
+- **两图 DeltaNet。** 以 FP32 递推为界，RK1828 执行投影及残差/MoE 图，
+  主机保存和更新卷积、递归状态。真实首层固定非零状态的隐藏输出相对 L2 降至
+  W8A16 0.119%、W4A16 1.869%。另一个 W8A16 层连续两步非零状态通过，误差 0.330%、0.488%。
+  见 `delta-two-graph/comparison.json` 和 `delta-two-graph/layer-02/comparison.json`。
+- **注意力层。** Rust 在 RK1828 执行零起算第 3 层的流混合、C128 注意力及 MoE 后段。
+  两种精度连续 8 步在 3 次重置间逐位复现。对照原权重 FP32 eager，
+  W8A16/W4A16 相对 L2 为 0.410%/5.660%，整层每步中位 23.80/21.94 ms。
+  见 `attention-composition/board-0003-composition-WuPfMi/results.json`。
+  10 个全注意力层均有 FP16 混合图和两种量化核心/后段组合。
+  对照 fpga02 完整权重分片核查了 240 个源张量摘要。
+- **逐层嵌入（PLE）。** 整图设备执行失败后，改由 RK1828 执行 FP16 投影和显式抽头卷积，
+  主机做 FP32 归一化和门控。固定输入相对 L2 为 0.0581%。
+  集成 Rust 路径两次恢复相同状态，8,192 个隐藏值均与记录的注入结果逐位一致。
+  见 `real-layer1-ple-host-fallback/` 和 `.cache/rk1828/qwen4-rust-ple-20261210-3L2KnT/`。
+- **输出。** 最终流混合器初导出在板上出错。显式静态形状将 4 个固定行的混合误差降至
+  0.090–0.167%。保留 W6A16 词表投影，4 个贪心 ID 均与 CPU 一致，
+  248,320 个 logits 相对 L2 为 2.035–2.250%。修复前后见
+  `.cache/rk1828/qwen4-output-diagnosis-YJ4jaX5S/`。
+- **合成 Session。** 厂商转换器和运行库通过含 Qwen4 元数据的因果注意力测试。
+  显式给出 logits 端口名和特殊 token 字段，W8、W4 各生成 2 个贪心 ID。
+  成功日志和早期初始化故障见 `vendor-session/`。缩小形状的四卡 Session 传入 PLE 回调输入，
+  两种精度下真实 PLE 特征切片与全零对照均生成不同 ID。
+  见 `.cache/rk1828/vendor-residual-session-20261210-lLxhjv/`。
+- **真实 Session。** 首个全注意力解码层配 4,096 项词表切片，新建 4 行 Prefill 相对 L2 为 5.416%，
+  保留状态的单行调用发生分歧。原 Session 与流式卷积失败见
+  `.cache/rk1828/qwen4-output-diagnosis-YJ4jaX5S/vendor-real-layer/`。
+  [后续实验](../experiments/qwen4-decode-investigation-results.md#官方-llm-session)
+  折叠初始卷积状态但保留流式控制，在真实 Session Decode 联合运行第 2、3 层。
+  结果取决于编译形状。回调值即使有限也须对照该前缀的参考。
+- **n-gram。** Rust 哈希按权重顺序输出 16 个头索引，EOS 后重置历史。
+  含连续 EOS 的 10 个 token 共 160 项均与固定 Transformers 一致，重置后复现。
+  标准索引、权重缓冲和预期 BF16 嵌入见板端 `reference-fixtures/`。
 
-The next probe used the real layer-0 MoE weights, including the shared expert. Both
-W8A16 and W4A16 ran on RK1828 with 16 fixed one-token input vectors. Output relative
-L2 error against the FP32 CPU reference was 2.53% for W8 and 11.84% for W4. This is
-one layer's MLP only. The tensors were read from fully downloaded byte ranges while
-the enclosing shard was still downloading. See `real-layer0-moe/comparison.json`
-in the board cache for the reference, errors and file digests.
+## 运行时与模型包范围
 
-The full first decoder layer also ran in W8A16 and W4A16. In the fixed nonzero-state
-probe, hidden output relative L2 was 5.92% for W8 and 6.23% for W4. Recurrent-state
-relative L2 was 23.93% for both. The SDK reported FP32 state ports, while all 524,288
-elements of each recurrent output were exactly representable as FP16. A separate
-unquantized DeltaNet-only control showed the same FP16 representability and 26.74%
-recurrent-state error. The resulting loss of precision motivated the host FP32
-path below. Evidence is under `layer0-state-probe/` in the board cache.
+Rust 生成器管理放置、请求状态、嵌入查表、n-gram 历史、采样和交接，直接调用 RKNN3。
+主机用 FP32 更新敏感的卷积及 DeltaNet 状态。
 
-The general-graph path splits each DeltaNet layer around its FP32 recurrence. RK1828
-executes the projection and the residual/MoE graphs, and the host retains and updates
-the convolution and recurrent state. With the real first layer, fixed nonzero-state
-hidden-output relative L2 was 0.119% in W8A16 and 1.869% in W4A16. A different W8A16
-layer passed two successive nonzero-state steps with 0.330% and 0.488% relative L2.
-See `delta-two-graph/comparison.json` and `delta-two-graph/layer-02/comparison.json`.
+下表仅列早期实验。W6 与 C2048 见[后续覆盖](../models/whole-model-coverage.md#c512-至-c2048)。
+依[测量规则](inference-roadmap.md#测量规则)，SpecFerry 与 Session 混合路径
+（含计时外部分）仅供诊断，不得据此声称收益或计入任一后端覆盖。
 
-The real layer at zero-based index 3 ran its stream mixing, C128 attention, and MoE
-suffix in Rust on RK1828. Eight successive steps repeated bitwise over three resets
-at both precisions. Against the FP32 eager reference using the checkpoint weights,
-relative L2 was 0.410% in W8A16 and 5.660% in W4A16. Median complete-layer time was
-23.80 ms and 21.94 ms per step respectively. See
-`attention-composition/board-0003-composition-WuPfMi/results.json` in the board cache.
-All ten full-attention layers have their FP16 mixing graphs and both quantized
-core/suffix pairs. The audit compared 240 source tensor digests with the complete
-checkpoint shards on fpga02.
-
-The genuine per-layer embedding (PLE) uses RK1828 FP16 projections, host FP32
-normalization and gating, and an RK1828 convolution with explicit taps. A full-graph
-attempt failed in device execution. The split produced 0.0581% relative L2 in a fixed
-input control. The integrated Rust path also matched the recorded injection bitwise
-on all 8,192 hidden values after restoring the same state twice. Evidence is in
-`real-layer1-ple-host-fallback/` and `.cache/rk1828/qwen4-rust-ple-20261210-3L2KnT/`.
-
-The first final-stream mixer export produced incorrect output on RK1828. An explicit
-static-shape export reduced mixer relative L2 to 0.090–0.167% across four fixed rows.
-With the repaired mixer and unchanged W6A16 vocabulary projection, all four greedy
-IDs matched the CPU, with 2.035–2.250% relative L2 over 248,320 logits. The original
-and repaired results are in `.cache/rk1828/qwen4-output-diagnosis-YJ4jaX5S/`.
-
-The vendor converter and runtime passed a synthetic causal-attention Session with
-Qwen4 metadata. W8 and W4 packages each generated two greedy IDs using an explicit
-logits port name and special-token fields. The successful logs and the earlier
-session-init faults are retained in `vendor-session/`. The real Session still needs
-the Qwen4 decoder composition. A reduced-shape four-card Session carried the PLE
-callback input and generated different IDs with the real PLE feature slice and its
-zero control at both precisions. See `.cache/rk1828/vendor-residual-session-20261210-lLxhjv/`.
-
-The first real full-attention decoder with a 4,096-logit vocabulary slice
-matched a fresh four-row Prefill at 5.416% relative L2. Retained single-row
-calls diverged. See `.cache/rk1828/qwen4-output-diagnosis-YJ4jaX5S/vendor-real-layer/`
-for the original Session and streaming-convolution failures. The
-[follow-up](../experiments/qwen4-decode-investigation-results.md#official-llm-session)
-preserved streaming state controls while folding the initial convolution
-state. It exercised layers 2 and 3 jointly under actual Session Decode.
-The result depends on the compiled shapes. Even a finite callback needs
-checking against the reference for that prefix.
-
-The Rust n-gram hash produces the checkpoint's 16 head indices in order and resets
-its history after EOS. Its 10-token sequence, including consecutive EOS tokens,
-matched the pinned Transformers output for all 160 indices and repeated after reset.
-The canonical indices, checkpoint buffers and expected BF16 embedding vectors are in
-`reference-fixtures/` in the board cache.
-
-## Runtime and package scope
-
-The Rust generator owns placement, request state, embedding lookup, n-gram history,
-sampling and handoffs. The [C++ bridge](../../../framework/devices/rk1828/graph/graph_c_api.h) exposes
-bound ports and synchronous graph operations. The host updates sensitive convolution
-and DeltaNet states in FP32. Python on the development host handles checkpoint
-export, the vendor compiler, package assembly and the independent CPU reference.
-
-| Backend | Decoder precision | Vocabulary head | Verified scope |
+| 后端 | 解码精度 | 词表头 | 已验证范围 |
 | --- | --- | --- | --- |
-| SpecFerry general graphs | W8A16 | W6A16 | Four-card C128 and C512 generation, incremental KV and overlapped M1 Prefill. Retained history validated at C128. |
-| SpecFerry general graphs | W4A16 | W6A16 | Four-card C128 serial generation and a checked four-worker layout, with a known divergence at output 11 |
-| Rockchip LLM Session | Real W8A16 fragments and synthetic W8A16/W4A16 controls | 4,096-logit slice for real layers | Prescribed-history replay. No full Qwen4 Session generation rate established. |
+| SpecFerry 通用图 | W8A16 | W6A16 | 四卡 C128/C512 生成、增量 KV、重叠 M1 Prefill。C128 验证历史复用 |
+| SpecFerry 通用图 | W4A16 | W6A16 | 四卡 C128 串行及每卡四工作线程，第 11 个输出分歧 |
+| Rockchip LLM Session | 真实 W8A16 片段、合成 W8A16/W4A16 对照 | 真实层 4,096 项切片 | 指定历史回放，未测得完整 Qwen4 Session 生成速度 |
 
-The W8A16 and W4A16 labels describe the quantized weights and activation boundary.
-Internal accumulator precision requires separate evidence. The graph executor caps
-each weight file at 1 GiB. A card can hold multiple resident graphs. Budget state,
-workspace and transient allocations independently of weight files.
+W8A16/W4A16 指量化权重和激活边界，内部累加精度需另证。图执行器限制单权重文件 ≤1 GiB。
+每卡可常驻多图，状态、工作区和临时分配须另行预算。
 
-For converter details see the [RKNN3 MoE conversion guide](https://github.com/airockchip/rknn3-toolkit/blob/v1.2.0/doc/EN/08_RKNN3_MoE_ONNX_Export_And_Conversion_Guide_V1.2.0.pdf)
-and [vendor multi-card examples](https://github.com/airockchip/rknn3-model-zoo#52-multi-card-inference).
-The [Qwen3.5 measurements](../performance/qwen.md#fp16-decoder-and-vocabulary-controls)
-document the vendor example and its measurement conventions. See the
-[remaining validation work](../../../TODO.md#rk1828-four-card-qwen4) before extending the scope.
+详见 [RKNN3 MoE 转换指南](https://github.com/airockchip/rknn3-toolkit/blob/v1.2.0/doc/EN/08_RKNN3_MoE_ONNX_Export_And_Conversion_Guide_V1.2.0.pdf)
+及[厂商多卡示例](https://github.com/airockchip/rknn3-model-zoo#52-multi-card-inference)。
+[Qwen3.5 实测](../performance/qwen.md#fp16-解码器和词表对照)记录了厂商示例及测量口径。
 
-## Four-card pipeline replay
+## 四卡流水线回放
 
-`specferry_rk1828_pipeline` is a diagnostic for individual graph handoffs.
-For overlapped prompt execution use `specferry_rk1828_qwen4_generate --prefill-pipeline`
-with the [generation arguments](../experiments/qwen4-pipeline-results.md#reproduction).
-The replay loads consecutive graph ranges on four explicit cards.
-It binds ports once and keeps each graph resident for the replay. The TSV lists one
-stage per line with device ID, model directory, first core, FP16 input name and FP16
-output name. Model paths resolve relative to the TSV. Additional input/output name
-pairs declare zero-initialized state fed back after each step. A device can have more
-than one consecutive row. The replay reports graph, handoff and state-copy times
-separately. It exercises the host schedule before a complete model package is available.
+`specferry_rk1828_pipeline` 用于诊断单图交接。提示重叠执行用
+`specferry_rk1828_qwen4_generate --prefill-pipeline`，参见
+[生成参数](../experiments/qwen4-pipeline-results.md#复现)。
 
-```sh
-cmake --build build/rk1828-rust --target specferry_rk1828_pipeline
-build/rk1828-rust/bin/specferry_rk1828_pipeline STAGES.tsv INPUT_ROWS.bin OUTPUT_ROWS.bin
-```
+回放参数依次为 `STAGES.tsv INPUT_ROWS.bin OUTPUT_ROWS.bin`。显式指定 4 卡各自连续图段，
+一次绑定端口，回放期间图常驻。TSV 每行一个阶段，依次写设备 ID、相对 TSV 的模型目录、
+起始核、FP16 输入名和输出名。附加输入/输出名对指定零初始状态，每步反馈。
+同一设备可占连续多行。分别报告图、交接和状态复制时间，可在整包就绪前测试主机调度。
 
-All four cards passed the archived FP16 projection with bitwise output, including the
-previously gated `0000:01:00.0`. This is bounded evidence for that graph. In a separate
-resident run, eight input rows passed through four distinct FP16 affine graphs, one per
-card. The final rows matched the CPU formula bitwise. Evidence is in
-`.cache/rk1828/four-card-projection-preflight-20261210-9yBujY/` and
-`.cache/rk1828/four-card-handoff-20261210-YfJrRg/`.
+- 四卡（含此前停用的 `0000:01:00.0`）均逐位通过存档 FP16 投影，仅证明该图。
+  另一次常驻测试每卡用不同 FP16 仿射图，8 行输入经四卡后与 CPU 公式逐位一致。见
+  `.cache/rk1828/four-card-projection-preflight-20261210-9yBujY/`、
+  `.cache/rk1828/four-card-handoff-20261210-YfJrRg/`。
+- 四卡状态对照重置后两次通过 8 行输入。FP16 状态行逻辑 256 字节，分配 512 字节，
+  桥核对约定后只复制逻辑行。真实 Qwen4 首层递归输出为紧凑 FP32 NCHW，
+  输入为 FP32 NC1HWC2，桥核查双方形状和步幅后按通道组打包并同步输入。
+- 四份真实首层图常驻串接，两种精度各跑 2 个连续输入，重置后各两次结果字节一致且全有限。
+  只验证宽 8192 的交接、卷积状态和分块递归反馈，未验证整模精度。
+  见 `.cache/rk1828/four-card-layer0-replay-20261210-KfskDw/`。
+- 后续四卡各放一个不同的前四层，用原始嵌入、PLE、FP32 DeltaNet 状态和 C128 注意力
+  处理 9 个真实提示 ID。W8A16/W4A16 在两次重置间逐位复现四层输出，
+  第四层隐藏值相对 BF16 CPU 的 L2 为 4.37%/12.39%。9 个 token 的流水耗时
+  636–666/606–644 ms，不含加载和文件输出。见 `.cache/rk1828/qwen4-four-card-prefix-20261210-qWObXW/`。
 
-The four-card state control passed twice from reset with eight input rows. Its
-FP16 state output allocated 512 bytes for a 256-byte row, so the bridge copies
-the logical row after checking its tensor contract. The real Qwen4 first layer
-has an additional layout change. Its recurrent output uses compact FP32 NCHW
-and the input uses FP32 NC1HWC2. The bridge checks both shapes and strides before
-packing the channel groups and synchronizing the input.
+## 原生 C128 生成入口
 
-A resident chain of four copies of the real first-layer graph ran two successive
-inputs at each precision. Both runs per precision reproduced the same bytes after
-reset and all output values were finite. This exercises the 8192-wide handoff,
-convolution state and blocked recurrent feedback. It does not establish full-model
-accuracy. Evidence is in `.cache/rk1828/four-card-layer0-replay-20261210-KfskDw/`.
+参数 `PACKAGE.tsv INPUT_IDS.txt LIMIT [REPEATS]`（默认 1 次），保持图常驻，重置请求状态。
+原对照两阶段每次调用均处理 1 个 token。
+[解析器](../../../framework/models/qwen4/rk1828/package.rs)接受两种制表符分隔的表头，
+`specferry-qwen4-c128-v1 PRECISION` 固定 C128，
+`specferry-qwen4-v2 PRECISION CAPACITY` 支持 128、512、1024、2048。
+精度可选 W4A16、W6A16、W8A16。均须按权重顺序给出 40 个解码行，恰分 4 个连续设备段。
+10 张注意力图和两张旋转位置表均须匹配容量。
 
-A later run placed the four distinct first decoder layers on the four cards. It
-processed nine real prompt IDs using the checkpoint embedding, PLE, FP32 DeltaNet
-state, and C128 attention. Both W8A16 and W4A16 reproduced all four layer outputs
-bitwise across two resets. At the fourth layer, hidden relative L2 against the BF16
-CPU reference was 4.37% for W8A16 and 12.39% for W4A16. The nine-token pipeline
-took 636–666 ms and 606–644 ms respectively, excluding load and file output.
-Evidence is in `.cache/rk1828/qwen4-four-card-prefix-20261210-qWObXW/`.
-
-## Native C128 generation entry point
-
-`specferry_rk1828_qwen4_generate` accepts frozen input IDs and a complete package
-manifest, and prints generated IDs and request timings. It can reset request state
-between repeats while keeping the graphs resident. The initial path runs one token
-per graph step in both prefill and decode. The manifest starts with
-`specferry-qwen4-c128-v1` and `W8A16` or `W4A16`, separated by a tab. It then lists
-40 decoder rows in checkpoint order, with exactly four consecutive device ranges.
-
-| Row tag | Tab-separated fields after the tag |
+| 行标记 | 标记后的制表符分隔字段 |
 | --- | --- |
-| `delta` | Device ID, pre-graph directory, post-graph directory, host FP32 state weights |
-| `attention` | Device ID, pre-graph directory, attention core directory, post-graph directory |
-| `ple` | Projection directory, convolution tail directory, packed key/query/convolution scales |
-| `output` | Final stream mixer directory, W6 vocabulary graph directory |
+| `delta` | 设备 ID、前图目录、后图目录、主机 FP32 状态权重 |
+| `attention` | 设备 ID、前图目录、注意力核心目录、后图目录 |
+| `ple` | 投影目录、卷积尾图目录、打包的键/查询/卷积缩放系数 |
+| `output` | 最终流混合器目录、W6 词表图目录 |
 
-The last two stanzas follow the decoder rows. Asset paths resolve relative to the
-manifest. `input-assets/` contains raw checkpoint BF16 embeddings, n-gram metadata,
-and frozen FP16 rotary tables. Build these on fpga03 with
-`tools/deploy/export/rk1828/qwen4_inputs.py` using the pinned reference environment.
-The script verifies the two source shards and records the export digests.
-`tools/deploy/export/rk1828/qwen4_package.py` assembles the verified converter
-output into the manifest layout on fpga03 and records per-card weight sizes and
-file digests. It uses hardlinks within the conversion host's artifact filesystem.
+末两项接在解码行后，路径相对清单解析。在 fpga03 固定参考环境用
+`tools/deploy/export/rk1828/qwen4_inputs.py` 核验两个源分片，
+向 `input-assets/` 导出原 BF16 嵌入、n-gram 元数据及固定 FP16 旋转位置表并记录摘要。
+`specferry manage artifacts pack-qwen4 --converted DIR --output NEW --precision w8a16`
+在同一主机产物文件系统用硬链接按清单组装
+已验证的转换结果，记录每卡权重大小和文件摘要。
 
-The runner spreads single-core decoder graphs across the card's eight cores and
-keeps every graph of a decoder layer on one core. With all graphs pinned to core 0,
-the first W4A16 package failed `MODEL_SETUP` after the first 11 resident graphs.
-The rejected graph passed on its own. With the same package spread over the eight
-cores, all 22 decoder graphs assigned to the first card loaded and released
-successfully. The logs are in
-`.cache/rk1828/qwen4-9b-four-card-packages-20261210-LghCU8/`.
-The two-core final mixer and eight-core vocabulary projection use a start core
-of zero. The W8A16 graph for decoder index 9 starts on core 4 when assigned to
-the same card as PLE. On core 1 its residual/MoE suffix failed on the first token
-with PLE and another decoder layer resident. On core 4 the same ten-layer prefix
-completed with a bitwise-identical input row to the moved layer. The controlled
-test establishes a placement dependency and leaves the internal SDK limit open.
+运行器把单核解码图分布到卡上 8 核，同层图同核。首版 W4A16 全放核 0，
+常驻 11 图后 `MODEL_SETUP` 失败，被拒图单独通过。相同包分至 8 核，
+首卡 22 张解码图均成功加载和释放。见 `.cache/rk1828/qwen4-9b-four-card-packages-20261210-LghCU8/`。
+双核最终混合器和八核词表投影均从核 0 开始。W8A16/W6A16 的第 9 层与 PLE 同卡时从核 4 开始。
+在核 1 与 PLE、另一解码层共驻时 W8A16 后段首 token 即失败。换至核 4 后，
+移层输入行逐位相同，前 10 层完成。可确认放置影响结果，SDK 内部限制仍未知。
 
-```sh
-cmake --build build/rk1828-rust --target specferry_rk1828_qwen4_generate
-build/rk1828-rust/bin/specferry_rk1828_qwen4_generate PACKAGE.tsv INPUT_IDS.txt 16 2
-```
+W8A16 增量 KV 可用 `--prefill-pipeline ROWS` 让四卡以相同 M1 图重叠处理相继提示组。
+主机亲和性、时间线和诊断命令见[实现及对照](../experiments/qwen4-pipeline-results.md)。
+[早期 W4/W6 对比](../experiments/qwen4-decode-results.md)使用
+`--attention-kv ranged --prefill-pipeline 1 --device-rows`，每卡 4 个工作线程和 4 个核组。
+[运行器](../../../framework/models/qwen4/rk1828/options.rs)也支持每卡
+[5 线程配对调度](../experiments/qwen4-decode-investigation-results.md#复现)。
 
-For W8A16 with incremental KV, the optional `--prefill-pipeline ROWS` switch
-overlaps successive prompt groups on the four cards using these same M1 graphs.
-See the [implementation and controlled measurements](../experiments/qwen4-pipeline-results.md)
-for host affinity, timeline interpretation and diagnostic commands.
+| 解码精度及容量 | 配对调度附加条件 |
+| --- | --- |
+| W4 C128 | `--experimental-w4-pairs`、完整调度、4 个 Decode 线程，禁多轮和换图 |
+| W4/W6 C512 及以上 | `--quantized-pairs`、完整调度、4 个 Decode 线程，禁多轮 |
+| W6/W8 C2048 | 完整 ranged 调度、提前准备注意力、重叠 KV 与 PLE、设备 PLE 历史及[修订放置](../performance/context-pilots.md#qwen4-在-c2048-的新部署) |
 
-The experimental `--device-rows` option requires M1 graphs and ranged KV.
-On W4A16, ranged KV requires a single prompt with `--prefill-pipeline 1`,
-`--workers-per-card 4`, `--device-rows` and four core groups per card. Keep other
-W4A16 configurations on the original serial full-KV path. See the
-[Decode measurements](../experiments/qwen4-decode-results.md) for the precision
-comparison, forced histories and four-layer diagnostics.
-Within each decoder layer the projection reads the residual graph's uploaded
-hidden input. The residual graph reads the projection's injection scales directly.
-The attention core also consumes the projection output and passes its result
-directly to the residual graph before any KV input updates. These connections
-reuse FP16 rows within a card and core. Inter-layer handoffs, host recurrence
-and KV packing remain separate.
+适用条件累加。仅 C512 或 C2048 可换图，须匹配 `replacement.tsv`（旧 W8 C512 可省）。
+选配置前核实实际部署，解析器不能判断资源够用。
 
-Each invocation passes a temporary copy of the consumer input descriptors to
-`rknn3_run`. The producer retains ownership of its allocation. The bridge checks
-matching single-core placement, shape, strides and allocation capacity.
-Direction matters. Layer 0 has a 16 KiB logical hidden row, a 16 KiB projection input
-and a 256 KiB residual input allocation. Only the latter fits both contracts.
-The RKNN3 1.2.0 header does not guarantee cross-context reuse. Keep this option
-off by default and validate it again after SDK, model or placement changes.
+每层投影读残差图已上传的隐藏输入，残差图直读投影注入系数。
+注意力核心取投影输出，在更新任何 KV 输入前把结果直接给残差图。
+这些连接在同卡同核复用 FP16 行。层间交接、主机递推和 KV 打包仍独立。
 
-The [Decode follow-up](../experiments/qwen4-decode-followup-results.md) uses W8A16,
-`--attention-kv ranged --prefill-pipeline 1 --device-rows` and four or five
-workers per card with the matching core groups. Its switches are opt-in.
+每次 `rknn3_run` 传入消费方输入描述符临时副本，生产方保留内存所有权。
+桥核对单核放置、形状、步幅与分配容量，复用有方向。
+第 0 层逻辑隐藏行与投影输入均为 16 KiB，只有 256 KiB 残差输入分配能满足双方约定。
+RKNN3 1.2.0 头文件不保证跨上下文复用，SDK、模型或放置变化后须重新验证具体绑定。
 
-| Option | Scope | Behavior |
+[Decode 后续测试](../experiments/qwen4-decode-followup-results.md)用 W8A16、
+`--attention-kv ranged --prefill-pipeline 1 --device-rows` 及每卡 4 或 5 个线程和配套核组。
+下列开关须显式启用，“两阶段”指 Prefill 和 Decode。
+
+| 选项 | 阶段 | 行为 |
 | --- | --- | --- |
-| `--ranged-hidden` | Prefill and Decode | Write the live 16 KiB row to the existing 256 KiB DeltaNet residual allocation. |
-| `--prepare-attention` | Decode | Upload the current rotary rows and mask before the hidden row arrives. |
-| `--overlap-kv` | Decode | Pass the hidden row downstream before committing KV. The last stage waits for all previous commits. |
-| `--overlap-ple` | Prefill and Decode | Project the current n-gram concurrently with layer 0. Join before the gate. |
-| `--device-ple-history` | Prefill and Decode | Exchange the PLE tail's two dedicated FP16 history buffers before the next position. |
-| `--adjacent-rows` | Prefill and Decode | Borrow a DeltaNet output directly for both attention consumers on eligible same-core pairs. |
-| `--paired-rows` | Prefill and Decode | Use five workers per card. Place each pair after the input stage on one core, passing one row directly into the next DeltaNet or attention layer. |
-| `--delta-threads 2` or `4` | Decode | Split disjoint heads across the calling CPU thread and sleeping helpers. The default is one thread. |
+| `--ranged-hidden` | 两阶段 | 把当前 16 KiB 行写入已有 256 KiB DeltaNet 残差区 |
+| `--prepare-attention` | Decode | 隐藏行到达前上传当前旋转位置行和掩码 |
+| `--overlap-kv` | Decode | 先下传隐藏行再提交 KV，末段等此前全部提交完成 |
+| `--overlap-ple` | 两阶段 | 当前 n-gram 投影与第 0 层并发，在门控前汇合 |
+| `--device-ple-history` | 两阶段 | 下一位置前交换 PLE 尾图两个专用 FP16 历史缓冲区 |
+| `--adjacent-rows` | 两阶段 | 合格同核层对的两个注意力输入直接借用 DeltaNet 输出 |
+| `--paired-rows` | 两阶段 | 每卡 5 线程，输入阶段后每对层同核，一行直传下一 DeltaNet 或注意力层 |
+| `--delta-threads 2` 或 `4` | Decode | 调用 CPU 线程与平时休眠的辅助线程分头计算，默认 1 线程 |
 
-For `--trace-request`, the `decode_prepare` and `decode_commit` spans capture
-work outside the main row intervals. Sum the call counts across all three
-phases. Concurrent spans can overlap. With overlapped PLE, `helper_wait_ns`
-is the calling stage's wait for the auxiliary worker. Its concurrent work is
-excluded from the stage's graph and IO counters. Both PLE switches still
-reject four-layer diagnostics and `--compare-pipeline`. The four-layer replay has
-no eligible adjacent pair in its normal layout. Build the generator with
-its matching bridge for PLE exchange, CPU teams and output reservation.
+`--trace-request` 中 `decode_prepare`、`decode_commit` 记录主要行区间外的工作。
+三阶段调用数相加，时间可能重叠。重叠 PLE 时 `helper_wait_ns` 是调用阶段等辅助线程的时间，
+其并发工作不计入本阶段图与 IO 计数。两项 PLE 开关均拒绝四层诊断和 `--compare-pipeline`。
+四层回放常规布局无合格相邻层对。PLE 交换、CPU 线程组和输出预留须用配套桥构建生成器。
 
-The [paired placement](../experiments/qwen4-decode-investigation-results.md#borrowing-rows-across-layers)
-uses `--paired-rows` in place of `--adjacent-rows`. It enables 19 device
-links instead of four. Each of nine DeltaNet producers reserves space for a
-256 KiB residual binding while preserving the 16 KiB row shape. The first
-worker continues to process the PLE gate between its two layers.
+[配对放置](../experiments/qwen4-decode-investigation-results.md#跨层借用行)
+把 `--adjacent-rows` 换为 `--paired-rows`，设备直连从 4 条增至 19 条。
+9 个 DeltaNet 生产方各预留 256 KiB 残差绑定空间，行形状仍为 16 KiB。
+首线程仍在所管两层间执行 PLE 门控。
 
-For the full W8A16 pipeline with `--prefill-pipeline 1`, the optional
-`--workers-per-card` switch assigns consecutive groups of decoder layers
-to separate workers on each card. Two workers get five layers and four
-cores each. Four workers get 2, 3, 3 and 2 layers respectively, with two
-cores each. Five workers get two layers each. PLE stays on core 1 and
-layer 9 stays on core 4. The output head runs after the last prompt row
-has reached the final worker. All three splits keep the same layer-to-card
-assignment, graph set and precision.
+完整 W8A16 流水线用 `--prefill-pipeline 1` 时，可用 `--workers-per-card` 按卡切分连续层。
+2 线程各 5 层 4 核，4 线程分别 2、3、3、2 层各 2 核，5 线程各 2 层。
+PLE 固定核 1，第 9 层固定核 4，最后提示行到达末线程后运行输出头。
+三种划分的层到卡映射、图集与精度相同。
 
-The [placement module](../../../framework/models/qwen4/rk1828/placement.rs)
-maps each decoder layer to a core and splits the card's range into stages.
-The core grouping follows the worker count. For placement controls, use
-`--core-groups 2` with one worker, or `--core-groups 4` with two workers.
-The ordinary split layouts preserve the number of decoder layers per core.
-Only the two-group split also preserves the per-core count of each layer
-type. The optional paired layout changes layer counts per core.
+[放置模块](../../../framework/models/qwen4/rk1828/placement.rs)按线程数分核组，映射层到核，
+把卡上层段切为阶段。放置对照可用单线程 `--core-groups 2` 或双线程 `--core-groups 4`。
+普通划分保持每核解码层数，只有双组还保持每核各类层数量。配对布局会改变每核层数。
 
-Each worker owns its graph handles and state for their full lifetime. A
-per-card lock permits concurrent rows and prevents graph release during a
-sibling's row. Pipeline handoffs are outside the lock. The early PLE worker
-uses its own graph and never takes that lock. The first attempt
-with overlapping core sets failed during graph execution. The disjoint
-placement is specific to this 40-layer package with ten layers per card.
+线程全程拥有图句柄和状态。每卡锁允许多行并发，阻止其他线程处理行时释放图。
+流水交接在锁外，提前执行 PLE 的线程独占图且不取锁。首次核集重叠时图执行失败。
+互斥放置仅适用于本 40 层、每卡 10 层的包。
 
-The prepared W4A16 and W8A16 packages passed deployment SHA-256 verification on the
-board. Each assigns ten consecutive layers to a card. The W4A16 per-card weight
-files total 1.30, 1.26, 1.26 and 1.70 GB. The W8A16 totals are 2.33, 2.28, 2.29 and
-2.72 GB. These are compiled weight file sizes. Peak device allocation remains to
-be measured separately.
+板端两包通过 SHA-256 部署校验，各卡连续 10 层。W4A16 四卡编译权重文件合计分别为
+1.30、1.26、1.26、1.70 GB，W8A16 为 2.33、2.28、2.29、2.72 GB。设备分配峰值须另测。
 
-## Four-card dinner request
+## 四卡晚餐邀请请求
 
-Both four-card graph packages used the same dinner prompt and W6A16 vocabulary
-head. Each package generated 16 IDs twice with identical results after reset.
-W8A16 matched all 16 BF16 IDs. W4A16 matched the first 10 and diverged at the
-eleventh output ID, producing 1049 where the BF16 reference produced 26760.
-Both packages used single-token prefill and decode with FP32 DeltaNet updates
-on the host. Load and state reset are outside request timings.
+两包共用晚餐提示和 W6A16 词表头。Prefill、Decode 均逐 token，主机 FP32 更新 DeltaNet，
+加载和状态重置不计入请求。各两次重置后生成的 16 个 ID 相同。W8A16 全匹配 BF16，
+W4A16 前 10 个匹配，第 11 个为 1049，参考为 26760。
 
-| Precision | Input / output | Setup | TTFT | Output rate | Decode after first token | BF16 matching prefix |
+| 精度 | 输入/输出 | 准备 | TTFT | 输出速度 | 首 token 后 Decode | 匹配 BF16 前缀 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | W8A16 | 96 / 16 | 186.89 s | 72.12–73.21 s | 0.189–0.190 tok/s | 1.26–1.32 tok/s | 16 / 16 |
 | W4A16 | 96 / 16 | 148.47 s | 68.68–69.61 s | 0.199–0.201 tok/s | 1.37–1.40 tok/s | 10 / 16 |
 
-See `w8a16-dinner96-layer9-relocated.log`, `w4a16-dinner96-final-placement.log`
-and `dinner96-comparison.json` in
-`.cache/rk1828/qwen4-9b-four-card-packages-20261210-LghCU8/`.
+见 `.cache/rk1828/qwen4-9b-four-card-packages-20261210-LghCU8/` 下的
+`w8a16-dinner96-layer9-relocated.log`、`w4a16-dinner96-final-placement.log`
+和 `dinner96-comparison.json`。
 
-### W8A16 stage profile
+### W8A16 分阶段测量
 
-The same resident four-card package ran the 96-input, 16-output request with
-instrumentation off, on, and off. All three runs matched the reference IDs.
-Instrumented request wall time was 0.39% above the mean of the two controls.
-The breakdown accumulates synchronous application-stage timings in memory and
-excludes initialization and logging.
+同一四卡常驻包按关、开、关剖析运行 96/16 请求，3 次 ID 均匹配参考。
+开启后请求墙钟时间比两次对照均值高 0.39%。在内存累加应用同步阶段计时，排除初始化和日志。
 
-| Stage | Time to first token | Mean time per post-first token |
+| 阶段 | 首 token 前 | 其后每 token 均值 |
 | --- | ---: | ---: |
-| Explicit tensor copies and SDK synchronization | 36.61 s | 396.4 ms |
-| Synchronous graph calls and completion | 22.30 s | 237.7 ms |
-| Host FP32 DeltaNet update and precision conversions | 12.88 s | 151.4 ms |
-| Remaining host work | 0.21 s | 6.9 ms |
+| 显式张量复制与 SDK 同步 | 36.61 s | 396.4 ms |
+| 同步图调用及等待完成 | 22.30 s | 237.7 ms |
+| 主机 FP32 DeltaNet 更新及精度转换 | 12.88 s | 151.4 ms |
+| 其他主机工作 | 0.21 s | 6.9 ms |
 
-Each post-first token uses 94 graph calls. The 40 decoder residual/MoE graphs
-take 122.9 ms of the graph time. The vocabulary matrix projection takes 2.4 ms,
-with logit readback and greedy selection timed separately. Of the 27.2 MB of
-explicitly counted logical tensor payload per decode step, 23.4 MB is the fixed
-C128 past/present KV transferred by the ten attention layers. The logical byte
-count excludes PLE state feedback and device-side traffic. Synchronous SDK call
-time includes dispatch and waiting, so it cannot identify individual device operators.
+后续每 token 调图 94 次，其中 40 个解码残差/MoE 图共 122.9 ms，
+词表矩阵投影 2.4 ms，logits 回读及贪心选择另计。
+每步显式逻辑张量 27.2 MB 中，10 个注意力层固定 C128 历史与当前 KV 占 23.4 MB。
+不含 PLE 状态反馈和设备内部流量。同步 SDK 调用含派发和等待，无法拆出单个设备算子。
 
-The archived 96-input, 16-output Qwen3.5-0.8B controls decoded at 10.10 tok/s
-with six SpecFerry decoder graphs and 114.48 tok/s with the dedicated W8A16
-LLM Session. The profiling controls for Qwen4 decoded at 1.29–1.31 tok/s.
-Model size, state placement, graph granularity, and runtime all affect this comparison.
-See `.cache/rk1828/qwen4-profile-20261210-UyVjIB/summary.json` and the
-[Qwen3.5 controls](../performance/qwen.md#eight-core-llm-session-comparison).
+见 `.cache/rk1828/qwen4-profile-20261210-UyVjIB/summary.json`。
+[Qwen3.5-0.8B 对照](../performance/qwen.md#八核-llm-session-对照)
+的模型、放置及分图不同，不能证明 Qwen4 Session 有优势。
 
-### Incremental W8A16 attention KV synchronization
+### W8A16 注意力 KV 增量同步
 
-The `ranged` mode uses RKNN3 range synchronization with the original C128
-graphs. A one-time upload initializes each layer's historical K/V input buffers.
-Each ordinary step reads the two FP16 heads for the current token from each
-present tensor, packs one history stripe per tensor, and updates those two
-ranges on the card. At the last position the step produces its attention output
-without appending a history stripe. The `full` control retains its original
-whole-tensor transfers.
+`ranged` 在原 C128 图上用 RKNN3 范围同步。每层一次上传初始化历史 K/V 输入。
+普通步骤从当前 K、V 各读该 token 的两个 FP16 头，每张量打包一条历史数据并更新卡上两个范围。
+最后位置只产出注意力结果，不再追加历史。`full` 对照仍传整张量。
 
-The layouts differ. Each dense NCHW output holds two 512-byte rows in scratch
-slot 127 at byte offsets 65,024 and 130,560. The next NC1HWC2 input needs an
-8,192-byte stripe at `occupied * 8192`, with only the first two lanes of each
-16-lane group populated. The host repacks the new rows while history stays
-on the card. Complete all output reads before updating any input. A partial
-update requires reset before further execution.
+每份稠密 NCHW 输出的临时槽 127 含两个 512 字节行，字节偏移 65,024 和 130,560。
+下次 NC1HWC2 输入在 `occupied * 8192` 处需 8,192 字节，每组 16 通道只填前两个。
+主机重排新行，历史留卡。读完全部输出再更新任何输入，更新不完整时须重置后才能继续。
 
-Layer 3 ran on `0003:31:00.0`, starting all three graphs on core 0. The W8
-control and range mode matched bitwise on the two consecutive steps after a
-96-position prefix, including dense present K/V, packed next past K/V and mask.
-They also matched on the final legal C128 position and after resetting to an
-empty cache. All eight layer outputs matched the archived W8 result on each of
-five warmed replays per arm from an empty cache.
+第 3 层放在 `0003:31:00.0`，3 张图均从核 0 开始。W8 对照和范围模式在
+96 位置前缀后连续两步逐位一致，含稠密当前 K/V、打包后下一步历史 K/V 和掩码。
+C128 最后合法位置和清空缓存后也一致。各从空缓存热回放 5 次，每次 8 个层输出均匹配存档 W8。
 
-| Per layer step | Full | Ranged |
+| 每层每步 | 全量（full） | 增量（ranged） |
 | --- | ---: | ---: |
-| Complete layer, uninstrumented median across five eight-step passes per arm | 24.37–25.20 ms | 12.43–14.28 ms |
-| K and V read calls / requested bytes | 2 / 262,144 | 4 / 2,048 |
-| K and V write calls / requested bytes | 2 / 2,080,768 | 2 / 16,384 |
-| Mean measured KV read time | 2.75 ms | 1.92 ms |
-| Mean measured KV write time | 9.06 ms | 0.81 ms |
-| Median reset and initialization per pass, outside layer timing | 0.28 ms | 9.50–9.51 ms |
+| 整层未剖析中位数（各 5 轮，每轮 8 步） | 24.37–25.20 ms | 12.43–14.28 ms |
+| K、V 读调用次数与请求字节 | 2 / 262,144 | 4 / 2,048 |
+| K、V 写调用次数与请求字节 | 2 / 2,080,768 | 2 / 16,384 |
+| KV 平均读耗时 | 2.75 ms | 1.92 ms |
+| KV 平均写耗时 | 9.06 ms | 0.81 ms |
+| 每轮重置和初始化中位数（层计时外） | 0.28 ms | 9.50–9.51 ms |
 
-The transfer counts exclude the mask, initialization, snapshots and traffic
-inside the device. The instrumented medians differed from the mean of the two
-uninstrumented medians by +0.3% for full and +11.1% for ranged in this bracket.
-Use the uninstrumented runs for the layer speed comparison. The raw passes,
-output dumps and build identity are under `.cache/rk1828/qwen4-kv-oKo04H84/`.
+传输不含掩码、初始化、快照或设备内流量。剖析中位数较前后未剖析中位数的均值分别为
+full +0.3%、ranged +11.1%，层速度只比较未剖析结果。
+原始轮次、输出和构建标识在 `.cache/rk1828/qwen4-kv-oKo04H84/`。
 
-The four-card comparison used the same W8A16 package and 96-input, 16-output
-dinner request, with two reset requests per arm in full → ranged → full order.
-The ranged arm selected the new path for all ten full-attention layers. All
-six requests generated the same 16 IDs as the frozen BF16 reference.
+同一 W8A16 四卡包及 96/16 晚餐请求按 full → ranged → full，每组重置后跑 2 次。
+ranged 覆盖全部 10 个全注意力层。6 次请求的 16 个 ID 均匹配固定 BF16。
 
-| Request metric | Full (four requests) | Ranged (two requests) |
+| 请求指标 | 全量（4 次） | 增量（2 次） |
 | --- | ---: | ---: |
 | TTFT | 70.98–71.65 s | 62.95–64.37 s |
-| Generation wall time | 82.33–83.01 s | 72.85–74.77 s |
-| Actual output rate | 0.193–0.194 tok/s | 0.214–0.220 tok/s |
-| Decode after the first token | 1.26–1.33 tok/s | 1.44–1.52 tok/s |
-| Reset including KV initialization | 12.7–13.3 ms | 92.4–104.3 ms |
+| 生成墙钟时间 | 82.33–83.01 s | 72.85–74.77 s |
+| 实际输出速度 | 0.193–0.194 tok/s | 0.214–0.220 tok/s |
+| 首 token 后 Decode | 1.26–1.33 tok/s | 1.44–1.52 tok/s |
+| 重置（含 KV 初始化） | 12.7–13.3 ms | 92.4–104.3 ms |
 
-The median post-first-token rate increased by 12.5%, and median generation wall
-time including reset decreased by 10.9%. Setup took 184.9–185.6 s across the
-three arms and is outside the request timings. Select the validated W8 path
-with `--attention-kv ranged`; the CLI defaults to `full`. This acceptance
-covers the frozen dinner request and the layer replay cases above.
-See `.cache/rk1828/qwen4-kv-oKo04H84/summary.json` for individual results.
+生成器对比 `--attention-kv ranged` 和 `full`，首 token 后速度中位数增 12.5%，
+含重置的生成墙钟时间中位数降 10.9%。三组准备 184.9–185.6 s，不计入请求。
+仅适用于固定晚餐请求和上述分层回放。逐次见 `.cache/rk1828/qwen4-kv-oKo04H84/summary.json`。
 
-#### Replay layer 3
+#### 回放第 3 层
 
-After the [board build](#board-build), use a fresh directory for each replay.
-The first command restores a 96-position prefix. The chain command runs the
-full layer from an empty cache. Run the device commands separately and check
-each exit and release. Repeat with `mode=ranged` and the same `out`.
+`specferry_rk1828_attention` 在 `0003:31:00.0` 分别用 `--attention-kv full` 和
+`--attention-kv ranged`，各用独立输出目录。`--profile-kv` 仅作独立诊断。
 
-```bash
-cmake --build "$build_dir" --target specferry_rk1828_attention
-cache="$PWD/.cache/rk1828"
-layer="$cache/qwen4-9b-four-card-packages-20261210-LghCU8/w8a16/layer-03"
-prefix="$cache/qwen4-rust-attention-20261210-uQnDWA/fixture"
-ref="$cache/qwen4-9b-reference-20261210-UrfECI"
-fixture="$ref/attention-composition/board-inputs/chain-fixture"
-out=$(mktemp -d "$cache/qwen4-attention-replay-XXXXXXXX")
-probe="$build_dir/bin/specferry_rk1828_attention"
-card=0003:31:00.0
-mode=full
-"$probe" "$card" "$layer/core" "$prefix" 96 "$out/prefix-$mode" --attention-kv "$mode"
-"$probe" chain "$card" "$layer/pre" "$layer/core" "$layer/post" "$fixture" \
-  "$out/chain-$mode" --attention-kv "$mode"
-```
+| 输入（相对 `.cache/rk1828/`） | 用途 |
+| --- | --- |
+| `qwen4-9b-four-card-packages-20261210-LghCU8/w8a16/layer-03` | `pre`、`core`、`post` 图 |
+| `qwen4-rust-attention-20261210-uQnDWA/fixture` | `core` 配 96 位置前缀，逐字节对照全部输出 |
+| `qwen4-9b-reference-20261210-UrfECI/attention-composition/board-inputs/chain-fixture` | `chain` 从空 KV 运行 3 图，对照 `output.f16` 和整层耗时 |
 
-Use `diff -qr "$out/prefix-full" "$out/prefix-ranged"` and
-`cmp "$out/chain-full/output.f16" "$out/chain-ranged/output.f16"` for bitwise
-checks. The chain reports full-layer timings. Insert `--profile-kv` before
-`--attention-kv` only for a separate diagnostic run.
+### W8A16 的八行 DeltaNet Prefill
 
-### Eight-row DeltaNet prefill on W8A16
+第 0 层回放取固定 96 token 晚餐提示的前 17 个嵌入。每轮计时含前 16 行整层执行、
+FP32 递推、复制和同步。另用 1 行 M1 验证切回单 token。
+PCIe `0003:31:00.0` 核 0 预热 1 轮，实测 8 轮，M1 对照与原 Rust 运行器逐字节一致。
 
-The layer-0 replay used the first 17 token embeddings from the frozen 96-token
-dinner prompt. Each timed pass processed the first 16 rows through the complete
-layer, including graph execution, FP32 recurrence, copies and synchronization.
-One additional M1 row checked the handoff to single-token execution. The run
-used PCIe device `0003:31:00.0`, core 0, one warmup and eight measured passes.
-The M1 control agreed byte-for-byte with the original Rust runner.
-
-| Variant | Median per 16 input positions | Worst relative L2 across the 16 hidden rows |
+| 变体 | 16 个输入位置耗时中位数 | 16 个隐藏行中最大相对 L2 |
 | --- | ---: | ---: |
-| M1 control before and after | 258.46–263.60 ms | 0 |
-| M8 projection and M8 suffix | 68.39 ms | 5.408% |
-| M8 projection and M1 suffix | 186.87 ms | 5.408% |
-| M8 projection, separate M1 injection gate and M8 suffix | 116.51 ms | 0.073% |
-| M8 projection, separate M1 injection gate and M1 suffix | 203.97 ms | 0 |
+| 前后 M1 对照 | 258.46–263.60 ms | 0 |
+| M8 投影与 M8 后段 | 68.39 ms | 5.408% |
+| M8 投影与 M1 后段 | 186.87 ms | 5.408% |
+| M8 投影、独立 M1 注入门和 M8 后段 | 116.51 ms | 0.073% |
+| M8 投影、独立 M1 注入门和 M1 后段 | 203.97 ms | 0 |
 
-The original M8 projection returned the same recurrent projection bytes and
-FP32 states as M1, but its four residual injection scales differed. In
-particular it returned approximately 0.0001068 for several gates that saturated
-to zero in M1. Supplying the recorded M1 scales to the M8 suffix reduced the worst
-hidden-row error from 5.408% to 0.073%. A standalone M1 gate reproduced those scales
-on the board. With the original M1 suffix, the layer matched all hidden rows,
-convolution and recurrent states at positions 8 and 16, and the following M1 row
-bitwise. The remaining M8 suffix difference is outside the FP32 recurrence.
+原 M8 与 M1 的递归投影字节和 FP32 状态相同，4 个残差注入系数有异。
+若干在 M1 饱和至 0 的门值在 M8 约为 0.0001068。
+将记录的 M1 系数传给 M8 后段，最大隐藏行误差由 5.408% 降至 0.073%。
+板上独立 M1 门复现了这些系数。配原 M1 后段时，各隐藏行、第 8、16 位置卷积和递归状态
+及后续 M1 行均逐位一致。M8 后段残差位于 FP32 递推之外。
 
-The projection-only bank uses the last row of the table. Its M8 projections
-and M1 gates add approximately 261/228/261/228 MB of compiled weight files on
-the four cards.
-The generator schedules each block by layer. PLE, the ten full-attention layers
-and the FP32 DeltaNet update still visit positions in causal order. Absolute rotary
-positions and incremental attention KV are shared with M1. The final partial
-block and all decode steps enter the existing single-token path.
+仅扩展投影的图组采用末行组合。M8 投影和 M1 门给四卡增加约 261/228/261/228 MB 编译权重。
+每块按层调度，PLE、10 个全注意力层和 FP32 DeltaNet 更新仍按因果顺序处理位置。
+与 M1 共用绝对旋转位置和增量注意力 KV，末尾不足一块及全部 Decode 走原单 token 路径。
 
-Compile each DeltaNet layer on fpga03 from its pinned M1 `pre.onnx`:
+fpga03 上 `tools/deploy/export/rk1828/qwen4_delta_prefill.py` 逐层用固定 M1
+`pre.onnx` 导出至独立 `BANK/layer-NN`。各层 `pre` 和 `gate` 目录含 `model.rknn`、
+`model.weight` 及源文件和产物摘要。原生成器用 `--prefill-m8 BANK --attention-kv ranged`，
+两组使用相同已核验基础包。板端证据与转换清单见 `.cache/rk1828/qwen4-prefill-N5xJ0rig/`。
 
-```sh
-python tools/deploy/export/rk1828/qwen4_delta_prefill.py SOURCE/pre.onnx BANK/layer-00
-```
+两组均启用增量 KV 时，仅扩展投影虽在单层更快，四卡 96/16 的 TTFT 及 Decode 均变慢（见下表）。
+4 次均匹配 16 个 BF16 ID。107/16 请求含 13 个整块和 3 个尾 token。
+候选与新 M1 对照的 16 个 ID 全相同，末位均为 3172，BF16 为 2688。
 
-The bank stores `pre/model.rknn`, `pre/model.weight`, `gate/model.rknn`,
-`gate/model.weight` and source/artifact SHA-256 digests under each DeltaNet layer
-directory. Verify deployment digests at copy time and keep the original package
-for both comparison arms. Pass the bank before the attention option:
+单独后段图组用 `qwen4_delta_prefill.py SOURCE/post.onnx BANK/layer-00 --post` 构建，
+在投影选项后加 `--prefill-post-m8 BANK` 选用。全加载时四卡在投影和门之外再增
+1.58/1.38/1.58/1.38 GB 后段权重。30 个后段都放原核时，
+首卡第 0 层投影在 `MODEL_SETUP` 返回 `ACK_FAIL`。
+主机内核未报对应设备或存储故障，SDK 报错未指明具体资源限制。
 
-```sh
-specferry_rk1828_qwen4_generate PACKAGE.tsv INPUT_IDS.txt 16 2 \
-  --prefill-m8 BANK --attention-kv ranged
-```
+调整放置后加载 24 个 M8 后段，每卡 6 个。保留 M1 放置，按编译权重大小先将后段放各卡最轻 6 核，
+再放投影和门。后段图组可选 `placement.tsv`，每行以制表符分隔层号、投影/门核和后段核，
+短横线表示该层用 M1 后段。每卡新增编译权重约 1.41–1.44 GB。
+Prefill 仍运行 M1 注入图，Decode 和末尾短块走原 M1。
 
-The board evidence and converter manifests are in
-`.cache/rk1828/qwen4-prefill-N5xJ0rig/`.
-
-With incremental KV enabled for both arms, the four-card projection-only bank
-regressed despite its isolated layer win. Two 96/16 runs took 72.62–72.84 s
-to first token compared to 62.80–63.16 s for M1. Post-first decode ran at
-1.33–1.35 tok/s compared to 1.47–1.49 tok/s for M1. All four requests matched
-the 16 BF16 IDs. The 107/16 request processed 13 complete blocks and three tail
-tokens. The candidate and fresh M1 control produced identical 16 IDs. Both
-produced ID 3172 at the last position, where the BF16 reference produced 2688.
-
-The separate suffix bank is built with `qwen4_delta_prefill.py SOURCE/post.onnx
-BANK/layer-00 --post` and selected with `--prefill-post-m8 BANK` after the
-projection bank option. It adds 1.58/1.38/1.58/1.38 GB of suffix weights per card
-on top of the projection and gate files if all suffixes are loaded. Loading all
-30 suffixes on their original cores returned `ACK_FAIL` at `MODEL_SETUP` for
-the layer-0 projection on the first card. The host kernel log contained no
-corresponding device or storage fault. The SDK error does not identify the
-precise resource limit.
-
-A placement retry loaded 24 M8 suffixes, six on each card. The original M1
-graphs retained their placement. The additional graphs were distributed using
-compiled weight sizes, with the M8 suffixes assigned to the six lightest cores
-on each card before placing the projections and gates. The suffix bank's
-optional `placement.tsv` contains layer index, projection/gate core and suffix
-core in each tab-separated row. A dash selects the M1 suffix for that layer.
-This version holds approximately 1.41–1.44 GB of additional compiled weights
-per card. The M1 injection graph still runs during prefill. Decode and the final
-short block use the original M1 execution path.
-
-| Four-card 96-input, 16-output workload | M1 prefill | M8 projection and M1 suffix | M8 projection and 24 M8 suffixes |
+| 四卡 96/16 | M1 Prefill | M8 投影与 M1 后段 | M8 投影与 24 个 M8 后段 |
 | --- | ---: | ---: | ---: |
 | TTFT | 62.80–63.16 s | 72.62–72.84 s | 59.93–60.21 s |
-| Generation wall | 72.99–73.20 s | 83.86–83.93 s | 71.41–71.73 s |
-| Actual output rate | 0.219 tok/s | 0.191 tok/s | 0.223–0.224 tok/s |
-| Post-first decode rate | 1.47–1.49 tok/s | 1.33–1.35 tok/s | 1.30–1.31 tok/s |
-| Resident package setup | 185.87 s | 258.81 s | 311.08 s |
-| BF16 greedy IDs, each of two requests | 16/16 | 16/16 | 16/16 |
+| 生成墙钟时间 | 72.99–73.20 s | 83.86–83.93 s | 71.41–71.73 s |
+| 实际输出速度 | 0.219 tok/s | 0.191 tok/s | 0.223–0.224 tok/s |
+| 首 token 后 Decode | 1.47–1.49 tok/s | 1.33–1.35 tok/s | 1.30–1.31 tok/s |
+| 常驻包准备 | 185.87 s | 258.81 s | 311.08 s |
+| 两次请求各匹配 BF16 贪心 ID | 16/16 | 16/16 | 16/16 |
 
-The 24-suffix experiment reduced median TTFT by 4.6% and generation wall time
-by 2.1%. It also reduced median post-first decode rate by 12.0% and added 125 s
-of setup. The experiment retains the M1 default and exposes the blocked paths
-for reproducible comparisons. These data do not isolate the cause of the decode
-regression.
+24 后段方案 TTFT 中位数降 4.6%，生成墙钟时间降 2.1%，首 token 后 Decode 速度中位数也降 12.0%，
+准备多 125 s。尚未定位 Decode 变慢的原因，默认保留 M1，分块路径用于复现对比。
 
-After the two 96/16 requests, the same resident 24-suffix process reset and
-ran the 107/16 request. It processed 13 complete blocks and a three-token tail.
-TTFT was 66.93 s versus 71.42 s for the 107/16 M1 control. Generation wall was
-78.30 s versus 81.58 s, with 1.32 versus 1.48 tok/s after the first token.
-All 16 IDs matched the M1 control. Both 107/16 paths produced the same
-15-token BF16 prefix and the same final deviation described above.
-See `.cache/rk1828/qwen4-prefill-N5xJ0rig/summary.json` for all requests.
+两次 96/16 后，同一常驻进程重置并运行 107/16（13 整块加 3 个尾 token）。
+24 后段与 M1 对照的 TTFT 分别为 66.93/71.42 s，生成墙钟时间 78.30/81.58 s，
+首 token 后 1.32/1.48 tok/s。16 个 ID 相同，前 15 个匹配 BF16，末位偏差同上。
+各请求见 `.cache/rk1828/qwen4-prefill-N5xJ0rig/summary.json`。
 
-### Resident control and shared-shape prefill probes
+### 常驻对照与共享形状 Prefill 探测
 
-The M1 → M8 → M1 comparison held all existing model graphs and the 30 M8
-projections, 30 M1 gates and 24 M8 suffixes resident in one process. The only
-per-request switch was whether to run block prefill. The 96/16 requests used
-incremental KV and all matched the same 16 greedy IDs.
+M1 → M8 → M1 对照在同一进程常驻原图、30 张 M8 投影、30 张 M1 门和 24 张 M8 后段图。
+各次 96/16 请求只切换分块 Prefill，均用增量 KV，16 个贪心 ID 全匹配。
 
-| Prefill schedule, same resident graphs | TTFT | Generation wall | Post-first decode |
+| 同组常驻图的 Prefill 调度 | TTFT | 生成墙钟时间 | 首 token 后 Decode |
 | --- | ---: | ---: | ---: |
-| M1 before | 75.51 s | 87.39 s | 1.263 tok/s |
+| M1（前） | 75.51 s | 87.39 s | 1.263 tok/s |
 | M8 | 62.46 s | 74.50 s | 1.246 tok/s |
-| M1 after | 75.06 s | 86.93 s | 1.264 tok/s |
+| M1（后） | 75.06 s | 86.93 s | 1.264 tok/s |
 
-M8 shortened TTFT by about 17% within this resident configuration. The slower
-decode was already present in the resident M1 controls relative to the older
-M1-only package. This isolates the phase switch but leaves the cause of the
-cross-process resident-package difference open. Setup took 325.53 s.
+该配置准备 325.53 s，M8 缩短 TTFT 约 17%。常驻 M1 对照的 Decode 已比旧纯 M1 包慢。
+对照可分离阶段切换影响，跨进程常驻包差异的原因仍未知。
 
-The layer-0 M1/M8 dynamic-shape suffix compiled to one 196,905,472-byte weight
-file, nearly the size of the static M1 suffix alone. On RK1828 both shapes
-could be selected with the public shape API. With fresh input uploads, the
-M8 result differed from the static M8 by 0.0159% relative L2, while the M1
-result contained nonfinite values on every checked iteration. Reversing the
-compiler's declared shape order produced byte-identical model files. A fresh
-context executing only M1 still returned 545 nonfinite elements out of 8,192
-on all five calls. The static M1 control returned finite values. The
-shared-shape suffix remains diagnostic.
+第 0 层 M1/M8 动态形状后段共用一份 196,905,472 字节权重，接近静态 M1。
+RK1828 公开接口能选择两种形状。重新上传输入时 M8 相对静态 M8 的 L2 为 0.0159%，
+M1 每轮均含非有限值。对调编译形状声明顺序，模型文件逐字节相同。
+新上下文只跑 M1，5 次均有 545/8,192 个非有限值，静态 M1 对照全有限。共享形状后段仅供诊断。
 
-Replacing the M8 projection gate sigmoid with a sign-aware exponential
-lowering brought injection scale differences within one FP16 unit at a value
-of one on the layer-0 fixture (maximum absolute difference 0.00097656).
-Projection bytes and FP32 recurrent and convolution state still matched the
-M1 control. The larger residual/MoE hidden outlier persisted at 5.415%
-relative L2. This checks the two blocks and one M1 continuation on one layer.
+将 M8 投影门 sigmoid 按符号分支改写为指数运算后，第 0 层样例的注入系数差异
+不超过 1 处的一个 FP16 间隔（最大绝对差 0.00097656）。投影字节及 FP32 递归和卷积状态仍匹配 M1，
+残差/MoE 隐藏异常仍达相对 L2 5.415%。仅验证单层两块和一次 M1 续算。
 
-In a separate four-card diagnostic, both repetitions consumed the original
-M8 projection's eight gate rows directly, bypassing the per-token M1 gate
-calls. The same 30 projections, 30 M1 gates and 24 M8 suffixes remained resident.
-The 96/16 request reached its first token in 48.24–48.68 s, compared to 62.46 s
-with the original gate calls in the preceding resident experiment. All output
-IDs repeated between the two diagnostic requests, but only the first nine
-matched the accepted path. The tenth ID was 0 instead of 13. Keep the
-per-token gate in the checked block path. The candidate runner and per-request
-data are archived in `.cache/rk1828/qwen4-prefill-history-0eqPRB5c/`.
+另一次四卡诊断仍常驻 30 个投影、30 个 M1 门和 24 个 M8 后段，两次均直接取原 M8 投影的
+8 行门值，跳过逐 token M1 门。96/16 的 TTFT 为 48.24–48.68 s，前述原门常驻实验为 62.46 s。
+两次 ID 相同，但仅前 9 个匹配已验路径，第 10 个为 0，原为 13。已验分块路径保留逐 token 门。
+候选程序与逐请求数据见 `.cache/rk1828/qwen4-prefill-history-0eqPRB5c/`。
 
-### Retained history on four-card W8A16
+### 四卡 W8A16 历史复用
 
-The native generator can run a sequence of tokenized turns in one process.
-Each input line supplies the raw token IDs to append after the previous
-generated IDs. The caller supplies the chat delimiters for its template. Use
-`--conversation retain` to reuse the exact prefix, `replay` to clear the model
-and process the entire prompt again, or `compare` to run both sequences with
-the same resident graphs and reject different generated token IDs. Each
-sequence starts with a reset. An over-capacity request is rejected.
+原生生成器支持单进程多轮输入。每行提供接在上轮生成 ID 后的原始 token ID，
+调用方按模板提供对话分隔符。`--conversation retain` 精确复用前缀，`replay` 清空后重算全部提示，
+`compare` 在同一常驻图上各跑一次，两序列生成 ID 不同时拒绝。
+每个序列先重置，超容量请求拒绝。
 
-```sh
-specferry_rk1828_qwen4_generate PACKAGE.tsv CONVERSATION.ids 8 \
-  --conversation compare --attention-kv ranged
-```
+已提交位置保留注意力 KV、FP32 DeltaNet 状态、卷积历史、PLE 状态及输入 n-gram 历史。
+仍须在原绝对位置消费上轮最后一次预测。执行失败后无可续用前缀。
 
-The runner retains attention KV, FP32 DeltaNet state, convolution history,
-PLE state and the input n-gram history for committed token positions.
-It still consumes the previous turn's final prediction at its original
-absolute position. An unsuccessful execution leaves no resumable prefix.
+同一进程用 M1 Prefill 和增量 KV，重放与复用各跑一个序列，每轮生成相同的 8 个 ID。
+首轮 39 个 token，次轮 69 个，其中 46 个已提交，复用只处理 23 个位置（含上轮最后预测）。
+次轮 TTFT 由 46.09 降至 15.64 s，生成墙钟时间由 50.96 降至 20.25 s。
+限长输出用于逐 token 核验历史路径。原始输入和日志见 `.cache/rk1828/qwen4-prefill-history-0eqPRB5c/`。
 
-With the M1 prefill baseline and incremental KV, both arms generated the same
-eight IDs in each turn. The first prompt contained 39 tokens. The second
-contained 69, of which 46 were already committed. Reuse processed 23 positions,
-including the prior final prediction. Second-turn TTFT fell from 46.09 to
-15.64 s and generation wall time from 50.96 to 20.25 s. These are one replay
-and one reuse sequence in one process. The capped outputs serve as an exact
-token check for the history path. Raw input and logs are under
-`.cache/rk1828/qwen4-prefill-history-0eqPRB5c/`.
+## Rust 投影运行器
 
-## Rust projection runner
+可选[投影目标](#板端构建)参数为 `DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin`。
+模型目录含存档 FP16 门投影的 `model.rknn` 和 `model.weight`。
+输入为 16 行紧凑 FP16，宽 1024。预绑 `hidden` 输入与 `gate` 输出，预热收集全部 16 行，
+再计时收集 8 轮。只计同步图执行，排除主机缓冲复制和显式同步。RKNN3 图接口只提供单次同步运行调用。
 
-After the [board build](#board-build), build the optional projection target.
-
-```sh
-cmake --build build/rk1828-rust --target specferry_rk1828_projection
-build/rk1828-rust/bin/specferry_rk1828_projection DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin
-```
-
-For the C++ backend keep `libspecferry_rk1828_bridge.so` beside the executable. `MODEL_DIR` contains the
-archived FP16 gate projection's `model.rknn` and `model.weight`. The input fixture contains
-16 packed FP16 rows of width 1024. The runner prebinds the `hidden` input and `gate` output,
-warms up while collecting all 16 output rows, and then reports eight timed collections.
-Each timing includes synchronous graph execution and excludes host buffer copies and
-explicit synchronization. The RKNN3 graph API exposes a single synchronous run call.
-
-The compiled graph, weights and input fixture were rebuilt on fpga02 with hashes matching
-the original archive. On RK1828 `0001:11:00.0`, three Rust and three C++ processes each
-produced all 16 output rows bitwise identical to the archived hardware output. Each process
-timed 128 calls. The medians across 24 collection averages were 725.7 µs/call for Rust and
-721.6 µs/call for C++, with ranges of 683.4–909.9 and 674.2–790.3 µs/call respectively.
-These synchronous measurements do not isolate FFI overhead. The comparison used the
-archived C++ runner and the new Rust release binary. Evidence is in
-`.cache/rk1828/rust-projection-20261210-1iIiIn/`, with the original control under
-`.cache/rk1828/qwen3.5-0.8b/linear-bitwidth-z4XxDXDV/`.
+fpga02 重建图、权重和输入样例，哈希与原存档一致。RK1828 `0001:11:00.0` 上用
+Rust 发布版和存档 C++ 各跑 3 个进程，每个进程的 16 行输出均逐位匹配存档硬件结果。
+每进程计时 128 次调用，各 24 轮调用均值的中位数为 Rust 725.7、C++ 721.6 µs/次，
+范围分别为 683.4–909.9 和 674.2–790.3 µs/次。同步测量无法单独得出 FFI 开销。
+见 `.cache/rk1828/rust-projection-20261210-1iIiIn/`，
+原对照见 `.cache/rk1828/qwen3.5-0.8b/linear-bitwidth-z4XxDXDV/`。

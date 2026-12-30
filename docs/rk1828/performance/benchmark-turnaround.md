@@ -1,262 +1,160 @@
-# RK1828 benchmark turnaround
+# 缩短 RK1828 基准测试耗时
 
-> **摘要**　Gemma4-12B的11次Session请求中，初始化耗时约474s，占总用时的61%。另一次三请求实测中，复用加载后Gemma4-12B总用时从202.81s降至65.91s，Qwen4从529.42s降至196.08s。两组结果都包含加载与释放时间。
+> **摘要**　探索时先用一个已验证精度和一个能检验改动的请求，按实际任务选负载。
+> 12 月 26–27 日新增的 1,010 个请求中，964 个已合组。下一步重点是减少同一部署的重复加载。
 
-The goal is to decide quickly whether a change is worth pursuing while keeping
-the [whole-model acceptance matrix](../models/whole-model-coverage.md#workload-matrix)
-reproducible. Push 1 includes this policy, existing request controls, their tests
-and the baseline evidence. The five improvements below are follow-up work.
-Do not replace binaries or reinterpret measurements from a running queue.
+## 选择测试层级
 
-## Choose a test tier
+**推理改动依次做局部、扩大、整模验证。** 每级先选能改变判断的最小实验。可引用同条件的已有证据，
+说明已覆盖哪一级。只有局部证据时不宣称整模提速。修复正确性问题时，以消除异常为目标，不要求同时提速。
 
-Start at the smallest tier that answers the question. Escalate when the change
-affects more paths, when results disagree or when preparing a performance claim.
-The time targets are engineering goals on a ready board. Record any wait for
-the board, compilation and deployment separately. They never override a
-supervisor deadline or authorize a shorter safety check.
-
-| Tier | Question and target | Minimum useful evidence | Decision |
-|---|---|---|---|
-| 0 · Local check, 1–3 min | Does the mechanism work? | Host test or one layer with real inputs. Check output and state across steps. Time the changed operation with required synchronization. | Reject an incorrect path or one whose upper bound cannot cover its cost. Label replay results explicitly. |
-| 1 · One model, 5–10 min | Does a request benefit? | Affected model and precision, matched control and candidate, 64 inputs and up to 16 outputs. Substitute the smallest case that exercises the change. | Check token IDs, reset, TTFT, Decode and total latency. If a change only moves cost between phases, report both. |
-| 2 · Transfer, 15–30 min | Does the result generalize? | For shared changes, one dense and one mixture-of-experts (MoE) model with the relevant path. Test an irregular tail or a second full chunk as needed. | Require matching semantics, budgets and repeated evidence before widening coverage. For adapter-only changes cover the affected variants instead. |
-| 3 · Full regression, overnight | Can we publish the baseline? | Account for every required model, precision, feature, input and Session comparison. Include matched controls, quality checks and blocked or deferred cases. | Reconcile results before release. A finished process alone cannot establish coverage. |
-
-For example, 64 inputs cannot validate consecutive M128 blocks. Use 384/16
-for three complete blocks or 193/64 for the irregular tail. Use the actual
-affected boundary for a rollover bug. For a general change, Gemma4-E4B and
-Qwen4-9B-A3B are starting points only if both execute the changed path.
-Do not turn a held graph into a control. Use the existing
-[60-second Decode admission rule](../models/whole-model-coverage.md#decode-admission)
-for longer generation and distinguish time deferral from capacity or quality failure.
-
-Keep one board owner. Follow the [supervision rules](../deployment/inference-roadmap.md#before-any-future-board-work)
-at every tier. Formal measurements run alone and follow the
-[measurement contract](../deployment/inference-roadmap.md#measurement-contract).
-Repeat new formal cases at least three times warm and report median and range.
-Preserve diagnostics separately, including output differences and failed runs.
-
-## Measure where the time goes
-
-Measure time from submission to the first actionable result and to final
-release. Break down queue delay, compilation, staging, verification, process
-startup, model load, reset, Prefill, Decode, reporting and delayed release.
-Use elapsed wall time for overlapping work. Keep setup and reset outside
-generation and report both. Count loads, executed prompts, reused results,
-deferred cases and fresh controls. Preserve the requested and actual lengths.
-
-Use two comparisons. First run the same requests and repeats to measure
-execution savings. Then compare the time to reach the same coverage decision
-with incremental selection. Report skipped work separately. A useful bound
-for a group of K compatible runs is (K − 1) times measured setup and release
-cost, less extra reset and isolation checks. A long Decode does not disappear
-when a model stays resident.
-
-For two W8 C2048 requests with 384 and 513 inputs, setup accounted for
-**68%** of setup plus generation on [Qwen4-9B-A3B](context-scaling.md#revised-qwen4-placement-at-c2048)
-and **13%** on [Gemma4-E4B](context-scaling.md#long-m1-controls-and-native-session).
-These runs already shared one load per pair. The percentages exclude reset
-and release and do not predict speedup. Use Qwen4 for Rust isolation tests.
-For E4B, first eliminate unchanged long M1 cases from the development loop.
-
-## Five changes after Push 1
-
-Start the first two independently. Test batching on the existing runners while
-developing the resident runner. Keep parallel trials and replay optional until
-the serial controls are repeatable.
-
-### 1. Resident benchmark runner
-
-Load one verified deployment and placement per bounded process. Reuse graph
-bindings and fixed buffers. Reset key/value (KV) history, recurrent and
-convolution state, positions, sampling state, timers and counters between
-requests. Preserve capacity and workspace checks. Set a deadline for the
-whole process before launch. A new request cannot extend it.
-
-Compare independent A/B/A requests against fresh processes, using different
-lengths and stop reasons. Disable deduplication. Require identical IDs, stop
-reasons and state after reset, stable host and device memory across repeats
-and complete delayed release. Record cold starts separately. Fall back to
-fresh processes on an isolation discrepancy. Device faults stop the queue.
-
-#### First implementation after baseline publication
-
-Use [the bounded scheduler](../../specferry.md#schedule-bounded-rk1828-benchmarks) for the two validated profiles. Single A/B/A screens measured 202.81 to 65.91 seconds for Gemma4-12B W4A16 C2048 and 529.42 to 196.08 seconds for Qwen4-9B-A3B W6A16 C512. Both preserved output IDs and stop reasons after reset. These are turnaround measurements for the runner paths, including release. They do not establish internal state equality or a generation speedup.
-
-The native scheduler also accepts Qwen3.5-9B W4 and Gemma4-14B-A4B W6 at C512,
-and Gemma4-E4B W4 at C1024 with packed M128. On December 22 the supervised
-64/16, 384/6, 64/16 comparison after an isolated 64/6 seed retained all repeats.
-Both arms produced 12, 6 and 12 tokens with identical IDs and stopping reasons
-on each measured model. Excluding the seed, total time including release fell
-from 387.53 to 158.32 s for Qwen3.5-9B (2.45×) and from 619.51 to 234.00 s
-for E4B (2.65×). Setup alone fell from 281.79 to 93.99 s and from 388.77
-to 129.28 s respectively. The 14B profile was skipped before device access.
-
-Start with a finite list known before launch. The queue controller owns the
-card lease, budgets, independent fault monitor and result directory. A child
-owns one deployment and its buffers until its last scheduled request. Use
-the existing file interfaces before adding any persistent process protocol.
-This reuses loaded weights across requests. Sharing weights between M128
-and M1 graphs inside one deployment is a separate optimization.
-
-| Adapter | Existing entry point | First experiment |
+| 层级 | 测试 | 何时继续 |
 |---|---|---|
-| Gemma4-12B W4 Session | [Gemma CLI](../../../framework/cli/rk1828_gemma_session.cpp) accepts one prompt per line with a common cap. [Two-stage execution](../../../framework/devices/rk1828/session/session.cpp) initializes both stages once and clears both KV caches before each subsequent request. | Compare fresh and grouped 64/16, 513/16, 64/16 at C2048. Confirm callback counters, prompt lengths, suppression policy and both resets. |
-| Qwen4 Rust | [Independent prompts](../../../framework/models/qwen4/rk1828/requests.rs) and per-request caps. | Keep the C512 combined placement fixed. Run 64/16, 384/6, 64/16. Verify EOS, cap termination and the final EOS. Check the short answer against a fresh run with the same cap. |
-| Dense Rust | `--requests` and [shared planner](../../../framework/inference/requests.rs). The two families tested in G use this same adapter. | Keep the grouped C512 layout. Retain G as a cap-selection screen. Its final 64/6 prefix cannot replace a second 64/16 isolation check. |
-| Qwen3.5-0.8B Session | [Single-line selection](../../../framework/cli/rk1828_qwen_session.cpp) even with an input file containing many prompts. | Add an explicit independent mode only after the first Session control passes. Keep legacy line selection intact and measure setup separately. |
+| 局部 | 主机、单算子或单层，用真实输入核对输出、状态和同步 | 原问题可复现，候选通过检查，值得检验上下游影响 |
+| 扩大 | 接回邻层或完整分段，覆盖有历史的连续执行、相关块边界及追加，计入布局转换和交接 | 输出与有效状态符合要求，修法仍有效，或性能收益能覆盖新增成本 |
+| 整模 | 对原请求和独立样例做自然生成，核对实际路径、停止、重置和释放 | 同条件纯 SpecFerry 前后对照才计优化收益。复核回答、后续 Decode 及总耗时 |
 
-Group on the verified package, runner and libraries, card/core map, capacity,
-precision, execution and timing flags, effective generation policy and
-reset contract. Add the cap to the key if the adapter takes one maximum.
-Keep the original request ID, prompt IDs, requested cap, repeat index and
-control reference with each entry. Never pack a request before its shorter
-admission sample exists. Split before launch when the sum of the setup,
-reset, generation and release budgets would exceed the fixed deadline.
-Keep quality checks and measurements independent.
+**跨模型与发布是覆盖要求。** 涉及共用代码时，查实际调用者，另选一个适用模型验证，例如稠密与路由模型各一个。
+发布前列明模型、精度、功能、负载及对照，分列失败、复用、容量不足和未测项。复现已发布结果仍按
+[12 月发布定义](../models/whole-model-coverage.md#负载矩阵)。
+
+**精度**优先选已验证的 W6A16。名义权重位数比 8 位少 25%，实际节省取决于缩放系数、对齐、激活和部署。已有合格 W8A16 对照、W6 出错或需研究精度时用 W8A16。研究量化或腾出空间放另一张图时另测 W4A16。Qwen3.5-9B 旧 W6 M64/M128 存在[门控误差](../models/whole-model-coverage.md#qwen35-9b-投影精度)。新 W6 M128 合并门投影并修正注意力后已通过[状态对照](../models/whole-model-coverage.md#一次执行内把当前行与历史分开)，验收只适用于相应部署。实测例见[固定输出头的文件大小](qwen.md#fp16-解码器和词表对照)。W6 初筛不说明其质量与 W8 等同，也不改变部署默认值。
+
+**输入**先按用途选。评估改写、摘要、资料问答和长文时保留追问、修订和实际历史，见 [多轮方案](../../cli/workloads.md#主样本和留样)。下表三档只用于复查具体行为，按需选测，同一合格加载可合测。按实际 ID 计入模板，保留原生 EOS。排队预检保守要求 `history + input + cap ≤ compiled capacity`，末次预测不回填的边界探针单列。
+
+| 输入 / 输出上限 | 检查目标 | 替代条件 |
+|---|---|---|
+| 64 / 16 | 重置后回答是否与对照一致 | 短输入无法触及改动时直接用受影响长度 |
+| 384 / 16 | 连续 3 次 M128 的表现 | 尾段改动比较 384、385，窗口改动在容量足够时比较 512、513 |
+| 896 / 最多 64 | 7 次 M128 和首次转入 Decode 是否有收益 | 用双方均获准的上限。长回答改用允许的最大值，近容量检索用 C2048 的 1,920 / 16 |
+
+启动前检查 [Decode 准入条件](../models/whole-model-coverage.md#decode-准入)，必要时先跑短样本，省去中间逐档测试。长回答可验证前缀 ID，不能复现短请求的停止原因或耗时。记录实际长度、停止原因、TTFT、第二个 token 等待时间、首 token 后的 Decode 和总耗时。只测改动阈值及两侧，如 M128 测 127/128/129。单测耗时无需重复无关阈值或完整的 [20 个回答质量检查](../models/model-portfolio.md#短答对照)。
+
+**证据**从独占、稳定的板上每组一次预热后无跟踪观察开始，可沿用条件匹配的旧结果。标注单样本。重跑纯 Session 前核对[复用条件](#2-增量回归测试)。若输入或实现存疑，先查受影响项。波动、干扰、顺序或微小差距足以改变结论时，在隔离条件下复测。保留必需的重置、稳定性、关闭/开启/关闭跟踪及释放检查。正式收益须改变顺序多次预热采样，报告次数、中位数及范围，满足所选发布规程的最低重复次数。
+
+输出或状态不符时保留诊断耗时，先定位首次偏差再扩大该路径测试。确认安全释放后才可继续独立任务。混合后端不计性能与覆盖率。仅一个控制器占用板卡，所有层级遵守[测量约定](../deployment/inference-roadmap.md#测量规则)及[停止规则](../deployment/inference-roadmap.md#再次上板前)。
+
+## 分解耗时
+
+从提交起分别计至首个可据以决策的结果和最终释放。分列排队、编译、暂存、验证、进程启动、模型加载、重置、Prefill、Decode、报告和延迟释放。重叠工作按实际经过时间计。准备与重置在生成计时外单报。统计加载、已执行提示、复用结果、推迟项和新对照次数，保留请求长度与实际长度。
+
+先按相同请求和重复次数比较执行节省，再看增量选测达到相同覆盖结论所需时间，另报跳过的工作。K 次兼容运行合组的节省上限可按（K − 1）× 实测准备与释放耗时，再减额外重置及隔离检查估算。常驻模型仍要执行长 Decode。
+
+W8 C2048 输入 384 和 513 的两个请求已共用一次加载。准备占准备加生成耗时的比例，[Qwen4-9B-A3B](context-pilots.md#qwen4-在-c2048-的新部署) 为 **68%**，[Gemma4-E4B](context-pilots.md#长-m1-对照与原生-session) 为 **13%**。未计重置和释放，不能据此预测加速。Rust 隔离测试用 Qwen4。E4B 开发时先省去未变化的长 M1 用例。
+
+### 12 月 29 日分层验证耗时
+
+Qwen3.5-9B W4A16 C2048，纯 SpecFerry。从控制器启动到四卡 32 层回放核对完成，
+实测 1533.2 s。含节点检查、11 项实验及 2 项跳过，不含编译、后续自然生成和多轮问答。
+按控制器时间、文件时间与执行器计时分段，未计时部分按差额估算。
+
+| 项目 | 秒 | 计时范围 |
+|---|---:|---|
+| 离线核对 | 564.4 | 5 次释放通过至写出核对结论，含重组快照、比较和生成报告 |
+| 执行器准备 | 297.7 | 5 次流水初始化，含图加载，不是纯文件读取 |
+| 对照测量 | 213.0 | 88 次不存快照的 Prefill 及 36 次 FFN 短测 |
+| 退出后观察与检查 | 192.0 | 12 次从记录进程退出到释放通过，含 12 × 12 s 固定等待 |
+| 额外回放 | 123.1 | 44 次带快照的 Prefill 用 112.7 s，4 次跟踪用 10.4 s |
+| 其他 | 143.0 | 包含启动前检查、重置、追加、状态写出及关闭等，未逐段计时 |
+
+仅四卡回放一项，离线阶段就用 369.2 s。10 组比较共 1760 对张量、约 8 亿对元素，
+全部逐位一致。分析程序为 Debug 构建，按张量串行检查。尚未单测编译模式、CPU 和 IO
+各自影响。回放计时止于提示计算返回，随后状态保存及追加均在计时外。
+性能汇报要区分测试总历时、额外回放与单次推理耗时。
+
+44 个组合中，36 个来自三种深度 × 三条输入 × 四种选图，8 个来自两种深度 × 两条输入
+× 两种线程安排。每组先留一次逐层快照，再重置并做两次不存快照的计时。
+按组取后两次的平均再求和，带快照为 112.732 s，不带为 105.823 s，前者高 6.53%，
+43 组方向相同。执行次序固定，差值还可能含首次运行开销。均不含提示结束后的状态落盘和追加。
+有快照的回放用于查错，不能直接证明不存快照的两次执行也逐层相同。
+
+### 12 月 26–27 日加载统计
+
+103 个作业新增 1,010 个生成请求，其中 964 个分属 57 个多请求作业。按批次和作业各计一次准备，忽略逐请求重复值。将 `.cache/reports/portfolio-1226-2335/` 中 `measurements.csv`（来源 `new`）与 `health.csv` 已释放记录关联。16 个缺准备值的 Session 作业不计入耗时汇总。总用时为纳入作业的受监督时长之和。
+
+| 后端 | 有准备时间的作业 / 总数 | 准备（分） | 生成（分） | 总用时（分） |
+|---|---:|---:|---:|---:|
+| SpecFerry | 35 / 35 | 86.83 | 108.08 | 218.80 |
+| 纯 Session | 52 / 68 | 29.13 | 17.36 | 61.60 |
+| 合计 | 87 / 103 | 115.96 | 125.44 | 280.39 |
+
+该子集准备占 41.4%。后端间作业不同，表外监督、空闲和编译未计。Qwen3.5 的 6 个独立 SpecFerry 作业（`q08full`、`q08extra`、`q9full`）各输入 896，共 26.71 分钟，准备占 15.31 分钟。较长上限依赖先前短样本结果，尚未证实能省下这些时间。先查现有准入依据。无先导样本时，未来执行器只有在启动前固定完整预算和允许分支，才能在一次加载内作决定。
+
+## Push 1 后的五项改动
+
+下文分别标明合组实测、离线估算和小规模探测。
+
+### 1. 常驻基准测试执行器
+
+每个限时进程只加载一种已验证部署和布局，复用图绑定和固定缓冲区。请求间重置键值（KV）历史、递归和卷积状态、位置、采样状态、计时器及计数器。保留容量和工作区检查。启动前固定进程总期限，新请求不得延长。
+
+禁用去重，用长度和停止原因不同的独立 A/B/A 请求与新进程对照。要求重置后的 ID、停止原因和状态一致，重复时主机与设备内存稳定，延迟释放完整。冷启动另记。隔离有差异就改回独立进程。设备故障则停队列。
+
+#### 发布基线后的首版实现
+
+用[限时调度器](../../specferry.md#调度有限的-rk1828-请求组)，A/B/A 含释放总耗时在 Gemma4-12B W4A16 C2048 从 202.81 降至 65.91 s，在 Qwen4-9B-A3B W6A16 C512 从 529.42 降至 196.08 s。ID 和停止原因一致。此处只测测试周期，未证明内部状态相同或生成加速。
+
+原生调度器还支持 C512 的 Qwen3.5-9B W4、Gemma4-14B-A4B W6 和 C1024 的 Gemma4-E4B W4 打包 M128。12 月 22 日监督测试先单跑 64/6，再比较 64/16、384/6、64/16，保留全部重复。每个实测模型两组均生成 12、6、12 个 token，ID 和停止原因相同。剔除先导样本后，含释放总耗时和准备耗时如下。14B 配置在访问设备前跳过。
+
+| 模型 | 总耗时（s） | 倍率 | 准备（s） |
+|---|---:|---:|---:|
+| Qwen3.5-9B | 387.53 → 158.32 | 2.45× | 281.79 → 93.99 |
+| E4B | 619.51 → 234.00 | 2.65× | 388.77 → 129.28 |
+
+查 `specferry help profiles` 和实际运行配置。7 种配置中 5 种支持合组，Qwen4 混合和共享专家须独立运行。双卡 12B C2048 Session 绑定不覆盖三级 Session。`bench requests` 同步执行有限列表。后台监督器可启动限时分组。`manage queues --observe` 注册外部队列仅展示状态，注册和 `systemd-run` 都不决定哪些请求共用加载。M128 与 M1 图能否共享权重须另查。
+
+按已验证模型包、执行器和库、卡核映射、容量、精度、执行与计时参数、生效生成策略和重置约定分组。适配器只接受一个最大值时把上限纳入分组键。每项保留原请求 ID、提示 ID、请求上限、重复序号和对照引用。缺少准入所需短样本时不得提前合组。准备、重置、生成、释放预算之和若超固定期限，启动前拆组。质量检查与测量独立。
 
 ```text
-admit list -> load once -> [reset -> run -> capture result] x N -> close -> delayed release
-                              |                |
-                        isolate state     keep original index
+列表准入 → 加载一次 → [重置 → 运行 → 保存结果] × N → 关闭 → 延迟释放
+                       ↓              ↓
+                    隔离状态       保留原序号
 ```
 
-Validate the whole list before opening devices. Preallocate request records.
-Keep tracing and file writes outside generation. Record setup once, then
-reset, TTFT, generation wall, output IDs, stop and memory per request.
-For device-backed states use existing audit hooks outside timing. Do not
-claim state equality for opaque Session internals. Keep measurements
-provisional until the whole group releases. An error stops the child and
-preserves partial evidence. Mark unstarted entries pending. Do not let
-a retry bypass a hold, a deadline or the delayed release check.
+打开设备前验证全表，预分配请求记录。跟踪与文件写入放在生成计时外。准备只记一次，逐请求记录重置、TTFT、生成总耗时、输出 ID、停止原因和内存。设备状态用现有审计接口在计时外检查。Session 内部状态不可见，不能宣称一致。全组释放前测量均为暂定。出错即停子进程，保留部分证据，未启动项标为待处理。重试不得绕过暂停条件、期限或延迟释放检查。
 
-#### Measured cost and saving estimate
+#### 实测开销与节省估算
 
-The December 20 queue (`queue-1220-1255`, 46 released jobs, 233 requests)
-spanned 11,171 s from the first selected start through the last release.
-Model setup consumed 4,235 s, time to first token 5,137 s, post-first Decode
-476 s, resets 41 s and exit-to-release checks 736 s. The remaining 547 s
-include process overhead and gaps. These are rounded observations.
-TTFT includes first-token work. Session and SpecFerry ran different mixes.
+12 月 20 日队列（`queue-1220-1255`，46 个已释放作业，233 个请求）从首个选定作业启动至末次释放共 11,171 s。模型准备 4,235 s、TTFT 5,137 s（含首 token 处理）、首 token 后 Decode 476 s、重置 41 s、退出至释放检查 736 s，其余 547 s 含进程开销和间隙。以上实测均取整。Session 和 SpecFerry 的负载组合不同。
 
-The December 21 G controller ran eleven 12B W4 C2048 Session requests in
-781 s from the first launch through the final recorded result, excluding
-staging. Generation took 67.09 s and Session setup 473.56 s. The remaining
-240.35 s include supervision, release and host work. Preserve the six-token
-seed. Group the six cap-16 requests, then the two cap-64 requests. Keep the
-128 and 1024 caps separate. Respect the admission dependencies in this order.
+12 月 21 日控制器用 781 s 执行 11 个 12B W4 C2048 Session 请求，不含暂存。生成 67.09 s、准备 473.56 s、其他 240.35 s。保留先导样本并按上限分组需加载 5 次。若各组首次加载有代表性，预计准备可省 258.71 s。实际重置与释放成本须同条件测试。
 
-If the first setup cost at each cap stays unchanged, five loads replace
-eleven and remove **258.71 s** of measured setup. With all other costs held
-fixed the estimate is **522 s instead of 781 s (1.50×)**. Additional resets
-consume part of this saving. Avoiding six releases may save more. Measure
-both effects on the same eleven requests after the isolation test, and
-report changes in NPU generation latency separately. Do not remove release
-checks from any process that still opens devices.
+Rust 请求规划器离线回放为组内各原作业预留完整时限。组上限 900 s 时需加载 6 次（估计 565.52 s，1.38×），1800 s 时恢复 5 次加载（522.29 s，1.50×）。均保留准入顺序和请求序号。模拟上限不改变设备期限或释放要求。
 
-An offline replay with the Rust request planner reserved each original
-job's full time limit within a group. A 900 s group ceiling required six
-loads (565.52 s estimated, 1.38×). At 1800 s it recovered the five-load
-plan (522.29 s, 1.50×). Both preserved admission order and request indices.
-These simulated ceilings change no device deadline or release requirement.
+### 2. 增量回归测试
 
-### 2. Incremental regression
+12 月 21 日离线原型针对 E4B W8 部署改动选 7 例、Qwen4 适配器选 21 例、未知改动选 150 例。仅覆盖当时源码树。源码移动后须重建依赖映射，不能凭这些计数省去设备验证。
 
-The December 21 offline prototype selected seven cases for an E4B W8
-deployment change, 21 for the Qwen4 adapter and 150 for an unknown change.
-The selection covered the earlier tree. Rebuild the dependency map after
-source moves. These counts grant no permission to skip device qualification.
+调度前将改动组件映射到受影响用例。模型适配器改动覆盖该系列及受影响精度，共享图绑定或生成改动覆盖全部调用者，仅报告改动可重算归档原始数据。依赖信息缺失须重测对照。
 
-Map changed components to affected cases before scheduling. A model adapter
-change covers that family and its affected precisions. A shared graph binding
-or generation change covers every caller. A reporting-only edit can reprocess
-archived raw data. Missing dependencies require a fresh control.
+仅当已验证模型包、权重、输出头、KV、执行器、相关库、设备部署、容量、调度、状态、输入 ID、生成策略、实际生效上限、计时边界和要求的重复次数均匹配时，才可复用测量。保留来源并说明理由，比较前核对实际输出数与停止行为。仅改 SpecFerry 实现不使未变的纯 Session 结果失效。不得将启动资格、失败运行、诊断回放或其他精度作为通过依据复用。共享依赖变化须查受影响调用者。
 
-Reuse evidence only when the verified deployment, relevant runner and library
-versions, device configuration, placement, schedule, input IDs, effective cap,
-policy, timing mode and repeat requirements match. Use existing deployment
-records and record the source result and reason for reuse. Never reuse a boot
-qualification, failed run, diagnostic replay or a different precision as a pass.
-Validate the selection against a known full run and inject one change to each
-key. Every affected case must be selected, including indirect shared callers.
+### 3. 合组兼容请求并去除完全重复项
 
-### 3. Group compatible requests and remove exact duplicates
+Rust [请求规划器](../../../framework/inference/requests.rs)已支持逐请求上限和可选去重。扩大使用前，各适配器须与独立进程对照验证。只合组部署、执行模式和策略相同的独立请求，每次只运行一个自回归请求。
 
-The Rust [request planner](../../../framework/inference/requests.rs)
-already supports per-request limits and opt-in duplicate screening. Qualify
-each adapter against separate processes before expanding use. Group only
-independent requests with the same deployment, execution mode and policy.
-Keep one autoregressive request active at a time.
+C2048 输入 896、1025、1920 在获准后用位置参数上限 128，末尾加 `--request-caps 128,16,16`。总预算不安全就拆组。对照单跑结果检查 ID、停止原因和原序号。调度器仅对可选行用 `screen`。独立原生执行器只在初筛批中对 ID 和上限都相同的项用 `--skip-duplicates`。保留必需的重复、A/B/A、保留历史的测试和顺序敏感对照。跳过行引用首次出现项，不增加计时样本。
 
-For 896, 1025 and 1920 inputs at C2048, use a positional limit of 128 and
-trailing `--request-caps 128,16,16` when admitted. Split the group if its
-combined budget is unsafe. Compare IDs, stop reasons and original indices
-against standalone runs. In the scheduler use `screen` for optional rows only.
-In standalone native runners use `--skip-duplicates` only for identical ID and cap
-pairs in a screening batch. Preserve required repeats, A/B/A, retained history
-and order-sensitive controls. A skipped row references its first occurrence
-and contributes no new timing sample.
+### 4. 并行单卡初筛
 
-### 4. Parallel single-card screening
+只考虑能分别放在不同卡上的独立作业。一个控制器统一管理租约、主机内存和期限。冷初始化串行完成。依次测独占 A、并发 A+B、再独占 A，并让 B 与自身独占结果比较。检查输出、主机压力、传输竞争、热漂移和延迟释放。设备故障时两者都停。干扰超过对照实测波动就改回串行初筛。
 
-Only consider independent jobs that fit on disjoint cards. One controller
-owns all leases, host memory and deadlines. Complete cold initialization
-serially. Compare isolated A, concurrent A+B and isolated A again, checking B
-against its own isolated run. Check output, host pressure, transfer contention,
-thermal drift and delayed release. Stop both on a device fault. If interference
-exceeds the measured variation of the controls, return to serial screening.
+投影探测程序的 `--moe-pair` 模式以同一组 16 行 W8A16 参考值检查两张不同的预热卡。两张图均常驻，8 轮各测 A、B、A+B、A、B。每卡变化与自身独占波动比较。重叠指主机同步调用区间，不能据此认定内部内核并发。结果仅适用于该图和该卡对。
 
-The projection probe's `--moe-pair` mode checks two distinct, warmed cards
-against the same 16 W8A16 reference rows. Each of eight rounds measures A,
-B, A+B, A, B with both graphs resident. Compare each card's change against
-its isolated variation. Overlap measures synchronous host call intervals,
-not internal kernel concurrency. A result applies only to this graph and pair.
+12 月 22 日，Qwen4-9B-A3B 第 0 层 MoE，W8A16，卡 0 和 1。每批 16 行均与参考逐位一致。卡 0 独占和并发批耗时中位数为 42.41、42.86 ms，卡 1 为 43.46、42.75 ms。8 轮内变化的中位数分别为 +2.06% 和 −1.52%，幅度均小于两次独占对照的绝对变化中位数（4.51% 和 5.17%）。延迟释放通过。尚不足以证明两模式等效或支持并发整模测量。
 
-December 22, Qwen4-9B-A3B layer 0 MoE, W8A16, cards 0 and 1. Each batch of
-16 rows matched its reference bitwise. Median isolated and simultaneous
-batch times were 42.41 and 42.86 ms on card 0, 43.46 and 42.75 ms on card 1.
-Taking the median of the eight within-round changes gave +2.06% and −1.52%.
-Both were smaller than the respective median absolute changes between the
-two isolated controls (4.51% and 5.17%). Delayed release passed. This does not
-establish equivalence or justify concurrent whole-model measurements.
+正式测试保持独占。四卡生成占整板。安全时可并行远程编译与离线分析。模型包传输及竞争主机资源的工作须避开计时运行。
 
-Keep formal runs exclusive. Four-card generation occupies the entire board.
-Overlap remote compilation and offline analysis where safe. Keep package
-transfers and competing host work outside timed runs.
+### 5. 恢复状态用于 Decode 诊断
 
-### 5. Restore state for Decode diagnostics
+从[现有 Qwen4 回放](../../../framework/models/qwen4/rk1828/mod.rs)开始。捕获一个已验证的 Prefill 边界，含位置、有效 KV、递归与卷积状态及首次预测。记录布局、精度、部署、提示 ID 和下一个待消费 token。拒绝不兼容快照，禁止恢复其他进程的设备指针。
 
-Start with the [existing Qwen4 replay](../../../framework/models/qwen4/rk1828/mod.rs).
-Capture a single verified Prefill boundary, including positions, valid KV,
-recurrent and convolution state and the first prediction. Record layout,
-precision, placement, prompt IDs and which token is consumed next. Reject
-incompatible snapshots. Never restore device pointers from another process.
+在边界和后续若干相同步骤对比恢复与重新 Prefill，要求状态和预测一致。测量捕获、存储、恢复与同步耗时。K 次试验只在捕获加 K 次恢复比省去的 Prefill 更快时继续。生成快照的代码或状态布局变化后快照失效。保留新的端到端对照。回放不能证明 TTFT、自然生成速度或回答质量。
 
-Compare restoration with a fresh Prefill at the boundary and over several
-identical continuation steps. Require matching state and predictions. Measure
-capture, storage, restore and synchronization costs. For K trials proceed only
-if capture plus K restorations costs less than the Prefills saved. Invalidate
-on a change to the producer or state layout. Keep a fresh end-to-end control.
-Replay cannot establish TTFT, natural generation speed or answer quality.
+Qwen4 诊断用 `--replay-decode IDS --verify-restore`，单个串行 M1 W8A16 C128 请求，强制输入 2 至 4 个 token。边界只限同一进程和模型。比较两次重新 Prefill，在每个续推长度逐位核对预测、PLE、递归、卷积和有效 KV。PLE 输出执行一步后才可读。主机内存按 3 份状态预算。诊断不计入常规计时。
 
-The Qwen4 diagnostic uses `--replay-decode IDS --verify-restore` with a single
-serial M1 W8A16 C128 request and two to four forced inputs. The boundary
-cannot leave the process or change models. Compare two fresh Prefills and
-check predictions, PLE, recurrent, convolution and valid KV bits at every
-continuation length. PLE output is readable only after a step. Budget three
-copies of the state in host memory. Keep this diagnostic outside normal timing.
+12 月 22 日输入 96 个 token，强制推进 1 步、2 步后预测和状态均逐位一致。重新 Prefill 耗时 50.101 s，捕获 69,595,136 字节耗时 59.7 ms，两次恢复耗时 184.1 和 183.6 ms。仅适用于同一进程内重复前缀。
 
-On December 22 the 96-token test matched predictions and state bits through
-one and two forced steps. A fresh Prefill took 50.101 s, capture of 69,595,136
-bytes took 59.7 ms and the two restores took 184.1 and 183.6 ms. These costs
-apply to a repeated prefix inside one process.
+## 评审
 
-## Review
-
-Keep only changes that reduce measured turnaround without losing required
-coverage or isolation. Use the validated wide Prefill path where applicable,
-retaining matched M1 controls. Publish the before/after workload, elapsed time,
-load count, reuse count, memory peaks, correctness and remaining bottleneck.
-Revisit llm.npu graph selection when matched runs show graph execution or
-residency dominates after accounting for repeated setup and redundant cases.
+只保留实测能缩短测试周期且不损失必要覆盖与隔离的改动。条件允许时用已验证的宽 Prefill 路径，保留同条件 M1 对照。公布改动前后负载、耗时、加载次数、复用次数、内存峰值、正确性和剩余瓶颈。扣除重复准备和冗余用例后，若同条件测试显示图执行或常驻占主导，再评估 llm.npu 的选图方法。

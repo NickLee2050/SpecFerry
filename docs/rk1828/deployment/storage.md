@@ -1,30 +1,18 @@
-# RK3588 storage and archival
+# RK3588 存储与归档
 
-> **摘要**　先按实际文件系统核算空间，区分可丢弃的编译中间文件、需要保留的实验记录和原始权重。清理时保留设备故障记录和可复现依据。
+按[空间与保留规则](../../../AGENTS.md#离线编译与存储)，每轮用 `df -h . /tmp`
+核实挂载和余量，另查暂存及输出路径。主目录迁移后仓库在 SSD，`/tmp` 在根文件系统。
+同一文件系统只计一次。板上若同盘暂存 1 GiB、解压 2 GiB，含 4 GiB 预留至少需
+7 GiB 空闲，日志和构建产物另计。
 
-Follow the [space and retention rules](../../../AGENTS.md#rk3588-disk-space).
-Run `df -h . /tmp` and check any other staging and output paths.
-After the home migration the checkout is on SSD and `/tmp` is on the
-root filesystem. Verify mounts each round. Budget each filesystem once.
-For example, staging 1 GiB and extracting 2 GiB on one board filesystem
-requires at least 7 GiB free including the reserve, plus room for logs
-and build products.
+[离线编译](inference-roadmap.md#在-fpga03-离线编译)按本机选机规则执行。
+主机和灾备机均把权重存入 `~/models/SpecFerry/sources/`，断点续传文件存入
+`~/models/SpecFerry/ranged/`，就地保留下载日志和完成记录。`/tmp` 仅放可丢弃文件。
+前两次恢复下载见 [Gemma 记录](../models/deployment-history.md#更大的-gemma-模型)。
 
-Follow the local host policy for [offline compilation](inference-roadmap.md#offline-compilation-on-fpga03).
-On the primary and recovery hosts use `~/models/SpecFerry/sources/` for checkpoints and
-`~/models/SpecFerry/ranged/` for resumable transfers. Keep download logs
-and completion records alongside them. Treat `/tmp` as disposable on both.
-The [Gemma recovery notes](../models/model-portfolio.md#larger-gemma-checkpoints)
-describe the first two restored downloads.
+计划、私有交接和旧指令分存于 `.cache/work/` 下。每次运行独立存放可清理的 `scratch/`
+和受保护的 `evidence/`，保留故障台账和停机标记。缓存名不构成删除授权。
+归档本地计划前发布可复用结论，重新检出无法恢复被忽略的文件。
 
-Keep active plans, private handoffs and retired instructions in separate
-subdirectories of `.cache/work/`. A run owns its disposable `scratch/` and
-protected `evidence/`. Keep the recovery ledger and holds in place. A cache
-directory name never authorizes deletion. Publish reusable conclusions
-before archiving a local plan. A fresh checkout cannot recover ignored files.
-
-For approved archives use a mounted external SSD or an agreed persistent
-directory on the development host. Verify the mount and capacity, copy
-without overwriting, check integrity once and record the restore path.
-Temporary directories are unsuitable for archival. Removing protected
-originals requires separate approval.
+获准归档后，核实外接 SSD 挂载或开发机约定的持久目录及容量，复制时不覆盖，
+校验一次完整性并记录恢复路径。不得归档到临时目录，删除受保护原件须另获批准。

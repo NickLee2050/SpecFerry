@@ -1,128 +1,69 @@
-# Qwen4-9B-A3B on RK1828, performance history
+# Qwen4-9B-A3B 在 RK1828 上的性能演进
 
-> **摘要**　同样写作M1的实现也可能使用不同的流水、层间交接和图划分。这里按时间顺序比较端到端结果，区分每次图调用的行数与不同层之间的并行度。
+> **摘要**　M1 只限定每次调用图处理一行。即使都用 M1，并行层数、图数和主机传输也可能不同。下文按时间比较端到端结果。
 
-**M1 describes the number of rows processed by one graph call.** It says
-nothing about how many layers run concurrently on different prompt rows,
-how many graphs implement a layer, or which tensors go back to the host.
-The first and current M1 systems have different answers to all three questions.
+本文汇总 2026 年 12 月 10–16 日（板端时间）的 SpecFerry 实验。后续部署见[跨模型结果](context-scaling.md#跨模型-prefill)，新测试见[测试指南](benchmark-turnaround.md#选择测试层级)，优先级见[当前计划](../../../TODO.md#rk1828当前计划)。
 
-Four RK1828 cards on RK3588, single greedy request, W8A16 decoder, W6A16
-vocabulary head unless marked. C is the compiled context capacity. All
-dated entries are December 2026, board local time. Follow the linked studies
-for reset, preparation, ranges, graph placement and checks. Time to first
-token (TTFT) includes the first selection. Wall covers the request through
-prediction 16. Both exclude loading and reset. Rates in tok/s are 16 / wall
-and 15 / (wall − TTFT), measured per request before aggregation. The table
-preserves the source summaries, including ranges, medians and pilot means.
-Compare variants within their own study for causal claims.
+上板前查阅[监督与暂停条件](../deployment/inference-roadmap.md#再次上板前)。归档参数记录当时配置，支持的操作请用 [CLI](../../cli/workflows.md)。优化收益须用条件相同的纯 SpecFerry 请求比较。纯 Session 供外部参照。两者混用的请求仅供诊断，即使混用发生在计时外。详见[测量约定](../deployment/inference-roadmap.md#测量规则)。
 
-## The first 96 inputs and 16 predictions at C128
+默认 RK3588 配四张 RK1828，单请求贪心生成，W8A16 解码器、W6A16 词表头。C 表示编译的上下文容量。首 token 耗时（TTFT）含首次选词，总耗时计至第 16 次预测，均不含加载和重置。逐请求计算输出速率 16 / 总耗时、首 token 后的 Decode 速率 15 /（总耗时 − TTFT），单位 tok/s，再按原研究汇总为范围、中位数或试验均值。重置、准备、范围、图部署和检查见各链接。因果判断限同项研究内的方案。
 
-| Date | Change or competing design | TTFT s | Wall s | Output | Decode |
+## C128 首轮测试，输入 96、预测 16 个 token
+
+| 12 月 | 改动或对照 | TTFT（s） | 总耗时（s） | 输出 | Decode |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Dec 10 | [Serial, full KV copies](../deployment/qwen4.md#four-card-dinner-request) | 72.12–73.21 | 84.03–84.59 | 0.189–0.190 | 1.26–1.32 |
-| Dec 11 | [Synchronize only new KV](../deployment/qwen4.md#incremental-w8a16-attention-kv-synchronization) | 62.95–64.37 | 72.85–74.77 | 0.214–0.220 | 1.44–1.52 |
-| Dec 11 | [M8 projection, M1 suffix](../deployment/qwen4.md#eight-row-deltanet-prefill-on-w8a16) | 72.62–72.84 | 83.86–83.93 | 0.191 | 1.33–1.35 |
-| Dec 11 | M8 projection and 24 M8 suffixes | 59.93–60.21 | 71.41–71.73 | 0.223–0.224 | 1.30–1.31 |
-| Dec 12 | [Serial M1, RK3588 CPUs 4–7](../experiments/qwen4-pipeline-results.md#original-scheduling-comparison) | 49.57 | 57.41 | 0.279 | 1.905 |
-| Dec 12 | Four stages, eight M1 rows per handoff | 16.35 | 24.32 | 0.658 | 1.898 |
-| Dec 12 | Four stages, one row per handoff | 13.59 | 21.64 | 0.739 | 1.865 |
-| Dec 12 | [Keep compatible rows on device, four stages](../experiments/qwen4-pipeline-results.md#main-result) | 11.69 | 18.47 | 0.866 | 2.216 |
-| Dec 12 | Eight stages | 7.97 | 14.94 | 1.071 | 2.158 |
-| Dec 12 | Sixteen stages | 6.09 | 13.05 | 1.226 | 2.161 |
-| Dec 12 | Twenty stages, five per card | 5.74 | 12.68 | 1.262 | 2.163 |
-| Dec 12–13 | [W4A16 branch, sixteen stages](../experiments/qwen4-decode-results.md#decision) | 5.946 | 12.239 | 1.307 | 2.377 |
-| Dec 13 | [Twenty stages, early per-layer embedding on RK1828](../experiments/qwen4-decode-followup-results.md#moving-the-per-layer-embedding-projection) | 5.609 | 12.410 | 1.289 | 2.214 |
-| Dec 13 | Same projection on RK3588 NPU | 5.480 | 12.264 | 1.305 | 2.205 |
-| Dec 13 | [Ranged hidden writes, early attention inputs, deferred KV, early embedding on RK1828](../experiments/qwen4-decode-followup-results.md#repeated-transfers-and-computation) | 5.314 | 11.288 | 1.417 | 2.511 |
-| Dec 13 | Exchange embedding history buffers and borrow four adjacent rows | 5.172 | 11.038 | 1.449 | 2.557 |
-| Dec 13 | Four CPU threads for the FP32 recurrent update, matched control for next row | 5.166 | 10.738 | 1.490 | 2.692 |
-| Dec 13 | [Co-locate and forward 19 adjacent pairs](../experiments/qwen4-decode-investigation-results.md#four-card-acceptance) | 4.725 | 10.037 | 1.594 | 2.828 |
+| 10 | [串行，复制全部 KV](../deployment/qwen4.md#四卡晚餐邀请请求) | 72.12–73.21 | 84.03–84.59 | 0.189–0.190 | 1.26–1.32 |
+| 11 | [仅同步新增 KV](../deployment/qwen4.md#w8a16-注意力-kv-增量同步) | 62.95–64.37 | 72.85–74.77 | 0.214–0.220 | 1.44–1.52 |
+| 11 | [M8 投影，M1 后段](../deployment/qwen4.md#w8a16-的八行-deltanet-prefill) | 72.62–72.84 | 83.86–83.93 | 0.191 | 1.33–1.35 |
+| 11 | M8 投影和 24 个 M8 后段 | 59.93–60.21 | 71.41–71.73 | 0.223–0.224 | 1.30–1.31 |
+| 12 | [串行 M1，RK3588 CPU 4–7](../experiments/qwen4-pipeline-results.md#原调度对照) | 49.57 | 57.41 | 0.279 | 1.905 |
+| 12 | 4 级，每次交接 8 行 M1 | 16.35 | 24.32 | 0.658 | 1.898 |
+| 12 | 4 级，逐行交接 | 13.59 | 21.64 | 0.739 | 1.865 |
+| 12 | [4 级，兼容行保留在设备](../experiments/qwen4-pipeline-results.md#主要结果) | 11.69 | 18.47 | 0.866 | 2.216 |
+| 12 | 8 级 | 7.97 | 14.94 | 1.071 | 2.158 |
+| 12 | 16 级 | 6.09 | 13.05 | 1.226 | 2.161 |
+| 12 | 20 级，每卡 5 级 | 5.74 | 12.68 | 1.262 | 2.163 |
+| 12–13 | [W4A16 分支，16 级](../experiments/qwen4-decode-results.md#结论) | 5.946 | 12.239 | 1.307 | 2.377 |
+| 13 | [20 级，在 RK1828 提前计算逐层嵌入](../experiments/qwen4-decode-followup-results.md#移动逐层嵌入投影) | 5.609 | 12.410 | 1.289 | 2.214 |
+| 13 | 同一投影改用 RK3588 NPU | 5.480 | 12.264 | 1.305 | 2.205 |
+| 13 | [按范围写隐藏状态，提前准备注意力输入，延后 KV，在 RK1828 提前算嵌入](../experiments/qwen4-decode-followup-results.md#重复传输与计算) | 5.314 | 11.288 | 1.417 | 2.511 |
+| 13 | 交换嵌入历史缓冲区，借用 4 个相邻行 | 5.172 | 11.038 | 1.449 | 2.557 |
+| 13 | 4 个 CPU 线程更新 FP32 递归状态，作下一行对照 | 5.166 | 10.738 | 1.490 | 2.692 |
+| 13 | [19 对相邻层同处一地，直接传递数据](../experiments/qwen4-decode-investigation-results.md#四卡验收) | 4.725 | 10.037 | 1.594 | 2.828 |
 
-The Dec 11 M8 attempts used a separate static graph bank. With that bank
-already loaded, [M1 before and after](../deployment/qwen4.md#resident-control-and-shared-shape-prefill-probes)
-took 75.51 and 75.06 s to first token versus 62.46 s for M8. Removing the
-bank gave approximately 63 s with M1 alone. Setup grew from 186 to 311 s
-in the original 24-suffix experiment. Both M8 and the W4 branch above
-were side experiments. W4 first diverged from BF16 at prediction 11.
+11 日试用独立静态 M8 图组。图组常驻时，[前后两次 M1](../deployment/qwen4.md#常驻对照与共享形状-prefill-探测) 的 TTFT 为 75.51、75.06 s，M8 为 62.46 s。移除该图组后单用 M1 约 63 s。最初 24 个后段的实验中，准备耗时从 186 增至 311 s。M8 和 W4 均为旁支实验，W4 在第 11 次预测首次偏离 BF16。
 
-The strongest Prefill change was overlapping **known prompt positions**.
-With CPU affinity fixed the four-stage pipeline reduced 49.57 to 13.59 s
-while Decode was nearly flat. Going from four to twenty device stages
-then halved TTFT. Decode must wait for each new token. There, borrowing
-19 rows instead of four cut the measured hidden-row IO from 51.38 to
-32.09 ms per step while SDK graph time stayed near 229 ms.
+Prefill 收益最大的是并行处理**位置已知的提示词**。固定 CPU 亲和性后，4 级流水使 TTFT 从 49.57 降至 13.59 s，Decode 几乎不变。设备流水从 4 级增至 20 级后 TTFT 又减半。Decode 须等待每个新 token，借用行数从 4 增至 19 后，隐藏状态行 IO 从每步 51.38 降至 32.09 ms，SDK 执行图仍约 229 ms。
 
-## Extending to C512
+## 扩至 C512
 
-[Length tests to EOS](context-scaling.md#measurements) used other
-prompts and answer lengths, so they are separate. The paired control now
-uses C512. Every row below shows **96 / 384 input tokens**, each generating
-16 tokens. The 96-token dinner input is shared with C128. Do not interpret
-the capacity change as a software regression or compare unmatched arms as
-if they were interleaved.
+[生成至 EOS 的长度实验](context-pilots.md#测量)另用提示词和回答长度。此处 C512 配对对照及变体每项依次输入 **96 / 384 个 token**，各生成 16 个。96 个 token 的晚餐提示与 C128 相同。容量变化不能说明软件性能退化，条件不匹配的组也不能当成交错测试比较。
 
-| Date | Configuration | TTFT s | Wall s | Output | Decode |
+| 12 月 | 配置 | TTFT（s） | 总耗时（s） | 输出 | Decode |
 | --- | --- | --- | --- | --- | --- |
-| Dec 15 | [Paired M1, original C512](../experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank) | 4.907 / 17.896 | 10.840 / 23.850 | 1.476 / 0.671 | 2.523 / 2.509 |
-| Dec 15 | Expose only new KV on all ten attention layers | 4.552 / 16.347 | 10.170 / 21.952 | 1.573 / 0.729 | 2.660 / 2.676 |
-| Dec 15 | Also join nine DeltaNet suffix and next-projection pairs | 4.206 / 15.080 | 9.744 / 20.591 | 1.642 / 0.777 | 2.725 / 2.722 |
-| Dec 15 | [Selective L7 M4](../experiments/qwen4-phase-handoff.md#live-selective-prefill) | 4.204 / 15.170 | 9.741 / 20.676 | 1.643 / 0.774 | 2.709 / 2.724 |
-| Dec 15 | Selective L6 M8 and L7 M4 | 4.432 / 15.353 | 10.004 / 20.917 | 1.599 / 0.765 | 2.692 / 2.696 |
-| Dec 15 | [One M4 per card, L7/19/27/35](../experiments/qwen4-phase-scaling.md#four-card-measured-screen) | 4.447 / 14.920 | 9.954 / 20.433 | 1.607 / 0.783 | 2.724 / 2.721 |
-| Dec 15 | Separate M1 front workers | 4.216 / 15.499 | 9.707 / 21.010 | 1.648 / 0.762 | 2.732 / 2.722 |
-| Dec 16 | [Compact, joined M1 recheck](../experiments/qwen4-graph-design.md#targeting-the-slowest-attention-stages) | 4.136 / 15.003 | 9.637 / 20.503 | 1.660 / 0.780 | 2.727 / 2.727 |
-| Dec 16 | Add L3/7 M4, reset both but execute neither | 4.352 / 15.929 | 9.888 / 21.481 | 1.618 / 0.745 | 2.709 / 2.702 |
-| Dec 16 | Activate L3 alone | 4.354 / 15.486 | 9.910 / 21.010 | 1.615 / 0.762 | 2.700 / 2.716 |
-| Dec 16 | Activate both | 4.282 / 15.035 | 9.814 / 20.581 | 1.630 / 0.777 | 2.712 / 2.705 |
+| 15 | [配对 M1，原始 C512](../experiments/qwen4-phase-handoff.md#单组图常驻的四卡生成) | 4.907 / 17.896 | 10.840 / 23.850 | 1.476 / 0.671 | 2.523 / 2.509 |
+| 15 | 10 个注意力层只输出新增 KV | 4.552 / 16.347 | 10.170 / 21.952 | 1.573 / 0.729 | 2.660 / 2.676 |
+| 15 | 另合并 9 对 DeltaNet 后段与下一投影 | 4.206 / 15.080 | 9.744 / 20.591 | 1.642 / 0.777 | 2.725 / 2.722 |
+| 15 | [仅 L7 用 M4](../experiments/qwen4-phase-handoff.md#实机选择性预填充) | 4.204 / 15.170 | 9.741 / 20.676 | 1.643 / 0.774 | 2.709 / 2.724 |
+| 15 | L6 用 M8、L7 用 M4 | 4.432 / 15.353 | 10.004 / 20.917 | 1.599 / 0.765 | 2.692 / 2.696 |
+| 15 | [每卡一个 M4，L7/19/27/35](../experiments/qwen4-phase-scaling.md#四卡实测初筛) | 4.447 / 14.920 | 9.954 / 20.433 | 1.607 / 0.783 | 2.724 / 2.721 |
+| 15 | M1 前段用独立工作线程 | 4.216 / 15.499 | 9.707 / 21.010 | 1.648 / 0.762 | 2.732 / 2.722 |
+| 16 | [复测紧凑 KV、合图 M1](../experiments/qwen4-graph-design.md#加宽最慢的注意力级) | 4.136 / 15.003 | 9.637 / 20.503 | 1.660 / 0.780 | 2.727 / 2.727 |
+| 16 | 加 L3/7 M4，均重置但不执行 | 4.352 / 15.929 | 9.888 / 21.481 | 1.618 / 0.745 | 2.709 / 2.702 |
+| 16 | 仅启用 L3 | 4.354 / 15.486 | 9.910 / 21.010 | 1.615 / 0.762 | 2.700 / 2.716 |
+| 16 | 两者均启用 | 4.282 / 15.035 | 9.814 / 20.581 | 1.630 / 0.777 | 2.712 / 2.705 |
 
-The four-card M4 pilot trimmed 384-input wall from 20.674 to 20.433 s
-in its own comparison, but cost 0.227 s at 96. No reliable overall win.
-The separate L3/7 trial changed queue capacity and initialization as well
-as graph count. See the [passive residency study](../experiments/qwen4-contention.md#passive-residency)
-before attributing the difference to memory.
+四卡 M4 试验中，输入 384 时总耗时从同组对照的 20.674 降至 20.433 s，输入 96 时多用 0.227 s，整体收益不可靠。另一次 L3/7 试验同时改变了图数、队列容量和初始化，判断内存影响前先看[被动常驻研究](../experiments/qwen4-contention.md#闲置图常驻)。
 
-## What the smaller experiments explain
+## 小规模实验能说明什么
 
-- [L4 Decode state](../experiments/qwen4-decode-investigation-results.md#correct-transfer-and-changed-arithmetic).
-  Device buffer exchange reduced a full state round trip from 27.683 to
-  9.272 ms per row. The selected CPU path already kept those states in
-  host memory and needed just 6.602 ms for the layer.
-- [L4 multicore](../experiments/qwen4-decode-investigation-results.md#why-the-multicore-gain-shrinks).
-  One to eight cores cut a frozen suffix from 2.601 to 1.628 ms.
-  With matched host transfers the complete layer fell from 7.411 to
-  6.641 ms. The one-core direct handoff already took 6.763 ms.
-  Packing eight-core transfers reached 5.700 ms with changed arithmetic.
-- [Session and general graphs](../experiments/qwen4-decode-investigation-results.md#official-llm-session)
-  have only fragment comparisons on Qwen4. There is no validated
-  whole-model Qwen4 Session rate. Qwen3.5 is a different workload.
-- [Two-card splits](qwen4-decode-gap.md#two-card-screen). Splitting
-  L4 projection across two cards took 1.212 versus 1.211 ms locally.
-  Splitting fixed L0 experts took 1.702 versus 1.686 ms and changed
-  some output bits. The extra handoff used up the computation saving.
-- [L4–7, two workers](../experiments/qwen4-phase-results.md#reverse-order-qualification).
-  At 384 rows M1 / M4 / M8 took 9.464 / 4.012 / 3.303 s. M8 uses M4
-  attention. All matched their own serial state. A wider graph can change
-  arithmetic. The 2.87× local gain does not include the other 18 workers.
-- [L3 and L7 live](../experiments/qwen4-graph-design.md#targeting-the-slowest-attention-stages).
-  Both affected pairs fell from about 38 to 22–23 ms/row. L18–19,
-  L38–39 and L10–11 still took 37.48, 37.21 and 36.95 ms/row.
-  First release at L6–7 moved from 101 to 243 ms.
-- [L7 Decode](../experiments/qwen4-graph-design.md#l7-precision-and-graph-boundaries).
-  Over 15 continuations after 384 inputs, preserving the W16 mixer and
-  joining two graphs yielded 281.96 versus 280.32 ms. Whole-layer W8
-  achieved 266.72 ms with 0.235% relative output error. This remains a
-  diagnostic. The [routing estimate](../experiments/qwen4-graph-design.md#w8-mixer-drift-across-l37)
-  found 20 changed top-eight sets among 2,400 layer and row combinations.
-- [M4 input reuse](../experiments/qwen4-graph-design.md#device-input-reuse-on-l47)
-  cut 96-row L4–7 replay from 1,716 to 1,590 ms. M1 already borrows rows.
-  This saving cannot be added to the current full-model result.
-- [Chunkwise recurrence](../experiments/qwen4-graph-design.md#deltanet-and-combination).
-  The triangular solve took 285.31 ms for 16 rows of L4–7, versus 270.37
-  ms for the CPU loop grouped by head. Much of the CPU work already
-  overlaps the gate calls.
-- [Short and long attention graphs](../experiments/qwen4-graph-design.md#shared-chunks-and-capacity-crossing).
-  For 32 rows spanning position 128, switching capacity cut L3 M1 from
-  483.71 to 447.62 ms but L7 M4 only from 160.80 to 157.28 ms. Each KV
-  migration took about 10 ms. Both had small differences before position 128.
+- [L4 Decode 状态](../experiments/qwen4-decode-investigation-results.md#传输正确算术改变)。交换设备缓冲区将完整状态往返从 27.683 降至 9.272 ms/行。选用的 CPU 路径本已将状态留在主机，整层仅 6.602 ms。
+- [L4 多核](../experiments/qwen4-decode-investigation-results.md#多核收益为何缩小)。从 1 核增至 8 核，固定输入的后段从 2.601 降至 1.628 ms。主机传输相同时整层从 7.411 降至 6.641 ms，单核直接交接已达 6.763 ms。8 核合并传输达 5.700 ms，计算有变。
+- [早期 Session 回放](../experiments/qwen4-decode-investigation-results.md#官方-llm-session)只覆盖片段。后续 [Qwen4 Session 测试](../models/whole-model-coverage.md#qwen4-9b-a3b-session)仍因混合后端卸载故障暂停。两者均无纯 Session 生成速率。
+- [双卡拆分](qwen4-decode-gap.md#双卡初筛)。L4 投影双卡 1.212 ms、单卡 1.211 ms。L0 固定专家分别为 1.702、1.686 ms，部分输出位有变。额外交接抵消了计算收益。
+- [L4–7 两个工作线程](../experiments/qwen4-phase-results.md#逆序验证)。384 行时 M1 / M4 / M8 耗时 9.464 / 4.012 / 3.303 s。M8 用 M4 注意力，三者状态均与各自串行版一致。加宽图可能改变计算，局部 2.87× 加速未计其余 18 个线程。
+- [实际运行 L3 和 L7](../experiments/qwen4-graph-design.md#加宽最慢的注意力级)。两个相关层对均从约 38 降至 22–23 ms/行。L18–19、L38–39、L10–11 仍需 37.48、37.21、36.95 ms/行。L6–7 首次放行从 101 推迟到 243 ms。
+- [L7 Decode](../experiments/qwen4-graph-design.md#l7-精度与图边界)。输入 384 后续推 15 步，保留 W16 混合器并合并两图耗时 281.96 ms，对照 280.32 ms。整层 W8 耗时 266.72 ms，输出相对误差 0.235%，仅供诊断。[路由估算](../experiments/qwen4-graph-design.md#l37-的-w8-混合器偏差)发现 2,400 个层与行的组合中，20 个前八专家集合有变。
+- [M4 输入复用](../experiments/qwen4-graph-design.md#l47-设备输入复用)将 L4–7 的 96 行回放从 1,716 降至 1,590 ms。M1 已借用行，不能将此收益加到整模实测结果。
+- [分块递推](../experiments/qwen4-graph-design.md#deltanet-与组合实验)。L4–7 的 16 行三角求解耗时 285.31 ms，按头分组的 CPU 循环为 270.37 ms。大量 CPU 计算已与门控调用重叠。
+- [长短注意力图](../experiments/qwen4-graph-design.md#共享分块与跨容量切换)。32 行跨越位置 128 时，切换容量使 L3 M1 从 483.71 降至 447.62 ms，L7 M4 仅从 160.80 降至 157.28 ms。每次 KV 迁移约 10 ms。两者在位置 128 前均有微小差异。

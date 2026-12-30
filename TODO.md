@@ -1,510 +1,424 @@
-# Remaining work
+# SpecFerry 待办
 
-NP101 plan updated 2026-11-15. RK1828 OPT archived 2026-12-07. Validated NP101 results belong in
-[status](docs/np101-status.md); execution rules belong in the
-[recovery guide](docs/np101-recovery.md). Per-run incidents remain in the local diagnostic archive.
-This file records deliverables, dependencies and acceptance boundaries. Task IDs are planning
-references, not code or artifact names.
+[当前顺序](#rk1828当前计划) · [论文对照](#llmnpu可借鉴的方法) · [模型与限制](#r7-模型与独立对照) · [CLI 与测试](#公共工具与测试流程) · [NP101](#np101端侧执行顺序) · [旧编号](#旧编号对照)
 
-✅ Complete within stated scope · 🟡 Partial · 🔜 Ready · 🧩 Dependency · 🌐 External · ⏸ Deferred
+按截至 2026-12-30 的仓库记录整理。R 表示 RK1828 研究，I 表示公共工具，N 表示 NP101。
+编号用于引用，优先级由下表给出。调整顺序不改号，新任务续号。历史报告、故障记录和实验目录保留原名。
+文中的“已测”只覆盖所列条件，不能解除停机或授权新实验。
 
-## 公共基础设施
+## RK1828当前计划
 
-CLI 用法见[工作流](docs/cli/workflows.md)，测试与设备限制按[测试说明](tests/README.md)和各平台恢复规则执行。
+**研究问题**　在四张 RK1828 共用一颗 RK3588 时，哪些请求需要一起决定分块、计算位置和执行顺序？
+目标是缩短单请求首词等待，同时不拖慢完整回答。保持单模型自回归，Decode 专项放在 Prefill 之后。
 
-- [ ] 再次跨模型或跨部署复用 TSV，或预览通过却无法核实分词器及历史语义时，提醒用户评估可选的模型、分词器和部署身份声明。兼容旧 TSV，未声明时不得视为已验证。
+| 顺序 | 编号 | 研究内容 | 何时值得继续 |
+|---|---|---|---|
+| 先做 | [R1](#r1-历史容量与-kv) | 分开测查询宽度 M、物理容量 C、KV 同步 | 解释 E4B 的提速和同步量反增，找出需要哪些形状 |
+| 与 R1 并行准备 | [R2](#r2-跨块共享静态子图) | 同层跨块共享静态子图 | 省下的内存能换来更好的部署，或热执行确实变快 |
+| 同时离线分析 | [R3](#r3-依赖和乱序执行) | 在既有流水上按依赖调度 | 确有多个可换序任务，且能让下游更早完成 |
+| 并行局部验证 | [R4](#r4-单块执行效率) | 单块计算、图边界、核数、量化路径 | 有效行数不变，算上转换和下一层后仍有收益 |
+| 根据 R3 结果 | [R5](#r5-共享主机和设备放置) | 让 RK3588 分担哪些工作 | 调度、转换、传输和同步后仍能缩短等待 |
+| 再组合 | [R6](#r6-联合选图与调度) | 在线决定分块、图集合、放置及执行次序 | 在未参与调参的对话上胜过最佳固定和分步决策 |
+| 贯穿各项 | [R7](#r7-模型与独立对照) | 稠密、MoE 和独立 Session 对照 | 先局部、再连续层、后整模。补影响决策的缺项 |
+| 之后 | [R8](#r8-decode) | 普通 Decode、单模型推测解码 | 已有预实验。正式实现另议 |
+| 有新证据再做 | [R9](#r9-四卡-qwen4) | Qwen4、纯 Session 与安全放置 | 旧故障路径禁用，独立于 R1–R8 |
 
-## fpga02 memory and NP101 EP follow-up
+### 目前的整模依据
 
-- ✅ Normal fpga02 scheduling resumed on December 18 with operator approval.
-  The CPU2 restriction applied to the overnight job only. After restart
-  (boot `71b1bcbc`) all four EDAC controllers started at zero. Retain
-  the earlier CPU1 B1 evidence for comparison if corrected errors recur.
-  On 2026-12-17 the corrected read counter rose from 188982 to 189181
-  during a node-1-bound checkpoint copy, then to 189959 after the stop.
-  The uncorrected count stayed zero. Inspect P2-B1 separately because its
-  firmware capacity was unknown. Preserve the failed copy and logs under
-  `~/models/SpecFerry/work/overnight-2318/evidence` and its sibling `sources`.
-- The fpga02 journal from September 7 through December 17 showed one close
-  NP101 endpoint (EP) coincidence. On September 30 at 12:18:03 CST, boot
-  `126a6572`, P2-B1 reported 235 corrected reads at monotonic 85240.8427 s.
-  The kernel could not handle page `0x7f7f471` at 85240.8653 s. The first
-  nearby EDMA timeout logged at 85240.9955 s. The times are reports, not
-  operation start times. No matching DMA page was established. Only three
-  of 38 boots with accelerator-related error matches also had memory
-  matches. None of the 15 boots with Oops or page-fault signatures had
-  such matches. The current P1-B1 errors occurred without EP testing.
-  At inspection `af:00.0` had no bound driver or bus mastering and the
-  upstream slot reported no hot-plug support. Check both B1 paths during
-  powered-off maintenance. Keep EP closed and preserve the SoC marker.
+前期 Rust 迁移与整理版核对、耗时拆分、局部筛选已完成。自适应和异步执行已有首轮整模数据，
+剩下的是分开解释各项收益并检验新请求。表内均为四卡纯 SpecFerry、逻辑 C2048，累计 TTFT（秒），
+不含加载与重置。每项只在行内比较。详见[样本、口径及记录位置](docs/rk1828/performance/llm-npu-reproduction.md#现有证据)。
 
-## Retired RK1828 models
+| 模型与输入 | 对照 → 当前 | 倍率 | 仍未证明的部分 |
+|---|---:|---:|---|
+| Qwen3.5-9B W4，12 轮重算 | 56.448 → 41.976 | 1.345× | 同包固定 M64 为 44.457，M32 为 42.855，后者传输方式不同 |
+| 同模型，12 轮续聊 | 41.390 → 26.278 | 1.575× | 同包固定 M64 为 30.360，M32 为 26.648。不能把组合收益全算给选图 |
+| Gemma4-14B-A4B W6，128/384/1025/1920 | 26.988 → 21.440–21.979 | 1.23–1.26× | 异步 KV 正反序。1920 行 9.885、10.350，独立 Session 10.161，未稳定超过 |
+| Gemma4-E4B W4，7 组独立请求 | 112.320 → 98.671 | 1.138× | 对照已复用 KV、动态选 C。每组一次，专选容量切换附近，不代表用户分布 |
 
-Keep the [OPT-350M measurements](docs/archive/rk1828-opt-comparison.md) and
-[retired portfolio evidence](docs/rk1828/models/model-portfolio.md#retired-models).
-Preserve all fault markers and the independent NP101 implementation.
+9B 的独立双卡 Session 重算合计 9.952 秒，只有 3/12 轮生成 ID 相同。14B 独立四卡 Session
+四项合计 18.252 秒。不同后端只作外部参照。计时范围、输出 ID 与语义质量分别报告。
+历史全量见[发布记录](docs/rk1828/performance/generation-coverage.tsv)与[模型清单](docs/rk1828/models/model-portfolio.md#跨模型生成进展)。
 
-## RK1828 model comparison
+### llm.npu可借鉴的方法
 
-The [baseline release](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist)
-is merged. All in-scope requests have released records. Keep every hold and
-all prior evidence. No further coverage sweep is scheduled.
+[Xu 等原论文](https://xumengwei.github.io/files/ASPLOS25-NPU.pdf)是方法对照。
+[复现设计](docs/rk1828/performance/llm-npu-reproduction.md)区分作者原平台、RK 改编和新增研究。
+原平台复现可独立开展，须另有对应手机和量化环境。以下方法直接在各任务中验收，不再另排一套实验。
 
-1. **Review the CLI and native runners.** Preserve the [selected requests](docs/rk1828/performance/context-scaling.md#release-coverage),
-   [feature matrix](docs/rk1828/models/model-portfolio.md#feature-transfer-review),
-   [quality warnings](docs/rk1828/models/model-portfolio.md#decoder-quality-screen)
-   and [capacity exclusions](docs/rk1828/models/whole-model-coverage.md#push-1-release-checklist).
-   Keep the December 20 ACK holds, numeric diagnostics and incident records.
-   - [x] Build the RK1828 Release pair and check CLI output against retained measurements.
-   - [x] Compile a small projection on fpga03, verify the published package and
-     recover an interrupted transfer in an isolated checkout.
-   - [x] Verify the [supervised comparison](docs/specferry.md#后端实现对照)
-     on Gemma4-12B hardware. Both adapters matched on repeated IDs and stop conditions
-     and passed delayed release. Reuse the earlier Qwen4 comparison. Queue reordering
-     and native skipping were tested with simulated supervisors.
-   - [x] Check the CLI with default settings and the tracked template. Keep private
-     paths and board supervisors out of the published changes.
-2. **Faster benchmark turnaround.** Follow the
-   [implementation and acceptance plan](docs/rk1828/performance/benchmark-turnaround.md#five-changes-after-push-1).
-   - [x] Compare [bounded groups](docs/rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication)
-     with standalone requests for 12B Session and Qwen4. Preserve standalone controls.
-   - Qualify grouped requests, per-request caps and exact duplicate screening
-     against standalone runs on each applicable adapter.
-   - Evaluate isolated single-card concurrency and Decode state restoration
-     after the serial controls pass. Keep formal generation exclusive.
-3. **After both milestones.** Start the [execution efficiency study](#rk1828-execution-efficiency)
-   after validating benchmark turnaround. Keep the
-   existing baseline runs and safety checks independent of this research.
-4. **Context reuse.** Follow the [context reuse sequence](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths).
-   For [Gemma4-12B capacity](docs/rk1828/models/whole-model-coverage.md#gemma4-12b-node-headroom),
-   retain W6 C2048 and W8 C1024 as controls. Revisit W8 C2048 only with a
-   solution to the [per-core and card limits](docs/rk1828/models/whole-model-coverage.md#gemma4-12b-w8-c2048-pilots).
-   - Bound local KV history by the sliding window plus the necessary chunk overlap.
-     Keep global attention at full capacity. Check positions, masks and state across rollover.
-   - Reuse non-overlapping IO buffers and workspace across sequential layers where the
-     SDK permits it. Count shared backing only after verification.
-   - Split attention and FFN placement if still necessary. Include handoff and synchronization.
-   - Consider dynamic layer loading only as a last resort. Include reloads in request timing.
-   Compare each candidate with the matching single-precision control before promotion.
-
-   Inspect native Session KV settings, explain the [E4B port inflation](docs/rk1828/performance/context-scaling.md#e4b-cache-and-graph-memory),
-   bound local history, test shared weights and then tile global KV.
-   For the [E4B reversal and first M1 step](docs/rk1828/performance/context-scaling.md#e4b-precision-reversal-and-first-m1-step),
-   compare matched W6/W8 layer graphs and test whether the first M1 call
-   can reuse valid KV rows. Include the refresh wherever it occurs.
-5. **Multiple widths later.** Keep the [two-width capacity work](docs/rk1828/models/whole-model-coverage.md#weight-sharing-and-common-subgraphs)
-   in the baseline series. The [caller-provided binding](docs/rk1828/models/model-portfolio.md#one-weight-allocation-for-two-widths)
-   is unsupported on this runtime. Test binary tails separately after both milestones.
-
-### Parallel Session investigation
-
-Record package availability, local conversion, memory admission, supervised
-load, complete generation and output quality separately. Keep native and
-matched comparisons distinct. Never substitute another model's ratio.
-
-- ✅ **12B.** [Local C1024 and C2048 Sessions](docs/rk1828/models/model-portfolio.md#gemma4-12b-local-session)
-  completed the two-card comparison. Keep the Firefly C40960 exclusion.
-  For matched tests control card count, KV precision and output head.
-- **Gemma4-14B-A4B.** The [converter check](docs/rk1828/models/whole-model-coverage.md#gemma4-14b-a4b-first-screen)
-  found an adapter mismatch. Require verified layer outputs and routing
-  on both attention types before a full conversion.
-- **Qwen4-9B-A3B.** The [archived shape comparison](docs/rk1828/models/whole-model-coverage.md#qwen4-9b-a3b-session)
-  is complete. Preserve the [two-layer device hold](docs/rk1828/experiments/qwen4-decode-investigation-results.md#official-llm-session).
-  No retry of that path.
-- **Other controls.** Reuse the 0.8B local conversions and working E4B and
-  Qwen3.5-9B vendor packages. Check local W6 conversion separately.
-
-### Gemma resident Prefill and short tails
-
-- **Baseline.** Keep the [measured tails](docs/rk1828/performance/context-scaling.md#resident-prefill-and-short-tails)
-  as controls. Measure TTFT and full request time separately. Recheck
-  affected rows and free generation after changing a handoff.
-- **Decode regression follow-up.** Separate the first history refresh from the steady cost of
-  co-resident M128 graphs and the change from four to eight head slices.
-  Compare M1-only placements with the same head layout first.
-- **Multiple graph widths.** Preserve the [binary tail experiment](docs/rk1828/models/whole-model-coverage.md#multiple-graph-widths-and-binary-tails)
-  even if weight sharing fails. Repeat M128, then use the set bits of the
-  remainder to select M64/M32/M16/M8/M4/M2/M1. Compare padding, short M1
-  tails, a smaller set of fixed widths and supported dynamic multiples of
-  a base chunk. Charge graph residency, state transfer and steady Decode.
-  Distinguish shared device weights from [chunk sharing](#llmnpu-methods-to-revisit)
-  and temporary storage reuse.
-
-## RK1828 shared runners and length regression
-
-Use the [C512 controls and build guide](docs/rk1828/performance/context-scaling.md)
-before changing a model adapter. Keep the original C128 snapshots, fixed
-request IDs, greedy termination and the input capacity visible in reports.
-Preserve historical queues and [workload-specific holds](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work).
-
-1. Check retained and replayed histories with partial blocks and nonzero KV
-   offsets at C512. Independent request resets alone do not cover that case.
-2. Retain the offline C1024 checks. Before compiling larger graphs, re-estimate
-   per-core workspace, update the binding limits and require a full-length
-   request with nontrivial continuation. A final position test covers only
-   one prediction.
-3. Before supporting another checkpoint, define its geometry, EOS policy,
-   state precision and layout in a model adapter. Qualify each precision and
-   placement independently. Reuse the registration, IO and reporting code.
-
-## RK1828 Qwen3.5-0.8B Decode gap
-
-Use the [inference roadmap](docs/rk1828/deployment/inference-roadmap.md) for controls and the
-[measurement record](docs/rk1828/performance/qwen35-performance.md) for baselines.
-
-1. With the [row swap evidence](docs/rk1828/performance/qwen35-performance.md#repeatability),
-   inspect the layer 21 front's compiled row partitions, padding and temporary
-   lifetimes offline. Keep the numerical hold and the original incident.
-   Require repeatable FP32 state, reset and first Decode before wider use.
-2. Revisit mixed-width Prefill only after that gate. Compare valid tokens
-   per chunk, triangular solve granularity and core placement independently
-   with the same C512 attention capacity and EOS policy.
-3. Separate recurrent state cost from dense projections on fixed histories.
-   Evaluate head placement with a full-layer consumer. Require an end-to-end
-   win on unseen prompts and retained histories.
-
-## RK1828 Qwen recurrent precision
-
-Establish a device implementation that retains FP32 DeltaNet state across both complete prefill
-blocks and the following single-token step. Recheck the archived two-block continuation and
-full C128 generation with the corrected path, then validate C512 generation and resets.
-Complete C128 M1 generation has diagnostic timings and matching greedy output on the
-matched dinner request, with recurrent and logit outliers retained in the
-[RK1828 Qwen comparison](docs/rk1828/performance/qwen.md).
-
-For calibrated W8A8, full-decoder adoption depends on recovering the held-out
-greedy outputs and reducing the measured early recurrent and hidden-state errors.
-The dedicated LLM route also requires a working calibration path in the converter.
-See the [fixed-input and generation comparisons](docs/rk1828/performance/qwen.md#where-static-w8a8-preserved-the-answer).
-
-## RK1828 Rust and C++ host comparison
-
-Extend the [completed projection comparison](docs/rk1828/deployment/qwen4.md#rust-projection-runner)
-to four-card scheduling. Match the request, SDK, placement, graph bindings, synchronization
-and release builds. Check output IDs, warmed call times, TTFT, output rate and post-first
-Decode. Separate shared C++ code, handwritten bindings and equivalent driver code in line counts.
-
-## RK1828 four-card Qwen4
-
-Use the [performance history](docs/rk1828/performance/qwen4-history.md) and the
-[board rules](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work).
-Keep the validated W8A16 path available. Treat W4A16 as a separate candidate
-with its own reference. The [archived dinner answers](docs/rk1828/experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
-show why matching a BF16 prefix is insufficient for judging quality.
-
-### Next runs
-
-Two questions share the same M1 runner. Does the optimized schedule benefit
-W4 as much as W8? Does reducing resident graph count speed up unchanged
-workers? Prepare W4 and the W8 L7 replay in parallel. One controller owns
-the board. Run measurements serially. Keep the W6A16 vocabulary head, FP32
-host recurrence, CPU affinity 4–7 and fixed prompt IDs. No automatic promotion.
-
-| Order | Work | Decision |
-| --- | --- | --- |
-| 1. W4 C128 | Reuse both 94-graph packages. Qualify the optimized M1 schedule at W4 before comparing it with W8. | Separate the precision effect from the schedule effect. No model compilation required for this comparison. |
-| 2. Fewer contexts | Start with the exact W8 L7 join at C512. Test the effect of adding one inactive context back. | Determine whether unchanged workers benefit. Advance a correct, promising join to generation. |
-| 3. W4 C512 | Qualify compact KV and DeltaNet joins separately. Repeat the L7 contrast at W4 once the corresponding artifacts work. | Compare the best validated deployment for each precision as well as matched configurations. |
-
-**1. Schedule and precision.** Keep the current W4 CLI guard for unqualified
-combinations. In an isolated runner, check the actual W4 core masks, binding
-sizes, strides, output reservations, per-core workspace and DDR before
-reusing a W8 layout. Respect the original layer 9 placement history.
-Do not infer four-card W4 clearance from a W8 release.
-
-- Start with the [qualified four-worker control](docs/rk1828/experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
-  at each precision. Test the [19-pair schedule](docs/rk1828/experiments/qwen4-decode-investigation-results.md#four-card-acceptance)
-  at both precisions. It includes five workers per card, ranged KV and
-  hidden writes, early position inputs, overlapped KV commits and per-layer
-  embedding, device history exchange and four CPU threads for Decode.
-  If the outcome changes by precision, isolate scheduling versus direct
-  row reuse with the intermediate five-worker path.
-- Compare baseline and optimized latency **within each precision**, then
-  compare the two speedups. Use the same 15 forced continuations to control
-  for different generated tokens. Report free 96/16 generation separately.
-  Check 107/16 and retained history before adoption. Follow the
-  [timing and promotion criteria](docs/rk1828/experiments/qwen4-decode-results.md#evidence-and-promotion).
-- If the speedups differ reproducibly, replay the same projection and
-  routed suffix inputs in W4/W6/W8 with matched core count, shapes, group
-  size and IO. Check emitted weight types, compiler logs, graph time,
-  complete time and output drift. W6 requires a local graph if supported.
-  Similar timings alone cannot identify a kernel. The [three-way Session
-  comparison](docs/rk1828/performance/qwen.md#fp16-decoder-and-vocabulary-controls)
-  was on Qwen3.5, not this Qwen4 model.
-
-**2. Remove one context.** Keep [joined M1 with compact KV](docs/rk1828/experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank),
-39 positions in flight and depth one. First verify the L7 replacement
-preserves compact KV, the L6 borrowed row and the W16 input mixer.
-The [L6–7 replay](docs/rk1828/experiments/qwen4-graph-design.md#consecutive-l6-and-l7-decode)
-only established equivalence for its own contract.
-
-- A uses the original L7. B replaces the attention core and suffix with
-  one graph. C runs B with one extra passive graph on the same card,
-  preferably the removed compact core if placement permits. No reset or
-  command may touch that extra graph. Budget every placement before use.
-- Compare B with A for net gain and B with C for the passive penalty.
-  Alternate B/C after loading the active set. Track L2–3 and other
-  unchanged workers, graph calls, reads, writes, first release, blocked
-  sends and drain. C versus A still changes binding sizes and code.
-  The [passive controls](docs/rk1828/experiments/qwen4-contention.md#passive-residency)
-  cannot predict a proportional saving when removing a graph.
-- Use 96/16 and 384/16. If one deletion is below noise, test a matched
-  small group only if the neighbor effect repeats. Require an end-to-end
-  improvement beyond variation including reset and amortized setup before
-  adopting a wider placement. Defer a ten-layer rollout.
-
-**3. Capacity and graph variants.** Reuse the verified W4 embeddings,
-layer graphs and W6 head. Stage the ten C512 attention cores with matching
-rotary tables using the precision-aware context exporter. Compare against
-the same-capacity unmodified W4 path. Pilot one compact attention graph
-and one joined DeltaNet pair before building all ten and nine. Generalize
-the W8-only pair compiler and validate override precision and provenance.
-Do not silently use W8 graphs for missing W4 layers. Reuse the existing
-[W8 ablations](docs/rk1828/experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank).
-
-### Correctness and answer quality
-
-- For unchanged arithmetic require bitwise agreement against **the same
-  precision** at 39/2 for hidden rows, logits, valid KV, masks, embedding
-  history, convolution and recurrent state. Check reset and continuation.
-  Identical generated IDs alone cannot qualify a changed schedule.
-- Across precisions retain the first differing ID, relative errors, original
-  answer text and any route evidence. Distinguish estimated expert sets
-  from observed IDs. Do not reject a paraphrase solely for diverging from
-  BF16. Compare complete independent greedy answers against the task and
-  reference, with the same template, stopping policy and output budget.
-- At C512 use the [nine fixed prompts](docs/rk1828/performance/context-scaling.md#workload)
-  at 64/192/384 inputs up to EOS or 128 predictions. Score meeting and
-  parcel facts, email requirements, contradictions, repetition, early
-  stops and truncation separately. Flag lost facts, changed numbers or
-  failed instructions for review before adoption. Report failures per
-  prompt. Keep these results separate from fixed-length speed tests.
-  A C128 dinner ending after 16 tokens is only a wording check.
-
-### Deferred work and reopening conditions
-
-| Open work | Resume when |
-| --- | --- |
-| Runtime and placement | If the passive penalty repeats, vary idle context count independently of bindings where supported. Mirror the target card and separate graph-only from port-only work with the [matched-load probes](docs/rk1828/experiments/qwen4-contention.md#follow-up-probes-pending). Check proxy and host cost before attributing a cause. |
-| Common critical stages | After each change re-rank L18–19, L38–39 and L10–11. Target 19 ms/row under load. Revisit the split front when exposed. Measure L39 packed outputs without losing the 38→39 device row. Recompute the [four-layer budget](docs/rk1828/experiments/qwen4-phase-results.md#four-card-decode-budget) with the current step and endpoint times. |
-| Wider Prefill and shared graphs | Reopen four M8 stages only if earlier release or lower contention covers the eight-row wait. Keep the [ten-stage screen](docs/rk1828/experiments/qwen4-phase-scaling.md#pipeline-screen) as a forecast. Retest window and depth separately on release changes. Respect [placement limits](docs/rk1828/experiments/qwen4-phase-handoff.md#selective-placement-estimate). |
-| Precision and routing | Preserve [W8 drift](docs/rk1828/experiments/qwen4-graph-design.md#w8-mixer-drift-across-l37) at rows 36 and 78, the L7 rank 8/9 margin and [position 108 tie](docs/rk1828/experiments/qwen4-decode-investigation-results.md#where-a-numerical-difference-became-a-routing-decision). Recheck held-out histories and actual IDs if exposed. Check the [L3 position 97 difference](docs/rk1828/experiments/qwen4-graph-design.md#shared-chunks-and-capacity-crossing) on another prompt before shortening history. |
-| Handoffs and recurrence | Compare borrowing with identical graphs and queues. M1 already borrows rows. The [M4 selectors](docs/rk1828/experiments/qwen4-graph-design.md#device-input-reuse-on-l47) are local only. Preserve M1 injection scales. Keep direct M8 gates, grouped gates and dynamic suffix unqualified. Retain the [CPU update](docs/rk1828/performance/context-scaling.md#projected-m8-deltanet) until a complete correct device path wins. |
-| Multicore and hybrid placement | Require cheaper handoff and matched accuracy against the borrowed row for two-core MoE. Keep L30–31 local. Reopen [hybrid placement](docs/rk1828/performance/qwen4-decode-gap.md#two-card-screen) only when redistribution pays for itself. Preserve accumulation order. |
-| Session and scheduling | Resolve single-row dispatch and streaming fragment accuracy before full Session conversion. Defer automatic scheduling, state-commit fusion and cross-platform grouping. |
-
-Keep the separate [shared length checks](#rk1828-shared-runners-and-length-regression),
-[Qwen3.5 work](#rk1828-qwen35-08b-decode-gap), [recurrent precision](#rk1828-qwen-recurrent-precision)
-and [Rust/C++ comparison](#rk1828-rust-and-c-host-comparison) on their own tracks.
-
-## RK1828 execution efficiency
-
-⏸ **Deferred until Push 1 is published and the [five turnaround changes](docs/rk1828/performance/benchmark-turnaround.md#five-changes-after-push-1)
-have been evaluated.** Record accepted improvements and evidence for rejected
-ones before starting. Use the published baseline and the fastest correct
-matched control. The goal is a 10× improvement in a measured phase. First
-check which work could plausibly halve that phase on the critical path.
-Measure Prefill and Decode separately. A Session gap motivates a hypothesis
-but does not identify a kernel or establish an attainable speedup.
-
-Use the [Gemma comparisons](docs/rk1828/performance/context-scaling.md#gemma-width-capacity-and-placement)
-to separate capacity, width and placement. Hold the M1 graph and head placement
-fixed while changing the resident bank. Compare the same input at short and
-long output caps, charging setup separately. For Prefill vary history reuse
-and [llm.npu shape selection](#llmnpu-methods-to-revisit) independently before
-combining them. For Decode prioritize graph calls and completion waits given
-the [observed phase limits](docs/rk1828/performance/context-scaling.md#e4b-phase-limits).
-
-### Four black-box experiments
-
-Start with a real projection and its consumer at M1 and one multi-row width.
-Reuse prior probes. Change one factor at a time before testing interactions.
-
-| Priority | Hypothesis | Matched comparison |
+| 原工作 | RK 对照 | 本项目另需回答 |
 |---|---|---|
-| 1. Operator mapping | Equivalent expressions select different compiler paths. | Compare supported linear, matrix multiplication and equivalent 1×1 formulations on RK1828. Fix weights, scales, layout, rows, cores and placement. Compare W4, W6 and W8 as separate experiments. |
-| 2. Shape sensitivity | Tile or alignment boundaries cause abrupt latency changes. | Test adjacent dimensions around a suspected boundary. Compare equivalent reshapes and padded layouts at fixed useful work. Charge conversion, padding and the consumer. Start with [llm.npu §4](#llmnpu-methods-to-revisit). |
-| 3. Fusion and device dataflow | Removing graph boundaries avoids materialization or synchronization. | Compare separate graphs, device-resident handoff and a joined graph with identical cores. Separate port grouping and compact KV outputs from graph joining. Check compiler reports before attributing gains to fusion. |
-| 4. Multicore scaling | Partitioning and synchronization hide useful compute. | Fix graph boundaries and compare native 1/2/4/8-core execution with explicit splits. Include dispatch, transfers, waits, imbalance and reduction. Cross the best placement with the fusion control. |
+| §3.2 固定块长、按历史选择 Attention | R1、R2 固定 M 共享静态部分 | R6 同时改变 M/C 后，何时值得再多装图 |
+| §3.4 就绪子图按式（5）排序 | R3 在同一依赖图上比较顺序、流水和论文算法 | R5、R6 四卡争用主机时，最优图宽或顺序是否反转 |
+| §4 等价张量形状 | R4.2 固定有效工作量改前导维 | 接回下游后，编译器选出的实现还能否保留优势 |
+| §3.3 离群激活补偿 | R4.5 有条件开展 W8A8 独立实验 | 只有快速量化路径节省的时间足够时才考虑主机补算 |
 
-Use [tiered checks](docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier).
-Check outputs, live state, layout and memory before promotion. Time graph
-execution and the complete producer-to-consumer path separately. Preserve
-all graph holds. Record negative results, break-even sizes and reopening
-conditions. Fit a small latency model from visible graph, shape, precision
-and placement features. Test its choices against measured alternatives on
-unseen shapes and a second model before automating selection.
+## R1 历史容量与 KV
 
-### Where to apply the results
+- [x] **R1.1 基线。** E4B 42 层、90 张图，七对输出共 30 个 ID 全部匹配参考。
+  联合调度整轮合计 136.095→122.286 秒，历史写入减少 16.6%。64、1176 行写入反增
+  157.5%、8.9%。用 `specferry analyze performance --in-queue e4-placement-1230 --limit 30` 查原始对照。
+- [ ] **R1.2 分离 M 与 C。** 固定已有 384 行、追加 27 行。已测 M128/C1024 和 M32/C512，
+  TTFT 为 10.256、7.751 秒。补 M32/C1024，先固定 C 改 M，再固定 M 改 C。
+  当前图要求位置加两倍 M 不超过 C，排除 M128/C512。有效再查历史 896、448/449 与
+  960/961 相邻输入，513 行用 M1 收尾作对照。已有单次样本若换包、换放置或有波动须复测。
+- [ ] **R1.3 同步与状态。** 同形状比完整刷新和增量复用。逐层记扩容前后的槽数、旧值覆盖范围、
+  必需写入和耗时，核对新分配区域、换图、重置、追加及接近容量时的最后一次预测。
+  区分减少历史计算与减少传输。[9B 恢复](docs/rk1828/performance/decode-cost.md#重置和恢复旧对话时写多少-kv)
+  已过 L3 和 L0–3，补 H=2047。KV 字节不能代替延迟或 PCIe 总流量。
+- [ ] **R1.4 窗口与布局。** 局部层仅留窗口与重叠量，全局层留完整历史。核对旋转位置、
+  掩码、回绕和有效 KV。按[同容量对照](docs/rk1828/performance/context-scaling.md#注意力容量与布局)
+  区分补齐、掩码、端口 IO 和归约。只复用生命周期不重叠的存储。
 
-- **Useful compute.** Prioritize Qwen multi-row causal Prefill. Compare M64
-  and M128 across consecutive recurrent and attention layers. Isolate CPU
-  conversion and state updates, then compare chunkwise DeltaNet and device
-  recurrence against the [single-layer control](docs/rk1828/performance/context-scaling.md#qwen35-9b-first-recurrent-layer).
-  For Decode, separate the first M1 history refresh from steady M1 execution.
-- **Unused capacity.** Cross compiled capacity C, live history H and query
-  width M independently. Compare [matched attention controls](docs/rk1828/performance/context-scaling.md#attention-capacity-and-layout)
-  before tiling KV or changing the local window. Distinguish masked arithmetic
-  from graph-internal IO. Estimate whole-request savings before scaling up.
-- **History reuse and scheduling.** Vary retained history, new input and
-  output independently for chat, rewriting and document follow-ups. Compare
-  a fresh prefix with live KV and recurrent state. Price graph residency,
-  padding, width switches and state refresh once, wherever they occur.
-  Compare a single width, short M1 tails and a small set of widths including
-  powers of two against [chunk sharing](#llmnpu-methods-to-revisit).
+## R2 跨块共享静态子图
 
-## llm.npu methods to revisit
+- [x] **R2.1 权重与常驻对照。** 14B L0 W6 八核 FFN，M128/M1 双形状 357.65 MiB，
+  固定 M128 为 356.98 MiB。M128 逐位一致，切 M1 用 2.236 ms。SDK 拒绝外部指定权重内存。
+  同一图内共享权重、复用历史 KV 都不能证明跨块静态子图共享已经实现。
+- [ ] **R2.2 建立 §3.2 对照。** 先用 E4B 的 KV 生产层及对应读取层。固定 M、C 序列和放置，
+  比较整层多形状、每种 C 独立整层、只为 Attention 更换 C 而复用同层投影、归一化和 FFN。
+  再用相同拆分边界但不共享静态部分的版本分离拆图开销。每块仍计算自己的激活。
+- [ ] **R2.3 评估可用性。** 分列编译和建图、冷加载、每核峰值、常驻量、热执行、提交和中间写回。
+  若仅节省内存，须验证能否容纳更快的图组合。容量不够时报告局部结果，不能推算整模倍率。
+  在稠密模型通过后再查 14B 的路由与双宽 FFN。
 
-Apply the [engineering review rule](AGENTS.md#rk1828-engineering-and-research)
-after each series. Select one method from Xu et al., *Fast On-device LLM
-Inference with NPUs* (ASPLOS 2025) according to the observed limitation.
-Review these options at each milestone. Defer new experiments to the
-[execution efficiency study](#rk1828-execution-efficiency).
+## R3 依赖和乱序执行
 
-| Observed limitation | First adaptation on RK1828 |
-| --- | --- |
-| E4B ports scale with capacity even for bounded windows | After the [port and window checks](docs/rk1828/models/whole-model-coverage.md#reuse-across-context-lengths), compare §3.2 query chunk sharing with independent KV tiling. Separate padding, live memory, reductions and per-block calls. |
-| Padding or duplicated weights across lengths | Chunk-sharing graphs (§3.2). Share fixed-width linear and normalization graphs across chunks. Specialize attention by history length. Charge padding, graph residency and state migration. |
-| Idle NPU time while ready work exists | Out-of-order scheduling (§3.4). Compare dependency-aware ready-subgraph selection with the same graphs in order. Preserve causal KV and DeltaNet recurrence. |
-| Slow linear kernels at a fixed arithmetic workload | Equivalent tensor shapes (§4). Check outputs and time the complete consumer path including any layout conversion. |
-| Accuracy limits a worthwhile W8A8 path | Shadow outlier execution (§3.3), deferred until quantization is in scope. |
+- [x] **R3.1 基线。** [现有流水](docs/rk1828/performance/context-scaling.md#四卡连续层流水)已与逐块执行对照。
+  14B 同四项输入，尾行提前交付为 24.562–24.582 秒，异步 KV 为 21.440–21.979 秒。
+  这两项都未实现论文的就绪任务排序。
+- [ ] **R3.2 先查能否换序。** 用 14B 四段记录恢复块内依赖、前块 KV、缓冲区可写时刻和卡间交接。
+  在 9B 增加卷积、递归状态约束。记录就绪、获准执行、结果可见、后继提交及完成。
+  没有可交换任务或可省等待太少时，改查 R4。主机间隔不能证明设备空闲。
+- [ ] **R3.3 复现 §3.4。** 离线测节点耗时。在线仅对就绪任务按式（5）打分，
+  主机优先解锁更长的 NPU 工作，NPU 优先解锁较短的主机工作。同分沿用原序。
+  先验单卡与主机，再到两段、四段。同图比较先到先做、原流水、论文顺序与按剩余路径排序。
+  若仅首份 CPU 结果变早而下游未提前，不推广。四卡版本注明改编。
 
-Use the strongest validated SpecFerry path at that time. Match model,
-precision, requests and placement except for the variable under test.
-Separate cold setup, TTFT, Decode, end-to-end latency, memory and quality.
-Label partial reproductions as adaptations. The paper used a Qualcomm NPU
-for Prefill and a CPU Decode backend in its main evaluation.
+## R4 单块执行效率
 
-## Code organization
+### 四项黑盒实验
 
-The [runtime plan](docs/inference-runtime-plan.md) records the C++ configuration,
-loading, inference and supervision work. Directory migration and C++ loading/runtime extraction
-are accepted for the scoped SoC regressions. Native process supervision is accepted for the same requests; the Python
-adapter retains deployment and recovery policy. EP and SoC remain under
-`framework/devices/np101/api/`; future vendor intermediate
-representation (IR) support starts independently, without a speculative common platform layer.
+短输入可能只有一个块。固定二进制测调度，固定调度换图。分计图执行、布局恢复、必要传输、
+同步和接回下一层的总耗时。不可关闭的编译器优化不单独分摊收益。
 
-| Order | Status | Deliverable and acceptance |
+| 编号 | 现有证据 | 继续条件与对照 |
 |---|---|---|
-| Directory migration | ✅ | Sources, tools, tests, imports, build and documentation paths migrated. Both targets compile; 142 Python tests, four C++ CPU tests, 18 command entries and one SoC full-model request per model passed. |
-| EP hardware regression | ⏸ | The user accepted compilation-only for the 2026-11-11 migration. Reuse accepted OPT/Qwen requests when hardware becomes available; do not reopen performance exploration. |
-| 1. Configuration and contracts | ✅ Offline scope | OPT named execution/artifact objects, shared Qwen preparation validation, optional JSON inputs and documented ownership/default/override rules. Native formats, artifact checks and execution policy unchanged; standalone IO extraction stays with loader/supervisor work. |
-| 2. C++ loading and thin entry points | ✅ | Shared native request/report modules and typed model request loaders; thin commands retain existing arguments. Five CPU tests, 48 Python tests and both builds pass. |
-| 3. Shared inference runtime | ✅ Scoped SoC acceptance | Shared scheduling/reporting and model execution sessions; graph construction separated from state/runtime. OPT 17→16 and Qwen 96→16 passed with unchanged token/state outputs and NPU pool peaks. |
-| 4. Independent supervisor | ✅ Scoped SoC acceptance | Native process groups/readiness/deadlines/termination and verified companion deployment; 54 Python tests, five C++ tests and both builds pass. OPT/Qwen tokens/state and pool peaks match the prior run. Deployment, health sampling and recovery policy remain Python. |
+| R4.1 量化与算子表达 | [实测投影](docs/rk1828/performance/context-scaling.md#为什么权重位宽对整模和单图的影响不同)与 W6 合并递推门已有整模验证。旧 E4B 的 W6/W4 耗时比单卡 Session 1.47、四卡 SpecFerry 1.16，旧状态有异常 | W4/W6 各比本精度参考。固定量化权重、缩放、行数、布局、核数和放置，测线性、矩阵乘和等价 1×1 卷积。W8 按需 |
+| R4.2 等价形状 | 9B M64 L0 原形、8×8 等已筛，指令体积不同不能证明快。FFN 分片接回 L1 未稳定获益 | 按 §4 改前导维，保持有效行和计算量。另测索引、行置换与还原。改变 M 或补齐量归 R1。用[敏感案例](docs/rk1828/models/whole-model-coverage.md#session-输出对图写法的敏感性)提出假设 |
+| R4.3 图边界 | L0 输出、L1 投影、缓冲区借用及合图已有局部数据，未找到稳定逐位正确的扩测方案 | 同核比分图、卡内交接与合图。分开改端口分组和紧凑 KV，查实际编译结果。主机侧调度见 R3、R5 |
+| R4.4 多核 | 原双核输入投影编译崩溃。双核输出及合并门投影有数值差异，另一次 L2 改动在 L7 出现 KV 超差。旧四核方案不推广 | 仅在有新切分或精度解释时比较原生 1/2/4/8 核与显式拆分。计下发、等待、传输、不均衡和归约，验证单核及多核输出 |
 
-PR review: tracked-source-only EP/SoC builds (including explicit device-check binaries), 154 Python
-tests, five C++ CPU tests and 18 command help entries passed. Fixed malformed final-token parsing
-and buffered output-close error reporting; no model/operator changes or new hardware runs.
-Before public release, the owner must choose a repository license and confirm third-party material
-redistribution rights. EP hardware regression remains deferred as above. Do not treat a targeted
-credential scan as a complete security or licensing audit.
+先用 9B W4 C2048 的 M64 满块、17 行尾块及 M1，复用真实投影与[共享专家回放](framework/devices/rk1828/README.md#共享专家回放)。
+正确且快于波动才接回 L0–1、L0–3 和未参与选型的层，257 行追加一步检验状态。否则保留负结果。
+本机证据见 `.cache/reports/{graph-execution-1228,prefill-1229,five-width-1229}/`。
 
-Review follow-up: EP now uses the independent native guard, and SoC launch binds the
-selected deployment identity before execution. Local offline regression and both device builds
-are covered. Newly packaged OPT 17→16 and Qwen 96→16 passed SoC revalidation on 11-12, including
-numerics, release and kernel checks. EP hardware revalidation remains deferred.
+**R4.5 离群激活补偿，暂缓。** §3.3 依赖高效 W8A8 主体，不适用于当前 A16 的直接比较。
+独立证明 W8A8 可编、快且校准可用后，再按新授权比较无补偿、全补偿与只补敏感层。
+核算热点通道权重副本、缺页、同步及精度。保留[早期 W8A8 对照](docs/rk1828/performance/qwen.md#哪些场景下静态-w8a8-保留了答案)，
+先恢复留样贪心输出，降低递归和隐藏误差，不用混合精度掩盖异常。
 
-## Recommended execution order
+## R5 共享主机和设备放置
 
-This order covers the NP101 endpoint work. For RK1828 use the
-[model comparison sequence](#rk1828-model-comparison). The NP101 priority is
-endpoint-only state correction and local validation. Target-model calls,
-RPC, collaborative inference, tree candidates, wider contexts and new NP101 performance
-experiments are deferred. A supplied decision does not measure target-model acceptance.
+- [x] **R5.1 现象。** [同一批输入](docs/rk1828/performance/shared-host-prefill.md#相同输入在不同流水深度下需要不同的图宽)
+  从单卡四层换成双卡八层后，M128 从三个改进宽度中最快变成最慢。卡数和层数同时变化，
+  未证明 CPU 是原因。[四份递推回放](docs/rk1828/performance/shared-host-prefill.md#第一份何时完成)
+  也不能说明四段会同时请求主机。两卡拆开传输但串行更慢，重叠后才从 4.671 降到 4.453 秒。
+- [ ] **R5.2 验证争用。** 固定 9B 输入、历史、卡数和图集，只改主机执行次序、A76 递推线程、
+  A55 控制线程及分工。交叉测 M32/64/128，区分请求内部争用与外部负载。跟踪关、开、关检查扰动。
+  无同时就绪的工作则不开发更复杂的线程调度。
+- [ ] **R5.3 设备放置。** 先找本来就返回主机的数据，分清校验读回与推理必需传输。
+  对比原地执行、只按孤立耗时选设备和计入争用的放置。先测 CPU，再按需试 GPU 按头递推、
+  [片上 NPU 提前投影](docs/rk1828/experiments/qwen4-decode-followup-results.md#移动逐层嵌入投影)。
+  含排队、转换、PCIe、同步后仍有节省才扩大。不能从标称带宽推断饱和。
 
-| Order | Work | Acceptance and boundary |
+## R6 联合选图与调度
+
+- [x] **R6.1 已有选择器。** 9B 三宽可用。原 640 行阈值在 A/B/A 三请求中约慢 7.3%。
+  旧四请求即使事后逐条选 M64/M128，也仅比固定 M64 省约 1.45%。
+  新版四条留出输入约快 2%，长输入只有约 0.3%。14B 仅短历史用 M64。E4B 已联合选 M、C，
+  尚未根据主机竞争调整。见[整模依据](#目前的整模依据)。
+- [ ] **R6.2 选择策略。** 用 R1 的可恢复位置、实际新增行和失效区间，R2 的常驻成本，
+  R3–R5 的执行、交接及等待数据。分别考虑首块、中间块和尾块，比较固定宽度、长度阈值、
+  先选图后调度、先调度后选图与联合选择。只用决策时可知的数据，事后最佳仅估计上限。
+  若同一组合法候选的最优宽度不随调度变化，或优势低于波动，选更简单的方案。
+- [ ] **R6.3 图集。** 比补齐、M1 尾行、少数尺寸和[二进制拆尾](docs/rk1828/models/whole-model-coverage.md#多种图宽与尾块二进制分解)。
+  固定输出头与 M1 放置，分别计首次历史刷新、图切换、闲置图、稳定 Decode 和峰值内存。
+  确认证据充分才增加宽度，再决定预装、淘汰或在 fpga03 为后续请求异步补编。
+- [ ] **R6.4 验证。** 按对话留出。固定历史变新增量，再固定新增量变历史。分开完整重算、实际续聊、
+  固定输入回放。先 9B 后 14B，用未参与拟合的形状与第二个模型复核。记录累计与最坏退化，
+  含恢复、重算、加载和第二步。详见[对照和失败判据](docs/rk1828/performance/shared-host-prefill.md#论文对照和失败判据)。
+
+<a id="rk1828模型对照"></a>
+
+## R7 模型与独立对照
+
+**R7.1 范围。** [首次发布](docs/rk1828/models/whole-model-coverage.md#首批发布检查清单push-1)已合并。
+按[局部、扩大、整模](docs/rk1828/performance/benchmark-turnaround.md#选择测试层级)选测。
+先核同精度隐藏值、有效 KV、卷积、递推、路由及追加一步，再比真实生成、停止和回答质量。
+明确区分局部时间、冷加载、热 TTFT、第二步、Decode 和端到端。独立单卡图的排序不能代替整模。
+任何一段混用 SpecFerry 和 Session，整条只作诊断，不算收益、排名或覆盖。
+
+| 编号与模型 | 已验证范围 | 下次使用条件 |
 |---|---|---|
-| Complete ✅ | Complete-block sessions and bounded repetition | All-18 M8 passed the C512 two-turn retained/replay comparison and a resident 241/96/241-input collection, each with 16 outputs. Reuse these results; longer sessions, C1024 and hours of stability require a concrete need. |
-| 1 ✅ | Endpoint correction protocol | C++ revision-bound decisions, accepted versus consumed history, EOS/capacity and fail-closed execution are implemented and CPU-tested. See [contract](docs/endpoint-correction.md). |
-| 2 ✅ Scoped Qwen acceptance | All-18 M8 passed one zero/partial/full-acceptance sequence and fresh replay, with CPU token/state acceptance, released resources and clean kernel. EOS/capacity and invalid/stale decisions are CPU-tested. No target model or transport. |
-| Deferred ⏸ | Target-model integration, tree candidates and further optimization | Wait for an explicit new scope or useful vendor IR. Do not prebuild a universal compiler framework or tree-serving system. |
+| R7.2 Qwen3.5-9B | W4/W6 [状态检查](docs/rk1828/models/whole-model-coverage.md#一次执行内把当前行与历史分开)，[门投影](docs/rk1828/models/whole-model-coverage.md#qwen35-9b-投影精度)与当前行单独可见，257 行追加一步。W4 32 层已验 | 主测 W4。五宽版 M16 在 L3、M8 在 L11 首见隐藏值差异，不用于生成。续聊核对模板变化与截断 |
+| R7.3 Gemma4-E4B | W4 的 R1 整模已过。W6 [归一化与注意力](docs/rk1828/models/whole-model-coverage.md#gemma4-e4b-的归一化和注意力)已验 64、513 行加追加，五种长度与单卡 Session 生成 ID 相同 | 原 W6 M1 与新 M1 不同。长答及跨精度等价仍待验。新实验用 L19/L23 互换的已验放置 |
+| R7.4 Gemma4-14B-A4B | W6 静态 Attention 加双宽 FFN，C512/C2048 [四卡流水](docs/rk1828/performance/context-scaling.md#gemma4-14b-a4b-四卡流水)。短历史 M64 与长历史 M128 七项已测 | 长滑窗 M64 在位置 1088 起有差异，双宽 Attention 仍需查路由。保持原精度与静态对照 |
+| R7.5 Qwen3.5-0.8B | [新 L21](docs/rk1828/models/whole-model-coverage.md#qwen35-08b-多宽度可重复性)局部通过，W6 查过 128、81 行与追加 | 原 L21 危险图禁用。M64 保留 L8 串行。两道 M1 也答错的题单独查。按瓶颈选[块宽、求逆粒度和核数](docs/rk1828/deployment/inference-roadmap.md#分开考察-prefill-的三个变量) |
+| R7.6 Gemma4-12B | 容量对照。[本地 Session](docs/rk1828/models/deployment-history.md#gemma4-12b-本地-session)有双卡 W4、C2048 三段 W4/W6/W8 | 双卡 W6 和 Firefly C40960 排除。12B、14B 的 W8 C2048 仅在新放置解决容量时再试 |
+| R7.7 Qwen4-9B-A3B | 纯 SpecFerry 可用于 PLE、MoE 和闲置图对照 | 纯 Session 未通过。见 [R9](#r9-四卡-qwen4) |
 
-Keep split/shared DeltaNet projections retired from the formal path: independent state, mapped
-handoffs, separate commits and M1-only recurrence did not eliminate hangs. Preserve evidence and
-the original model; reopening requires a discriminating hypothesis or new SDK/IR support.
+**R7.3 设备限制。** 旧放置 90 图仅执行前 30 层也曾在第三张卡 L23 失败，释放未确认。
+重启后互换宽图 L19/L23，90 图整模与释放通过。原放置 78 图和 L23 提前加载的 90 图仅验证到
+30 层。不能认定硬件损坏或根因消除，不重跑旧故障组合。保留 `.cache/recovery/incidents.md`、
+`e4-isolate-p229CYy5` 与 `e4-layout-lFe3od0P` 证据，重新上板前按[监护要求](docs/rk1828/deployment/inference-roadmap.md#再次上板前)复核。
 
-The migrated SoC binaries passed Qwen 96-input/16-output and OPT 17-input/16-output requests,
-including numerics, release and kernel checks. This does not validate other configurations.
-Try at most three evidence-based candidates per optimization step; stop if none is useful.
-Pause small head-grouping, CPU state-copy and fixed-row-copy experiments. Complete execution
-comes before performance.
+**R7.4 路由和容量。** 动态索引的内部故障指令未知，故障图继续停用。已测 CPU 选路及双向传输、
+[L0/L5 残差复用](docs/rk1828/models/whole-model-coverage.md#gemma4-14b-a4b-主机选择专家)、M16/M128、
+连续块和增量 KV，30 层四卡已生成。独立加载输出头的分项和不能当作 TTFT。
+[旧包第 69、103 行](docs/rk1828/models/whole-model-coverage.md#gemma4-14b-a4b-数值边界)与新包分列，
+固定路由只作诊断。W6 C512 Decoder 权重 10565 MiB，其中 FFN 9667 MiB。旧头切法使卡 1/3
+核 7 达 667/700 MiB，不沿用。双宽 L0 路由余弦 0.864 的方案不推广。
 
-### Qwen prefill follow-up
+### 可并行的Session工作
 
-| Priority | Work | Decision gate |
-|---|---|---|
-| Deferred | Reduce duplicated M1/M8 embedded projection weights | Preserve complete-block numerics and decode speed. Previous split sharing failed; do not repeat it unchanged. Await better SDK/IR support or a new source-bound representation. |
-| Deferred | Remove measured hidden movement or redundant submissions | Explicit IO was about 0.56% of profiled prefill. Require collection-level gains; fewer Map/Unmap calls alone are insufficient. Keep fixed bindings and avoid runtime Verify. |
-| External | Lower-level performance attribution | Completion waits contain outstanding execution; they do not prove an IO bottleneck. Obtain actionable counters or IR before another broad optimization sweep. |
+**R7.8 独立基线。** 已查四款稠密模型本地精度与四包配置，配置不能说明实际内核调度。
+区分本地编译和厂商包、卡数、输出头、容量、回调和 KV 精度。E4B W8 需两卡与 token 回调。
+[两后端 12 轮](docs/rk1828/performance/context-scaling.md#多轮重算和实际复用)中 Session 逐轮重算，
+另有一条 384 行恢复。只补当前对照缺口，不重跑整张发布表。
 
-## S6: Qwen deployment, sessions and capacity
+14B 已核对 L0/L5，Rust 支持段间 FP16 行与四段 W6 M128 C2048。每段命令合计
+7.89–9.47 MiB，最大单任务小于 0.88 MiB。动态索引故障版停用。
+固定 8 槽和不用索引的 TopK 改变路由，仅供诊断。确定性排名初版 L0 超差，更换归约轴、
+沿输入维分两份后，原题、留出题及重置重答与 BF16 完整 ID 相同。128、384、1025 行和
+重算 164 行追问通过。原生 M128 可用，强制 52 行会改变首 ID。旧包结果不得替代新包。
+保留 `gemma-session-diagnostic-1854`、`gemma-reuse-0858`、`gemma-states-1113`、
+`gemma-{session-1031,resident-1044}` 的记录。
 
-| ID | Status | Next step and acceptance |
-|---|---|---|
-| S6.4.1 | 🟡 Text comparisons available | Align draft/target tokenizers, templates, end-of-sequence (EOS) behavior and effective generation policy. Similarity of four independent answers is not speculative acceptance rate. |
-| S6.4.2 | ✅ Current model fits | Bounded M1 and batched-FFN runs passed with 768 MiB Linux / 2048 MiB NPU. Account separately for weights, derived copies, attention key/value (KV) cache, recurrent state and actual SDK peaks; KV is not currently dominant. |
-| ↳ S6.4.2.1–2 | ✅ Weight reuse | Do not load raw weights already embedded in compiled graphs. Embedding and output head share one vocabulary matrix. Keep each application const/nonconst segment within 1 GiB; do not change `is_const` to bypass limits. |
-| ↳ S6.4.2.3 | ⏸ Alternatives if needed | If deployment or performance remains inadequate, evaluate other small models, mixture-of-experts models or existing quantized checkpoints against weights, operators, precision and target-model/tokenizer compatibility. No automatic downloads or general quantization research. |
-| S6.4.3–4 | ✅ Bounded model acceptance | Shared fully connected layers (FCL), mapped KV, joint DeltaNet state reads, M8/M16 feed-forward networks (FFN), normalization fusion and FFN state commit have evidence. Do not repeat local acceptance without a new gap. |
-| ↳ Batched DeltaNet capacity | ✅ Bounded complete-block coverage | All 18 layers pass C128/C512, long/full/reset requests with explicit 1408 MiB const and VIRTUAL spill. Long-term stability remains unmeasured; split projections remain rejected. |
-| ↳ Whole-model attribution | ✅ Main costs identified | Preserve low-overhead off/on/off evidence. FFN wrapper time includes state commit; completion waits do not establish an IO bottleneck. |
-| ↳ Natural conversation | ✅ Two-turn replay/retained comparison | All-18 M8 passed 28→20, retained 72→36 and reset/replayed 72→36, both turns ending at EOS. Turn 2 reused 47 committed positions and processed 25 new tokens. Tokens matched exactly; snapshots passed unchanged tolerances but were not bitwise identical. Mean TTFT was 11.955 s retained versus 21.312 s replay. Preserve the exact template/token prefix; broader quality remains unmeasured. |
-| S6.1 | 🟡 Context coverage differs by model | OPT original-layout C128/C256 boundaries, full-capacity rejection and reset passed; bounded C512 short/long passed, four-turn replay did not. Qwen C128 and C512 96→16 / 241→16 passed. On 11-12, two C512 241→16 requests reproduced tokens/reset snapshots bitwise; 512 inputs filled all KV positions and stopped correctly at capacity. C1024 remains untested. |
-| S6.2 | 🟡 Bounded repetition passed | All-18 M8 passed resident C512 241→16 / reset 96→16 / reset 241→16. Repeated long tokens and checked snapshots matched bitwise; TTFT changed by +0.41%. Numerics, release and kernel checks passed. More repetitions and hours of stability remain deferred; this is bounded acceptance. |
-| S6.3 | ⏸ | Lightweight command-line service only when integration or user access needs it. |
-| S6.5 | 🟡 C++ continuation accepted for two turns | Model-owned history and fail-closed exact-prefix checks are integrated and accepted on all-18 M8; default generation still resets. Preserve attention KV plus recurrent/convolution state. The local correction/replay baseline is accepted below. A persistent CLI/network protocol, longer conversations and faster rollback remain separate work; cross-request batching and concurrency stay deferred. |
+**R7.9 公共执行器。** 声明几何尺寸、EOS、状态精度与布局，复用注册、IO 和报告。
+非零偏移比保留与重放，末位只测一次预测。扩容逐核核算并检查续写。
+[旧 Qwen 递推](docs/rk1828/performance/qwen.md)需连续两块及 M1 保留 FP32 DeltaNet 状态，
+晚餐请求输出相同仍有递归及 logits 离群值。修正后依次查 C128 整模、C512 生成与重置。
+[Rust/C++ 对照](docs/specferry.md#后端实现对照)已验 12B 的 ID、停止与释放，新对照须匹配 SDK、
+图绑定、同步、放置、请求和构建模式。
 
-## S7: Correction, collaboration and tree candidates
+## R8 Decode
 
-| ID | Status | Next step and acceptance |
-|---|---|---|
-| S7.1 / S7.1.1 | ✅ Local C++ contract | Session-local revisions, pending/accepted/consumed distinction, replacement/bonus tokens, EOS/capacity/reset and failure semantics are implemented. No network protocol or target inference. |
-| S7.2 | ✅ Local loop; bounded Qwen acceptance | One C512 all-18 M8 process passed draft, zero acceptance, partial acceptance, full acceptance and fresh replay (12 generated tokens). CPU tests cover EOS/capacity, stale decisions and failure invalidation. No measured speculative acceptance rate. |
-| ↳ S7.2.1 | ⏸ Separate OPT hardware coverage | Shared CPU contract covers fixed short traces and unconsumed final tokens. OPT device-specific correction remains unvalidated; mapped-slot continuation stays disabled. |
-| ↳ S7.2.2 | ✅ Bounded reset/replay baseline | Existing reset reconstructs state from the corrected prefix without device snapshots or extra graphs. Checked hidden/recurrent/KV snapshots pass unchanged tolerances; retained versus fresh replay tokens match but state is not bitwise identical. Checkpoint/partial-recompute alternatives remain deferred. |
-| S7.3.1 | ⏸ Target-model baseline | Verify model, quantization, execution backend, concurrency, input/output lengths and throughput. Remeasure acceptance after quantization changes rather than carrying over BF16 assumptions. |
-| S7.3.2 / S7.3.2.1 | 🧩 Correction loop first | Begin with four draft candidates, then eight only if useful. Measure average accepted length, zero-acceptance rate and draft/verification/communication/rollback costs; derive break-even and speedup thresholds from the matching NP101 model. |
-| S7.3.3 | 🌐 Target verification ready | Compare target-only and collaborative execution under the same request/policy, including TTFT, decode and end-to-end time; include a DGX-local draft baseline. |
-| S7.4.1 | ⏸ Tree design | Define token/parent/depth/score and bounded node budgets for a single-model tree; check top-k capability/cost beyond the greedy head. |
-| S7.4.2 | 🧩 State rollback first | Share one set of weights and reuse prefixes path by path; budget recurrent/convolution/KV snapshots and temporary peaks. Do not assume aliasing or parallelism is supported. |
-| S7.4.3–4 | 🌐 Target tree verification ready | Define tree masks, positions, accepted paths and mixed recurrent state. Compare chains and small trees at a fixed candidate budget; sequential path verification is not parallel tree verification. |
+见[首步和分项计时](docs/rk1828/performance/decode-cost.md)。正式实现、改默认调度和推广补丁均待讨论。
 
-## S3–S4: Memory and lower-level interfaces
+- **R8.1 首次切换。** 短答中，9B 在同一张 M1 图已保有有效前缀时可只补变化的行。四层验证已完成，专门为此预先写入会亏。E4B 最后一行用 M1 会推迟首词，须同时看前两步和请求总耗时。
+- **R8.2 稳定步。** 9B W4 固定 M64 的写作回放中，静态包和六形状包后续步均值
+  393.82、411.21 ms（两题合计 116 步）。加载顺序与放置不同，不归为单独的图数代价。
+  见 `.cache/reports/q9-probe-retry-1229/`。0.8B 固定历史拆递归与投影，复验完整续聊。
+  Gemma4-14B-A4B 新部署已核对两种宽度的路由和跨窗状态，旧包异常保留。后续步优先查注意力图和读写，[旧包分项](docs/rk1828/performance/decode-cost.md#moe-的读写与选择专家)中的 CPU 选路仅约 0.21 ms，不能据此估计新包收益。
+  长答优先试容量较小的注意力图及分块成本，再查递推层中投影到 FFN 的读写与等待。保持同一历史、生成 ID 和状态，先固定连续层输入，最后由自然生成确认。详见[判定条件](docs/rk1828/performance/decode-cost.md#下一次该验证什么)。
+- [ ] **R8.3 单模型推测解码。** [历史匹配回放](docs/rk1828/performance/decode-cost.md#成本上限怎样计算)仅估算候选。先用留出任务复算，再决定是否验证 M4。三个候选须有四行预测，对照 M1 检查接受 0–3 个后恢复及续写。整轮包含搜索、换图、纠正和额外 Prefill。禁止把调用次数减少当成实测提速。
+  低命中或短答允许始终用 M1，不启动草稿模型、树候选或 NP101 协同。
 
-| ID | Status | Reopening or progression condition |
-|---|---|---|
-| S3.1 | 🟡 Accounting available; SDK storage opaque | Record application weights/copies/state and actual SYSTEM peaks for each new candidate; file size alone is insufficient. |
-| S3.2.1–3 | ⏸ External OPT FFN weights | Public filter ports did not preserve dynamic-weight semantics; the MatMul workaround was correct but slow. Reopen only with a new sharing contract, IR or different-model evidence. |
-| S3.3 | ✅ OPT shared output / FP16 validated | Qwen recurrent state needs separate treatment; do not simply reduce it to FP16. |
-| S3.4 | 🟡 Extend context on demand | OPT C1024 remains untested. Measure state budgets and workload value first; do not assume KV dominates. |
-| S4.1–2 | 🌐 Useful observation interfaces | Separate submission, execution, completion wait and internal movement. Establish counter units, clocks, coverage and perturbation. Old SoC VPD profiling heavily distorts execution; CPU perf is not an NPU pipeline view. |
-| S4.3 | Ongoing | Record each hang, direct-memory-access timeout and storage fault independently. Do not repeat lockup experiments without a new hypothesis or infer root cause from a static Delay branch. |
-| S4.4 / S4.4.1 | 🌐 Vendor IR | Establish IR level, import/export, compilation/execution, memory and observability contracts. First round-trip one unchanged layer, then one local edit; choose infrastructure after seeing the interface. |
+<a id="rk1828四卡qwen4"></a>
 
-## S8: Environment and recovery
+## R9 四卡 Qwen4
 
-| ID | Status | Boundary |
-|---|---|---|
-| S8.1 | ✅ Controls passed after 11-10 power cycle | Six-tensor IO and three-input decoder controls passed numerics, release, full kernel and 10 s observation. Keep old incidents; storage root cause is unresolved. |
-| S8.2.1–6 | 🟡 Layout comparison complete; long-request fault unresolved | With 512 MiB Linux, long requests failed using both 2304 and 1792 MiB pools. Prioritize Qwen on 768 MiB / 2048 MiB; do not repeat comparisons that cannot distinguish hypotheses. |
-| S8.3–4 | ⏸ | Full-pool/DLA coverage and internal v106 audit require a new need or matching-SDK evidence. |
-| S8.5.1 | 🔜 Offline confirmation | Establish ownership, CPU/NPU reachability and ordinary-tensor allocation contracts for a second DDR region. Exclude memory-mapped IO, firmware and reserved ranges. |
-| S8.5.2–4 | 🧩 Region identified and main pool stable | Leave the main pool unchanged. Test 4 MiB allocation/read/write/release, then small cross-pool computation, then 16/64 MiB real weights. Do not force allocation by filling the main pool, cross reserved holes or bypass budgets. |
-| S8.5.5 | 🌐 More DDR or a new configuration | Within the visible 3 GiB window, even 512 MiB Linux plus all unknown 248 MiB tail space gives only about 2.49 GiB. Reaching 2.7 GiB requires additional evidence. No tensor spanning discontiguous regions in the first implementation. |
+**R9.1 独立 SpecFerry。** 见[性能演进](docs/rk1828/performance/qwen4-history.md)和[板测要求](docs/rk1828/deployment/inference-roadmap.md#再次上板前)。保留已验证W8A16，W4A16另设参考。[晚餐回答](docs/rk1828/experiments/qwen4-decode-results.md#w4a16-验证与固定历史)说明仅匹配BF16前缀不足以判定质量。
 
-Reuse agreed recovery controls; never restore deleted convolution checks. Follow the ledger's
-bounded isolated-SoC-hang retry rule, stopping after three consecutive failures of the same
-experiment. SDHCI/EXT4/Oops or unreleased resources stop board work. Preparation and inference
-budgets are separate and cannot be extended while running.
+### 下一批测试
 
-## Closed or deferred investigations
+仅在重启本项研究时执行。复用[C512发布版](docs/rk1828/models/model-portfolio.md#发布版功能统计)和[C2048合图](docs/rk1828/performance/context-scaling.md#c2048-下-qwen4-的紧凑-kv-与相邻层合图)。固定执行器版本，同一程序W4/W6/W8短状态比较已过，旧版W6/W8有差异。新调度先查有效KV、卷积、隐藏状态、路由和续写，另审自由回答。
 
-| IDs / direction | Decision |
+先在同精度内固定词表头、FP32递归、CPU亲和性及输入ID，比[四线程对照](docs/rk1828/experiments/qwen4-decode-results.md#w4a16-验证与固定历史)和[成对调度](docs/rk1828/experiments/qwen4-decode-investigation-results.md#四卡验收)。15步强制输入与96/16自由生成分列。换精度要重新查绑定、放置与正确性。
+
+**空闲上下文。** 保持[紧凑KV的M1合图](docs/rk1828/experiments/qwen4-phase-handoff.md#单组图常驻的四卡生成)、39个在途位置和深度1。先验替换L7后仍保留紧凑KV、借用的L6行和W16输入混合器。[L6–7回放](docs/rk1828/experiments/qwen4-graph-design.md#连续-l6-和-l7-解码)只证明原条件下等价。
+
+- A用原L7，B把注意力核心和后段合图，C在B同卡多放一张全闲图，优先放回拆下的紧凑核心。禁止重置或调用闲图。先逐方案核算内存。
+- B比A测净收益，B比C测闲图代价。加载活跃图后交替B/C。记L2–3等未变工作线程、图调用、读写、首次释放、发送阻塞和清空耗时。C对A仍有绑定尺寸与代码差异。[闲置对照](docs/rk1828/experiments/qwen4-contention.md#闲置图常驻)不能线性预测减图收益。
+- 测96/16和384/16。删一张的差异低于波动时，仅邻层影响可复现才试小组配对。含重置和摊销准备的端到端改善超出波动才扩大，暂缓十层推广。
+
+### 正确性与回答质量
+
+- 运算不变时，39/2与**同精度**参考逐位比隐藏行、logits、有效KV、掩码、嵌入历史、卷积及递归状态。查重置和续写，仅ID一致不足以采纳新调度。
+- 跨精度保留首个分歧ID、相对误差、原回答和路由证据，区分估算专家集合和实测ID。统一模板、停止策略与输出预算，按任务和参考判完整独立贪心回答，措辞不同于BF16也可能正确。
+- 事实、邮件、EOS问题按需抽取[C512九条请求](docs/rk1828/performance/context-pilots.md#负载)，改调度不全跑。
+
+### 暂缓工作与重启条件
+
+| 方向 | 条件与任务 |
 |---|---|
-| S1.1–3 | Batched convolution selection helped; FFN Verify caching is retired. Do not keep increasing convolution coverage. |
-| S1.4 | Fused-graph initialization failed; wait for a new SDK/IR. |
-| S2.1–4 | KV output optimized. Attention layout and selective transpose–GEMM–transpose (TTGT) gave no robust gain; do not proactively investigate historical performance drift. |
-| S5.1–2 | Embedding/read organization, deployment checksums and startup metadata checks are in use. Prefetch/CPU overlap gave no robust gain. |
-| S5.3 | Parallel Verify lacks thread-safety and shared-budget validation; it is not a default solution. |
-| Multi-request batching, general quantization, training | Deferred; retain one endpoint/one request. Scope alternatives or IR work separately. |
+| 运行与放置 | 闲图代价复现时，尽量固定绑定单改空闲上下文数量。镜像目标卡，用[同负载探针](docs/rk1828/experiments/qwen4-contention.md#待做探测)分开测纯图和纯端口。先核代理及主机开销 |
+| 共用关键阶段 | 每次改动重排L18–19、L38–39、L10–11，负载下目标19 ms/行。前段拆分成为瓶颈时再查。保留38→39设备行测L39打包输出。用当前步及首尾耗时重算[四层预算](docs/rk1828/experiments/qwen4-phase-results.md#四卡解码预算) |
+| 宽Prefill和共享图 | 仅提前释放或降低争用能抵消等8行的时间时重试四段M8。[十段初筛](docs/rk1828/experiments/qwen4-phase-scaling.md#流水线初筛)仅作预测。释放方式变动后分测窗口和深度，遵守[放置限制](docs/rk1828/experiments/qwen4-phase-handoff.md#选择性放置估算) |
+| 精度与路由 | 保留第36、78行[W8偏移](docs/rk1828/experiments/qwen4-graph-design.md#l37-的-w8-混合器偏差)、L7第8/9名差距及[位置108同分](docs/rk1828/experiments/qwen4-decode-investigation-results.md#数值差异何时改变路由)。复验留样历史及可见的实际ID。缩短历史前换请求查[L3位置97差异](docs/rk1828/experiments/qwen4-graph-design.md#共享分块与跨容量切换) |
+| 交接与递归 | 固定图和队列比借行。M1已借行，保留其注入缩放。[M4选择器](docs/rk1828/experiments/qwen4-graph-design.md#l47-设备输入复用)仅局部。直接M8门、分组门和动态后段未验收。正确完整设备路径胜出前保留[CPU更新](docs/rk1828/performance/context-pilots.md#投影后的-m8-deltanet) |
+| 多核及混合放置 | 双核MoE须比借行交接便宜且精度一致。L30–31限局部验证。仅收益覆盖重分配才重试[混合放置](docs/rk1828/performance/qwen4-decode-gap.md#双卡初筛)，保留累加顺序 |
+| Session与调度 | 先解决单行下发与流式片段精度，再转整模。暂缓自动调度、状态提交融合和跨平台分组 |
+
+<a id="p1e-qwen4-9b-a3b-session"></a>
+
+### R9.2 纯 Session
+
+12 月 27 日混合执行卸载卡住，重启后四卡冷、热及联合验证通过，仅覆盖当次检查。
+旧放置、旧控制器和下述失败路径继续禁用。默认跳过，须有新证据和独立安全方案才依次开展。
+
+- [x] 复核[历史对照](docs/rk1828/models/whole-model-coverage.md#qwen4-9b-a3b-session)。双层重复清除、八核L1–7和故障尾段用例仍停用。
+- [ ] 保留L3 W8 C128独立M128与配对形状对照。分离掩码、状态处理与显式路由Softmax或exUnifiedMoE。
+- [ ] L0 DeltaNet单图须有原生递归状态控制，对照固定4行FP32。合并注意力不能证明独立重置。
+- [ ] [回调诊断](docs/rk1828/models/whole-model-coverage.md#qwen4-session-回调)已修少一条EOS记录。保留96+15历史与单次111行一致，SpecFerry参考仍有离群值。拆查L0、逐层嵌入（PLE）及首次状态更新。API返回0也查输出回调。
+- [ ] 须纯Session生成。此前十段混用了SpecFerry L0及PLE，两个ID正确不足以证明生成、数值或卸载安全。输出头、末两段和L4–39分别释放通过。固定L3输入，区分仅常驻L1–3与实际执行前端。恢复后仅评估**不同放置**，卸载前保留暂定ID和跟踪。[禁重试原故障路径](docs/rk1828/models/whole-model-coverage.md#qwen4-混合-session-卸载故障与停用限制)。W4/W6 L1–39仅离线规划，混合结果不计入任一后端。
+
+<a id="测试流程"></a>
+
+## 公共工具与测试流程
+
+### CLI 迭代
+
+- [ ] **同步编译机的原生 CLI 与 Python 适配器。** 导出前识别本地与 fpga03 的版本差异，
+  按需同步并验证协议兼容性。已排队和正在运行的任务固定原版本，更新失败保留可用版本。
+
+**I1 已交付。** [工作流](docs/cli/workflows.md)覆盖队列状态、异常识别、自选列、配对分析、
+分层 Prefill、图切换及内存。已离线核对 `q9-prefix-1228`、`q9-dynamic-board-1228`。
+`analyze performance` 新增 E4B 的 M/C 块数、KV 写入和配对倍率，已读七对整模、四项局部。
+局部、混合、输出不符或释放未确认的记录不给倍率。新解析先读同份记录，换执行器先用原图对照。
+
+- [x] **缩短实验等待（已交付范围）。** 默认 Release、按需 Debug，公共比较器和报告已合并。
+  [原队列](docs/rk1828/performance/benchmark-turnaround.md#12-月-29-日分层验证耗时)及本机
+  `.cache/reports/turnaround-1229/README.md` 记录测试范围。NP101 只做过离线检查。
+  RK 共用加载和独立监护实验另存，未启用提前放行。原方案在 `.cache/work/archive/specferry-validation-turnaround-persistent-20261229.md`。
+
+- [x] [公共实验报告](docs/cli/reports.md)支持命令、Rust 和 Python 写入，已有调度记录、平台监护和原始附件各自保留。每次 PR 前复核常用字段和自定义扩展，按价值选择旧格式，避免逐个实验增加解析器。
+
+- [x] **三级验证统计。** `specferry analyze coverage --view validation --features` 按方案、部署和负载区分[三级验证](docs/rk1828/performance/benchmark-turnaround.md#选择测试层级)，分别统计状态、ID 和回答。混合路径不计合格覆盖。
+
+**I2 队列和报告。** 观察外部队列不取得调度权。待办按依赖分别实施。
+
+| 编号 | 状态与功能 | 验收要求 |
+|---|---|---|
+| I2.1 | 已有单队列摘要、跨队列只读查询，按新格式复核 | 区分完成、失败、跳过、故障停机、释放与有效测量。摘要显示剩余时间或无法估算的原因，保留单位、未知、省略数和结构化错误。按真实加载去重，分列累计和实际历时 |
+| I2.2 | 待做，`manage queues` 整组插队 | 仅限支持控制的队列。按位置插入待测组，不打断当前任务。两次交接均查释放、健康与独占。结束后续跑原队列，避免重复。数值异常只跳过依赖项，硬件故障或释放不明停机 |
+| I2.3 | 待做，`manage jobs` 安全停止 | 不再下发新请求，当前请求完成后卸载并核实释放，保留已完成结果。区分用户停止和紧急故障，后者仍立即处理 |
+| I2.4 | 按需扩充分析 | 唯一报告自动识别，多项列候选，错标签列合法值。检查截断表、旧报告和 NP101 记录。按 R3、R8 实际样本补依赖等待、历史匹配成本，标明估算和实测 |
+| I2.5 | 再遇到时提醒，TSV 负载身份 | 同一 TSV 跨模型或部署复用，或预览无法确认分词器与历史语义时，提示评估可选身份声明。缺声明不代表已核实 |
+
+**I3 部署与多轮请求。** [同组加载与状态恢复](docs/rk1828/performance/benchmark-turnaround.md#push-1-后的五项改动)已有局部实测，[加载统计](docs/rk1828/performance/benchmark-turnaround.md#12-月-2627-日加载统计)按进程计一次准备。下列为按部署核对的要求，命令可用不代表每种部署已验证。
+
+- **I3.1 调度。** 预览列缺失的部署、负载、执行与监护配置。[多轮请求计划](docs/cli/workloads.md#在同一部署上运行多轮对话)已接纯SpecFerry Qwen3.5-9B W4四卡C2048 M128。换部署先核对独立与合组A/B/A重置。图、权重、会话状态各有复用条件，重编默认重载。按加载次数和含释放总耗时判断常驻服务是否值得。 M64 按需加载已做模拟预览，须用新监护验收续聊，再核 14B W6。
+- **I3.2 长答。** 优先用已释放的合格短测。支持请求交接的同一受监护进程可用刚完成的同条件短测暂选预列上限，按[Decode估时规则](docs/rk1828/models/whole-model-coverage.md#decode-准入)（默认60 s）、容量及剩余总时限筛选。默认自动取最大合格值，提交可指定，运行中允许人或程序在请求间选择、跳过或收尾。拒绝超限和过期操作，限时等待。整组延迟释放和健康检查通过才可正式统计或跨批复用。换部署先查超时、重置和释放失败，不开放任意插单。
+- **I3.3 负载。** 沿用[改写 2 轮、会议摘要 3 轮、问答 4 轮、写作 3 轮](docs/cli/workloads.md#主样本和留样)，先改写与问答。用[百炼 Trace A 和 WildChat](docs/cli/workloads.md#两种公开样本)分别研究共享前缀和脱敏正文，不据此估计端侧用户占比。短测用于检查。区分真实回答、固定历史回放和独立重置。先用 9B W4 C2048 固定增量变历史、固定历史变增量，测变长 Attention。Qwen4 W8 C128 的保留与重算仅作独立对照。
+
+**I4 代码组织与发布。** [语言与模块分工](docs/development.md#代码分工与迁移取舍)已审查。
+RK1828 由 Rust 负责离线任务编排，Python 适配器仅在需要模型库或厂商接口时加载。
+ 见[执行层迁移记录](docs/inference-runtime-plan.md)。原PR已查EP/SoC构建、154项Python、5项CPU、18个帮助入口，修正末token解析及关闭输出错误。该迁移的EP设备测试暂缓。公开再分发前由所有者选择许可并核对第三方权利。NP101适配器与未来厂商IR接入保持独立。
+CLI 自身用 `make cli`，离线测试用 `make test-cli FILTER=名称`。记录见
+`.cache/work/handoffs/cli-additions.md`，发布前执行 [AGENTS.md](AGENTS.md#每次-pr-前) 中的检查。
+
+## NP101端侧执行顺序
+
+按[平台现状](docs/np101-status.md)和[恢复要求](docs/np101-recovery.md)单独维护。
+本次按当前工作区记录重新编排，未重新上板。N1、N2 的有限验证已完成，目标模型、RPC、树候选、
+更长上下文及新性能实验暂缓。旧记录栏用于追查原始证据，不能以预给决策推算接受率。
+
+迁移后SoC程序通过Qwen 96/16、OPT 17/16的数值、释放及内核检查，不外推。先完整执行再优化，每步最多试3个有依据的候选，无效即停。暂缓小规模输出头分组、CPU状态和固定行复制。
+
+### N1 部署、会话与容量
+
+| 编号 | 原记录 | 现状及条件 |
+|---|---|---|
+| N1.1 | S6.4.1 | 已有文本对照。核对草稿和目标模型分词器、模板、EOS及实际生成策略。4组独立回答相似度不能当接受率 |
+| N1.2 | S6.4.2 | ✅ Linux 768 MiB / NPU 2048 MiB下M1、批量FFN有限验证通过。分计权重、派生副本、KV、递归状态及SDK峰值，当前KV非主因 |
+| N1.3 | S6.4.2.1–2 | ✅ 已内嵌的权重不另载，嵌入与输出头共用词表。常量/非常量各限1 GiB，禁改`is_const`绕过 |
+| N1.4 | S6.4.2.3 | 暂缓。部署或性能仍不足时按权重、算子、精度、目标模型及分词器兼容性评估小模型、MoE或已有量化模型，不自动下载或做通用量化研究 |
+| N1.5 | S6.4.3–4 | ✅ 共享FCL、映射KV、DeltaNet联合读状态、M8/M16 FFN、归一化融合及FFN状态提交有证据，无新问题不重复局部验收 |
+| N1.6 | 批量DeltaNet容量 | ✅ 18层全部使用显式1408 MiB常量和VIRTUAL溢出，C128/C512、长请求、满容量和重置通过。长稳未测，拆投影仍排除 |
+| N1.7 | 整模开销 | ✅ 保留低开销关/开/关记录。FFN外层含状态提交，完成等待不能证明IO瓶颈 |
+| N1.8 | 自然对话 | ✅ 18层全M8，28→20，保留72→36及重置回放72→36，两轮均EOS。第二轮复用47个已提交位置，新增25个token。token一致，快照按原容差通过但非逐位相同。平均TTFT保留11.955 s、回放21.312 s。保留精确模板和前缀，未测广泛质量 |
+| N1.9 | S6.1 | OPT原布局通过C128/C256边界、满容量拒绝与重置，C512长短通过、四轮未过。Qwen C128和C512的96→16 / 241→16通过。11-12两次C512 241→16的token及重置快照逐位一致，512输入填满KV按容量停止。C1024未测 |
+| N1.10 | S6.2 | 18层全M8常驻C512依次241→16、重置96→16、重置241→16。重复长请求token及所查快照逐位一致，TTFT变化+0.41%，数值、释放、内核通过。更多重复和数小时稳定性暂缓 |
+| N1.11 | S6.3 | 暂缓。集成或用户访问确有需要时做轻量命令行服务 |
+| N1.12 | S6.5 | 18层全M8的C++双轮续写已验。模型持有历史，前缀不完全匹配即拒绝，默认生成仍重置。保留KV、递归和卷积状态。纠正见下。持久CLI或网络协议、更长对话与快速回滚另议，跨请求批处理及并发暂缓 |
+
+DeltaNet拆分及共享投影在独立状态、映射交接、单独提交和仅M1递归下仍挂起，保留证据和原模型，正式路径禁用。仅有能区分原因的新假设或新SDK/IR才重试。
+
+| 编号 | 暂缓项 | 重启条件 |
+|---|---|---|
+| N1.13 | 暂缓减少M1/M8内嵌投影重复权重 | 保完整块数值和Decode速度。旧拆分共享失败，不原样重试。等更合适SDK/IR或绑定权重来源的新表示 |
+| N1.14 | 暂缓减少隐藏搬运或冗余提交 | 显式IO约占Prefill的0.56%，需整批收益，少调Map/Unmap不足。固定绑定，运行时不做Verify |
+| N1.15 | 外部依赖，底层耗时 | 等待含未完成计算，不证明IO瓶颈。有可用计数器或IR后再大范围试验 |
+
+### N2 纠正、协同与树候选
+
+先按[CPU 验证约定](docs/endpoint-correction.md)区分已接受和已消费历史。仅在目标模型和传输可用后测协同。
+
+| 编号 | 原记录 | 现状及条件 |
+|---|---|---|
+| N2.1 | S7.1 / S7.1.1 | ✅ C++本地会话版本、待定/接受/已消费、替换及额外token、EOS、容量、重置与失败语义均已实现。无网络和目标推理 |
+| N2.2 | S7.2 | ✅ 同一C512全18层M8进程完成草拟、零/部分/全接受和新回放，共生成12个token。CPU测EOS、容量、过期及失败作废。未实测接受率 |
+| N2.3 | S7.2.1 | 暂缓。共用CPU约定覆盖固定短序列、末token未消费。OPT设备纠正未验，映射槽续写仍禁用 |
+| N2.4 | S7.2.2 | ✅ 以纠正后前缀重置重算，无设备快照或额外图。隐藏、递归、KV快照按原容差通过。保留与重放token一致，状态非逐位一致。检查点及部分重算暂缓 |
+| N2.5 | S7.3.1 | 暂缓。核对目标模型、量化、后端、并发、输入输出长度和吞吐。改量化重测接受率，不能沿用BF16假设 |
+| N2.6 | S7.3.2 / S7.3.2.1 | 先完成纠正循环。草稿先4个候选，有效再8个。测平均接受长度、零接受率和草拟/验证/通信/回滚成本，按对应NP101模型算盈亏平衡点及提速门槛 |
+| N2.7 | S7.3.3 | 待目标验证就绪。同请求、同策略比目标单跑和协同的TTFT、Decode与端到端，含DGX本地草稿对照 |
+| N2.8 | S7.4.1 | 暂缓。单模型树定义token、父节点、深度、分数和节点上限。评估贪心头之外的TopK能力和成本 |
+| N2.9 | S7.4.2 | 先解决回滚。共享权重、逐路径复用前缀，预算递归、卷积、KV快照和临时峰值。不假设支持别名或并行 |
+| N2.10 | S7.4.3–4 | 待目标树验证就绪。定义树掩码、位置、接受路径和混合递归状态。等候选预算比链和小树，顺序验路径不能算并行验树 |
+
+### N3 内存与底层接口
+
+| 编号 | 原记录 | 进展或重启条件 |
+|---|---|---|
+| N3.1 | S3.1 | 已有核算，SDK存储仍不透明。每个新候选记录权重、副本、状态和SYSTEM实峰，不能只看文件大小 |
+| N3.2 | S3.2.1–3 | 暂缓外置OPT FFN权重。公开滤波端口未保留动态权重语义，MatMul正确但慢。等新共享约定、IR或其他模型证据 |
+| N3.3 | S3.3 | ✅ OPT共享输出和FP16已验。Qwen递归状态单独处理，勿直接降至FP16 |
+| N3.4 | S3.4 | 按需扩上下文。OPT C1024未测，先查状态预算和负载价值，不预设KV主导 |
+| N3.5 | S4.1–2 | 待可用观测接口。分开提交、执行、完成等待及内部搬运，核对计数器单位、时钟、覆盖和扰动。旧SoC VPD严重干扰，CPU perf看不到NPU流水 |
+| N3.6 | S4.3 | 持续逐次记挂起、DMA超时和存储故障。无新假设不重复卡死实验，不凭静态Delay分支断定原因 |
+| N3.7 | S4.4 / S4.4.1 | 等厂商IR。先确认层级、导入导出、编译执行、内存和观测约定。先原样往返一层再局部改一次，看接口选基础设施 |
+
+### N4 环境与恢复
+
+| 编号 | 原记录 | 进展或条件 |
+|---|---|---|
+| N4.1 | S8.1 | ✅ 11-10断电重启后，六张量IO和三输入Decoder通过数值、释放、完整内核及10 s观察。保留旧事件，存储根因未解 |
+| N4.2 | S8.2.1–6 | 布局已比，长请求故障未解。Linux 512 MiB时2304和1792 MiB池均失败。优先768/2048 MiB的Qwen，不重做无法区分假设的比较 |
+| N4.3 | S8.3–4 | 暂缓。全池、DLA及v106内部分析需新需求或匹配SDK证据 |
+| N4.4 | S8.5.1 | 离线确认第二DDR区归属、CPU/NPU可达及普通张量分配约定，排除映射IO、固件与保留区 |
+| N4.5 | S8.5.2–4 | 待区域明确且主池稳定。主池不动，先4 MiB分配、读写与释放，再小型跨池计算，最后16/64 MiB真实权重。禁填满主池强迫分配、跨保留空洞或绕过预算 |
+| N4.6 | S8.5.5 | 需更多DDR或新配置。可见3 GiB内即使Linux只占512 MiB且未知尾部248 MiB全可用，也仅约2.49 GiB。2.7 GiB需新证据。首版禁止张量横跨不连续区域 |
+
+复用约定的恢复对照，不恢复已删卷积。按事件表仅对SoC独立挂起有限重试，同实验连续3次失败即停。SDHCI、EXT4、Oops或未释放立即停板测。准备和推理分别限时，运行中不延期。
+
+### N5 已结束或暂缓的方向
+
+| 编号 | 原记录或方向 | 决定 |
+|---|---|---|
+| N5.1 | S1.1–3 | 批量卷积选择有效。FFN Verify缓存停用，不再扩大卷积覆盖 |
+| N5.2 | S1.4 | 融合图初始化失败，等新SDK/IR |
+| N5.3 | S2.1–4 | KV输出已优化。注意力布局和选择性转置–GEMM–转置（TTGT）无稳定收益，不主动追查历史性能漂移 |
+| N5.4 | S5.1–2 | 已用嵌入读取整理、部署校验和及启动元数据检查。预取、CPU重叠无稳定收益 |
+| N5.5 | S5.3 | 并行Verify未验证线程安全和共享预算，不作为默认 |
+| N5.6 | 多请求合批、通用量化、训练 | 暂缓，保持单端单请求，替代方案和IR另定范围 |
+
+### N6 fpga02 内存与 NP101 EP
+
+- 12月18日解除临时限制。RK1828现用fpga03编译。CPU2 绑定仅为当时临时措施。重启（`71b1bcbc`）后4个EDAC控制器初值均0。保留CPU1 B1证据备查。2026-12-17绑定节点1复制权重时可纠正读错从188982升至189181，停后升至189959，不可纠正数一直为0。P2-B1固件容量未知，单独查。保留``/models/SpecFerry/work/overnight-2318/evidence`及同级`sources`的失败副本与日志。
+- 9月7日至12月17日主机日志仅一次与NP101 EP异常接近。9月30日12:18:03 CST启动`126a6572`，单调时钟85240.8427 s时P2-B1报235次可纠正读错，85240.8653 s内核无法处理页`0x7f7f471`，85240.9955 s首条邻近EDMA超时。时间为上报时刻，操作起点和DMA页对应关系未知。38次有加速器错误匹配的启动仅3次同时有内存记录，含Oops或缺页信号的15次均无。近期P1-B1出错时未测EP。检查时`af:00.0`未绑驱动、未开总线主控，上游槽不支持热插拔。断电维护时查两条B1路径。EP保持关闭，保留SoC标记。
+
+## 旧编号对照
+
+| 原编号或名称 | 当前编号 | 查阅范围 |
+|---|---|---|
+| P0、CLI、代码组织 | I1–I4 | 已交付工具、队列、负载、发布 |
+| P1A、P1C | R7.8 | Session 精度及配置 |
+| P1B.1–5、P1D.1–6c | R7.8、R7.4 | 14B 纯 Session 与纯 SpecFerry，分别保留 |
+| P1E.1–5、四卡 Qwen4 | R9.2、R9.1 | 纯 Session 故障限制与独立执行路线 |
+| P2.1、P2.2、P2.3、P2.4 | R4.1–R4.4 | 量化、形状、图边界、多核。旧 P2.3 的异步与共享主机部分拆至 R3、R5 |
+| P3 | R1、R7 | 历史、容量、换图及模型验证 |
+| P4 | R2、R3、R6 | 静态子图、乱序、联合调度。旧多宽实测另见 R1、R7 |
+| P5 | R8 | 普通与推测解码 |
+| S6、S7、S3–S4、S8、S1/S2/S5、EP | N1–N6 | 各表逐条标明旧任务或来源 |
+
+本机历史计划在 `.cache/work/plans/` 下的 `rk1828-prefill-accuracy-session.md`、
+`rk1828-prefill-critical-path.md`、`rk1828-graph-execution.md`、
+`specferry-validation-turnaround-persistent.md` 和 `specferry-cli-experiment-workflow.md`。
+实际完成范围优先查各项实测与故障记录，不沿用历史时间限制、目标倍率或授权。
+
+## 已淘汰的RK1828模型
+
+保留[OPT-350M数据](docs/archive/rk1828-opt-comparison.md)、[其余淘汰记录](docs/rk1828/models/model-portfolio.md#已停用模型)、所有故障标记与独立NP101实现。

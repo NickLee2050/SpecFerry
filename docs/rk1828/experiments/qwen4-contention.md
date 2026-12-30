@@ -1,207 +1,147 @@
-# Qwen4 shared-resource diagnostics
+# Qwen4 共享资源诊断
 
-> **摘要**　区分后台计算争用和闲置图常驻的影响。384输入下，两张大图分开放置时，整次请求从20.51s增至21.29s。现有对照不足以确定具体共享资源。
+> **摘要**　分开考察后台计算争用和闲置图常驻。384 个输入时，两张大图分核常驻但闲置，整次请求从 20.51 s 增至 21.29 s。现有对照无法确定具体共享资源。
 
-Scope: Qwen4-9B-A3B, C512 W8A16. Compare [active background work](#card-location-with-identical-work)
-in replay and [passive residency](#passive-residency) during generation. Keep the
-[ordinary M1 deployment](qwen4-phase-scaling.md#four-card-measured-screen)
-unchanged. No scheduling changes, graph rewrites or new model compilation.
+Qwen4-9B-A3B C512 W8A16 分别在回放中测[后台计算](#相同负载放在不同卡上)，在生成中测[闲置图常驻](#闲置图常驻)。
+保持[常规 M1 部署](qwen4-phase-scaling.md#四卡实测初筛)，不改调度、不重写图、不编译新模型。
 
-## Card location with identical work
+## 相同负载放在不同卡上
 
-The [earlier test](qwen4-phase-scaling.md#front-and-contention) used
-different layers for local and remote load. Here both background workers
-use the **same L6–7 files and inputs**, on core 7 on cards 1 and 2. Both
-remain resident. Run one or neither. The two targets on card 1 run separately.
+[早前试验](qwen4-phase-scaling.md#前段与争用)的同卡和异卡负载来自不同层。本次两后台线程用**相同 L6–7 文件及输入**，
+常驻卡 1、2 的核 7，每次运行一个或均不运行。卡 1 的两目标分别测试。
 
-| Target | Placement | Input |
-| --- | --- | --- |
-| L0–1 with per-layer embedding | Cores 2 and 1 | First 20 prompt IDs |
-| L2–3 | Core 0 | First 20 L1 hidden rows |
-| Background L6–7 | Core 7 on the selected card | First 36 L5 hidden rows |
+| 目标 | 放置 | 输入 |
+|---|---|---|
+| L0–1 含逐层嵌入 | 核 2、1 | 前 20 个提示 ID |
+| L2–3 | 核 0 | 前 20 行 L1 隐藏状态 |
+| 后台 L6–7 | 所选卡的核 7 | 前 36 行 L5 隐藏状态 |
 
-Use the saved 39/2 trajectory, reset each arm, warm once, then vary order
-over two clean passes, one traced pass and two more clean passes. Park idle
-workers. Compare every output row byte for byte. Require background wall
-intervals to cover at least 95% of each target interval. Report mean
-untraced service in ms/row. Setup, reset, input staging, comparison and
-logging are outside service. These durations cannot predict generation rates.
+用已存 39/2 轨迹，各组重置，预热一次，变换顺序，依次执行两轮无跟踪、一轮跟踪、再两轮无跟踪。
+挂起闲置线程。逐字节核对每行输出，后台实际运行区间须覆盖目标区间至少 95%。
+报告无跟踪的平均服务时间（ms/行），不计准备、重置、输入暂存、比对与日志，不能据此预测生成速率。
 
-### Measured results
+### 实测结果
 
-| Target | Idle | Same card | Other card | Same minus other |
+| 目标 | 空闲 | 同卡 | 异卡 | 同卡减异卡 |
 | --- | ---: | ---: | ---: | ---: |
 | L0–1 | 20.58 | 23.36 (+13.5%) | 21.01 (+2.1%) | 2.35 |
 | L2–3 | 22.10 | 25.33 (+14.6%) | 22.51 (+1.9%) | 2.82 |
 
-Both same-card ranges were above all their remote samples. All hidden
-rows matched. Overlap exceeded 99.9%. Setup took 35.09 s. Only the
-listed workers were resident, so compare within this experiment.
+两目标的同卡样本均高于各自全部异卡样本。所有隐藏行一致，重叠超过 99.9%，准备耗时 35.09 s。
+仅表列线程常驻，比较限于本实验。
 
-The single traced pass suggests where to look next. On L2–3, local
-versus remote background increased reads by 1.02 ms/row, writes by
-1.32 and graph calls by 0.78. The traced wall gap was 3.59 ms versus
-2.82 untraced. Treat attribution as directional. Untraced target-thread
-runnable delay increased by 0.14 ms. This excludes neither helper
-scheduling nor proxy costs. L0–1 showed a similar pattern with 1.43 ms
-extra in combined reads and writes and 0.90 ms in graph calls.
-Neither the absolute times nor the percentage penalty generalize to a
-fully resident pipeline without further evidence.
+单轮跟踪提供排查方向。L2–3 同卡比异卡每行读多 1.02 ms、写多 1.32 ms、图调用多 0.78 ms。
+跟踪时总耗时差为 3.59 ms，无跟踪为 2.82 ms。无跟踪时目标线程就绪后等待调度多 0.14 ms，
+仍不能排除辅助线程调度和代理开销。L0–1 类似，读写合计多 1.43 ms，图调用多 0.90 ms。
+绝对耗时与增幅均不可直接外推至全部常驻的流水线。
 
-See `.cache/rk1828/matched-load-YtOHyZJY/` for the source, deployment
-checks, supervision, raw samples and analysis.
+源码、部署检查、监督、原始样本与分析见 `.cache/rk1828/matched-load-YtOHyZJY/`。
 
-## Passive residency
+## 闲置图常驻
 
-The [L3 and L7 pilot](qwen4-graph-design.md#targeting-the-slowest-attention-stages)
-loaded extra graphs while starting pipeline workers, reset them on each
-request and increased two queue depths. Its idle control measured all
-three changes together. Here the extra graphs belong to the coordinator.
-Only the 85 compact, joined M1 graphs can run. The inactive graphs have
-normal weights, internal storage and IO bindings. They receive **no**
-reset, upload, invocation, KV access or result read. No worker can see
-them. Opening, closing and measuring free DDR happen between requests.
-The order and addresses of the already loaded M1 allocations are left
-alone within a process. The active paths in the Rust worker and C++ Graph
-wrapper do not walk a list of inactive models.
+[L3、L7 初测](qwen4-graph-design.md#加宽最慢的注意力级)随流水线线程启动加载额外图，每次请求重置这些图，并加深两个队列。
+当时闲置对照同时测到三项变化。本次额外图归协调器，只有 85 张紧凑合并 M1 图可运行。
+闲置图正常分配权重、内部存储并绑定 IO，工作线程不可见，**不做**重置、上传、调用、KV 访问或结果读取。
+仅在请求间开关图、测空闲 DDR。同一进程内保留已加载 M1 的分配顺序和地址。
+Rust 工作线程与 C++ Graph 封装的运行路径均不遍历闲置模型。
 
-Four cards, W6A16 vocabulary head, 20 stages, 39 positions in flight,
-RK3588 CPUs 4–7. Change queue depth only immediately after L3 and L7.
-All other intermediate queues hold one waiting row each. Use one fresh
-process per depth. Test the same two prompts as the pilot, 96 or 384
-inputs and 16 greedy predictions. Each process starts and ends without
-extra graphs. Repeat the secondary placements in reverse order and
-swap their initial order in the second process. Trace two 384-input
-requests in the middle, first split, then empty. Exclude traces from
-means. Compare residency **within** each process. Depth comparisons
-also include process and time variation.
+四卡、W6A16 词表头、20 级、同时处理 39 个位置，RK3588 用 CPU 4–7。
+仅改 L3、L7 后的队列深度，其他中间队列各容一行等待。每深度新开一进程，
+沿用初测的两个提示，输入 96 或 384 token，贪心预测 16 个。
+进程首尾均无额外图，其他放置逆序复测，第二进程对调初始顺序。
+中途跟踪两次 384 输入请求，先分核再无额外图，不计入均值。
+在**进程内**比较常驻差异，深度间还混有进程和时段差异。
 
-Card numbers start at one, core indices at zero. One graph means L3 M4
-on card 1 core 5. Two large graphs add L7. Packed uses core 5 twice,
-split uses cores 5 and 6. Relocation uses free cores 1 and 7 on card 2,
-which still runs its own five M1 workers. Two small graphs use the same
-per-layer embedding tail on card 1 cores 5 and 6. This last control
-changes the model and binding count as well as footprint. One cannot
-infer a cost per byte from it.
+卡号从 1、核号从 0 起。单图为卡 1 核 5 的 L3 M4，双大图再加 L7。
+同核均用核 5，分核用核 5、6。移卡用卡 2 的空闲核 1、7，该卡仍运行自己的五个 M1 线程。
+双小图用卡 1 核 5、6 上相同的逐层嵌入尾图。它同时改变模型、绑定数及占用，无法估出每字节开销。
 
-### Generation results
+### 生成结果
 
-Every one of 44 requests matched all 16 reference IDs for its prompt.
-The 40 untraced requests below include three per depth and length for
-empty and split, two per depth for the secondary layouts. TTFT columns
-separate depths. Other columns average the two depths with equal weight.
-Output and post-first Decode are in tok/s. Setup took 153.45 and 153.65 s
-before adding graphs. Loading two large graphs took about 5.2 s.
-Mean reset took 0.359–0.363 s across layouts. Exclude both from wall.
+44 次请求的 16 个 ID 均与各自提示的参考一致。下表为 40 次无跟踪请求。
+无额外图和双大图分核各深度、长度测三次，其他布局各深度两次。首 token 延迟（TTFT）按深度列出，
+其余两深度等权平均。输出与首 token 后解码单位为 tok/s。加图前两进程准备耗时 153.45、153.65 s，
+两大图加载约 5.2 s，各布局平均重置 0.359–0.363 s，加载准备及重置均不计入总耗时。
 
-| Input | Passive graphs | Extra DDR MiB | TTFT depth 1 / 8, s | Mean wall s | Output | Decode |
+| 输入 | 闲置图 | 额外 DDR (MiB) | 深度 1 / 8 的 TTFT (s) | 平均总耗时 (s) | 输出 | 解码 |
 | ---: | --- | ---: | --- | ---: | ---: | ---: |
-| 96 | None | 0 | 4.147 / 4.161 | 9.664 | 1.656 | 2.723 |
-| 96 | One | 238.37 | 4.228 / 4.250 | 9.769 | 1.638 | 2.712 |
-| 96 | Two packed | 476.74 | 4.255 / 4.316 | 9.816 | 1.630 | 2.712 |
-| 96 | Two on card 2 | 476.75 | 4.252 / 4.254 | 9.796 | 1.633 | 2.706 |
-| 96 | Two small, split | 5.85 | 4.297 / 4.341 | 9.861 | 1.623 | 2.707 |
-| 96 | Two large, split | 476.74 | 4.379 / 4.315 | 9.871 | 1.621 | 2.715 |
-| 384 | None | 0 | 15.045 / 14.972 | 20.514 | 0.780 | 2.725 |
-| 384 | Two large, split | 476.74 | 15.830 / 15.701 | 21.292 | 0.751 | 2.714 |
+| 96 | 无 | 0 | 4.147 / 4.161 | 9.664 | 1.656 | 2.723 |
+| 96 | 单图 | 238.37 | 4.228 / 4.250 | 9.769 | 1.638 | 2.712 |
+| 96 | 双图同核 | 476.74 | 4.255 / 4.316 | 9.816 | 1.630 | 2.712 |
+| 96 | 双图在卡 2 | 476.75 | 4.252 / 4.254 | 9.796 | 1.633 | 2.706 |
+| 96 | 双小图分核 | 5.85 | 4.297 / 4.341 | 9.861 | 1.623 | 2.707 |
+| 96 | 双大图分核 | 476.74 | 4.379 / 4.315 | 9.871 | 1.621 | 2.715 |
+| 384 | 无 | 0 | 15.045 / 14.972 | 20.514 | 0.780 | 2.725 |
+| 384 | 双大图分核 | 476.74 | 15.830 / 15.701 | 21.292 | 0.751 | 2.714 |
 
-At 384 inputs the empty controls span 14.812–15.230 s and the passive
-split requests 15.552–15.934 s. The passive penalty is 5.2% and 4.9%
-at depths 1 and 8. The depth contrast within each layout is below 1%.
-Post-first step time increased only 0.38% on average. The long Prefill
-effect reproduces without extra resets, an active wider graph or any
-queue change. The gap with the historical idle control cannot all be
-assigned to this cause.
+384 输入时，空对照 TTFT 为 14.812–15.230 s，分核常驻为 15.552–15.934 s。
+深度 1、8 下分别增加 5.2%、4.9%，各布局内深度差异低于 1%。首 token 后每步仅平均增加 0.38%。
+无额外重置、宽图执行或队列变化仍能复现长预填充变慢，但这不能解释历史闲置对照的全部差距。
 
-At 96 inputs the mean penalties were 2.05% for one large graph, 4.65%
-for two split and 3.98% for two small. Capacity pressure alone is a poor
-explanation. Packing helped at depth 1 but tied at depth 8. Moving both
-graphs to card 2 reduced the mean penalty to 2.38% while changing which
-stages shared a card with them. This is a passive placement screen only.
-It does not pay for sending inputs or returning outputs on an active path.
+96 输入时，单大图、双大图分核、双小图平均耗时增幅分别为 2.05%、4.65%、3.98%，
+仅靠容量压力难以解释。同核在深度 1 有利，深度 8 持平。两图移到卡 2 后平均增幅降至 2.38%，
+同卡的流水线级也随之改变。本轮仅筛选闲置放置，未计实际执行时收发输入输出的成本。
 
-### Which calls changed
+### 哪些调用变慢
 
-The 384-input traces show **21 graph calls and 45 explicit port operations**
-per prompt row across the five workers on card 1, with or without the two
-M4 graphs. Host measurements include SDK completion waits. Summing service
-over overlapping workers describes work, not elapsed request time. Read
-the following as directions only. Tracing reduced the apparent TTFT penalty
-to 0.172 and 0.279 s.
+384 输入跟踪中，无论是否增驻两张 M4 图，卡 1 的五个线程每个提示行合计
+**21 次图调用、45 次显式端口操作**。主机计时含 SDK 完成等待，
+重叠线程的服务时间总和表示工作量，不能当作请求耗时。跟踪使 TTFT 增量缩至 0.172、0.279 s，故只看方向。
 
-| Metric in ms per prompt row, empty → split | Depth 1 | Depth 8 |
+| 指标（ms/提示行，无额外图 → 分核） | 深度 1 | 深度 8 |
 | --- | ---: | ---: |
-| Card 1 summed graph and port time | 150.37 → 155.33 | 149.44 → 155.87 |
-| Of the increase, graph / read / write | +1.95 / +1.73 / +1.28 | +2.45 / +2.59 / +1.39 |
-| L2–3 service | 37.98 → 38.83 | 37.83 → 38.98 |
-| L6–7 service | 37.95 → 38.73 | 38.23 → 38.99 |
-| Blocked send time summed over those two stages | 0.093 → 0.019 | 0.019 → 0.014 |
-| Mean gap between jobs after send, cards 2–4, rows 48–335 | 8.50 → 11.08 | 9.39 → 11.08 |
+| 卡 1 图和端口总时间 | 150.37 → 155.33 | 149.44 → 155.87 |
+| 其中图 / 读 / 写增量 | +1.95 / +1.73 / +1.28 | +2.45 / +2.59 / +1.39 |
+| L2–3 服务时间 | 37.98 → 38.83 | 37.83 → 38.98 |
+| L6–7 服务时间 | 37.95 → 38.73 | 38.23 → 38.99 |
+| 上述两级发送阻塞时间之和 | 0.093 → 0.019 | 0.019 → 0.014 |
+| 卡 2–4 行 48–335 发送后至下个任务的平均间隔 | 8.50 → 11.08 | 9.39 → 11.08 |
 
-The two producers seldom waited to enqueue a row. Consumers farther down
-the pipeline spent more time between jobs. Neither interval measures device
-occupancy. Earlier [alternation tests](../performance/qwen4-decode-gap.md#how-expensive-is-switching-graphs)
-found no reproducible graph-switch penalty. Here the workers never switch
-to the extra graphs at all.
+两个生产者极少等待入队，更下游消费者的任务间隔变长。两者均不能衡量设备占用率。
+早前[交替试验](../performance/qwen4-decode-gap.md#切换图开销有多大)未见可复现的切图损失，本次线程根本不切到新增图。
 
-### One active gate, two loading orders
+### 单门控运行与两种加载顺序
 
-Run a single L4 M1 injection gate on card 1 core 3. Feed 96 real L3
-rows in sequence. Each call writes 16,384 bytes, runs one graph and
-reads 512 bytes. Keep two copies of the gate, alternating which one
-runs first. One was loaded before the passive group and stays throughout.
-Reopen the other after loading each group. Only one copy runs at a time.
-The small contexts here are the existing four-row selectors for L4–6.
-Two selectors are a subset of the twelve. The large pair is the same
-L3/7 bank as above. No passive graph is used for computation.
+卡 1 核 3 只执行一个 L4 M1 注入门控，依次喂入 96 行真实 L3 数据。
+每次写 16,384 字节、执行一张图、读 512 字节。保留两份门控，交替先后次序，每次只执行一份。
+一份先于闲置图加载且始终常驻，另一份在加载各组后重新打开。
+小上下文用现有 L4–6 四行选择器，两个选择器是十二个的子集。大图仍用上述 L3/7 组合。闲置图均不计算。
 
-Reverse the layout order around an empty control. Each layout includes
-a warm set and two clean sets on either side of one traced set per
-gate. Medians below are in microseconds per row over eight clean sets
-per nonempty placement, twelve for the empty control. Check all 384
-gate output words per set bitwise. All passed. Timers for individual
-operations use only the separate traces and include completion waits.
+以空对照为中心逆序重复各布局。各布局每份门控预热一组，跟踪一组，跟踪前后各两组无跟踪。
+下表为无跟踪中位数（µs/行），非空放置各八组，空对照十二组。
+每组 384 个门控输出字均通过逐位核对。单项操作仅在独立跟踪中计时，含完成等待。
 
-| Passive group | Process threads | Loaded before | Loaded after | Before, traced graph / read / write |
+| 闲置图 | 进程线程数 | 先加载 | 后加载 | 先加载，跟踪图 / 读 / 写 |
 | --- | ---: | ---: | ---: | ---: |
-| None | 3 | 1137.7 | 1152.9 | 437.7 / 333.8 / 344.2 |
-| Two small, cores 5 and 6 | 5 | 1194.5 | 1188.2 | 467.8 / 364.2 / 358.5 |
-| Two large, cores 5 and 6 | 5 | 1205.1 | 1196.7 | 506.9 / 374.9 / 374.4 |
-| Twelve small, same core 3 | 15 | 1581.5 | 1557.0 | 633.3 / 521.1 / 380.8 |
-| Twelve small, other core 5 | 15 | 1684.4 | 1647.4 | 700.0 / 585.9 / 448.7 |
-| Same twelve on card 2 core 1 | 15 | 1114.2 | 1078.6 | 437.8 / 346.1 / 350.4 |
+| 无 | 3 | 1137.7 | 1152.9 | 437.7 / 333.8 / 344.2 |
+| 双小图，核 5、6 | 5 | 1194.5 | 1188.2 | 467.8 / 364.2 / 358.5 |
+| 双大图，核 5、6 | 5 | 1205.1 | 1196.7 | 506.9 / 374.9 / 374.4 |
+| 十二小图，同核 3 | 15 | 1581.5 | 1557.0 | 633.3 / 521.1 / 380.8 |
+| 十二小图，异核 5 | 15 | 1684.4 | 1647.4 | 700.0 / 585.9 / 448.7 |
+| 相同十二图，卡 2 核 1 | 15 | 1114.2 | 1078.6 | 437.8 / 346.1 / 350.4 |
 
-The fixed gate's 12-context same-card ranges were 1507–1648 and
-1554–1984 µs, clear of the empty 1084–1344 µs and remote 1031–1195 µs.
-Do not rank the two local core choices or infer a speedup from relocation
-versus empty. Two-context ranges overlap empty in this isolated test.
-With twelve local contexts the slowdown survives reversed load order.
-The same process with the same total thread count and contexts on the
-other card did not reproduce it. The most useful predictor is how many
-contexts the **target card** hosts. The experiment cannot separate SDK
-context bookkeeping, per-card transfer proxy, driver, device firmware
-or resource allocation effects. No internal queue or lock was observed.
-A 39–48% isolated penalty with twelve extras cannot predict a generation
-speedup from removing two. Test the reverse change directly.
+固定门控同卡增驻 12 个上下文时范围为 1507–1648、1554–1984 µs，
+均与空对照 1084–1344 µs、异卡 1031–1195 µs 分离。
+不能对两种同卡选核排名，也不能据此称移卡比空对照快。隔离测试中双上下文范围与空对照重叠。
+同卡 12 个上下文反转加载顺序仍变慢，同一进程保持总线程数、将上下文移至异卡则未复现。
 
-Evidence and scripts are in `.cache/rk1828/idle-cost-LiIet7e3/`. See
-the local README for plans, raw timing, trace definitions and safety checks.
+最有预测力的是**目标卡**上的上下文数。实验无法区分 SDK 上下文管理、逐卡传输代理、驱动、
+设备固件或资源分配的影响，未观察到内部队列或锁。增驻十二个的孤立开销为 39–48%，
+不能预测生成时移除两个能提速多少，需直接反向测试。
 
-## Follow-up probes, pending
+证据及脚本在 `.cache/rk1828/idle-cost-LiIet7e3/`，方案、原始计时、跟踪定义和安全检查见该目录 README。
 
-Run one small test at a time. Use the same inputs, four clean repetitions,
-tracing bracket and output checks. Preserve CPU affinity and residency.
-Each proposed probe targets tens of seconds of replay after setup. Use a
-fresh supervised controller, one board owner, a fixed timeout, per-core
-preflight and [all device gates](../deployment/inference-roadmap.md#before-any-future-board-work).
+## 待做探测
 
-| Question | Smallest useful contrast | Decision |
-| --- | --- | --- |
-| Does location or a particular card matter? | Reverse the target card after checking the mirrored footprint. Keep the same background, core indices and rows. | If the slowdown follows co-location in both directions, examine shared resources. If it follows one card, check that card and its proxy first. |
-| Which calls stretch? | Trace the target and background to memory. Split reads, writes, transfers and graph waits. Compare each call at the same position with its idle duration. | Rank excess ms by call type. Host overlap alone cannot establish hardware overlap. If tracing materially shifts the contrast, retain only the untraced result. |
-| Which background activity causes the slowdown? | On a disposable replay binding, compare a repeated fixed-input graph with port-only repetition of the same recorded buffers. Match offered work to the original timeline and measure coverage. | Reproduce the target penalty with one component before proposing any mitigation. Reject changed bindings, stale outputs or unmatched exposure. |
-| Does the result matter to the pipeline? | Use existing M1 and M4 traces to remove only the reproducible excess from affected stages. Preserve release groups, queues, head and reset cost. | Compare the optimistic saving with repeat variation. Stop if another worker immediately absorbs it. Require a live control before any performance claim. |
+按[测试指南](../performance/benchmark-turnaround.md#选择测试层级)和[当前计划](../../../TODO.md#rk1828当前计划)选择下列对照，区分变慢的可能原因。
+固定 CPU 亲和性、常驻图和输入。若干扰可能影响决策，加入配对无跟踪对照。
 
-A gap in completion waits does not identify DDR saturation, DMA serialization
-or a driver lock. Revisit llm.npu §3.4 only if ready work waits while a
-resource is idle. Keep any implementation proposal separate from this study.
+| 问题 | 最小有效对照 | 判断 |
+|---|---|---|
+| 看位置还是特定卡？ | 核对镜像放置的占用后互换目标卡，保持后台、核号与输入行。 | 双向都同卡变慢则查共享资源。若随某卡变慢，先查该卡及其代理。 |
+| 哪些调用变慢？ | 在内存中跟踪目标与后台，分读、写、传输及图等待。逐次与同位置空闲耗时比。 | 按各类多耗的 ms 排序。主机重叠不能证明硬件重叠。跟踪显著改变差距则仅采用无跟踪结果。 |
+| 哪种后台活动拖慢目标？ | 在一次性回放绑定上，对比固定输入重复执行图与仅重复读写相同录制缓冲区。按原时间线施加等量工作，测覆盖率。 | 单项复现目标开销后再提改进。绑定改变、输出陈旧或暴露条件不一致均作废。 |
+| 影响流水线吗？ | 在已有 M1、M4 跟踪中仅扣除受影响级可复现的额外耗时。保留放行分组、队列、输出头与重置开销。 | 比较乐观节省量和重复波动。若其他线程立即抵消收益则停止。性能结论须有实机对照。 |
+
+完成等待差异无法确定 DDR 饱和、DMA 串行化或驱动锁。
+仅当资源闲置而就绪任务仍在等待时，才重审 llm.npu 第 3.4 节。实现提议另列。

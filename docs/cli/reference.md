@@ -32,7 +32,7 @@
 子命令
   model     导出整模、指定层或组件
   operator  用受信任的导出器编译独立算子
-  program   构建执行器、CLI 或最小编译测试
+  program   构建执行器或最小编译测试
 选项
   -h, --help  显示帮助
 ```
@@ -55,7 +55,7 @@
       --tokens-per-pass <TOKENS_PER_PASS>  静态每种尺寸各编一次，动态只编一次包含所有尺寸
       --context-capacity <CONTEXT_CAPACITY>
       --cores <CORES>  对比推理核数，与编译并行度无关
-      --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
+      --implementation <IMPLEMENTATION>  [可选 rust]
       --with-workload <WORKLOAD>  [别名 --workload]
       --mode <MODE>  [可选 grouped, independent, compare]
       --enable-profiling
@@ -70,6 +70,7 @@
       --in-queue <QUEUE>  [别名 --queue]
       --position <POSITION>  待执行队列中的位置，从 1 开始
       --script <SCRIPT>  受信任的导出器，须在编译机生成 package/SHA256SUMS
+      --export-request <EXPORT_REQUEST>  RK1828 内置导出请求 JSON，输出相对新包目录，与脚本互斥
       --memory-mib <MEMORY_MIB>
       --scratch-mib <SCRATCH_MIB>
       --package-mib <PACKAGE_MIB>
@@ -91,14 +92,14 @@
 ## `specferry compile program`
 
 ```text
-构建执行器、CLI 或最小编译测试
+构建执行器或最小编译测试
 用法 specferry compile program [OPTIONS]
 选项
-      --name <NAME>  目录中的名称，唯一产物能确定时可省略
+      --name <NAME>  目录中的名称，唯一产物能确定时可省略  [可选 runtime, compiler-smoke]
       --target <TARGETS>  目标名，可重复或逗号分隔
       --on-compile-host <COMPILE_HOST>  [别名 --compile-host]
-      --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
-      --debug  本地 CLI 或执行器改用 Debug，默认 Release
+      --implementation <IMPLEMENTATION>  [可选 rust]
+      --debug  执行器改用 Debug，默认 Release
       --plan <PLAN>  TOML 默认项，可用 [target-options.<target>] 覆盖
       --tag <TAG>
       --job-name <JOB_NAME>
@@ -122,7 +123,6 @@
   operator  测试已登记的独立算子
   program   测试已登记程序
   requests  按 TSV 或 TOML 计划预览分组，在监护下执行
-  parity    预览或在监护下比较不同实现
 选项
   -h, --help  显示帮助
 ```
@@ -166,24 +166,13 @@
   -h, --help  显示帮助
 ```
 
-## `specferry bench parity`
-
-```text
-预览或在监护下比较不同实现
-用法 specferry bench parity [OPTIONS] --name <EXPERIMENT>
-选项
-      --name <EXPERIMENT>  已登记的实验，默认预览  [可选 rust-parity]
-      --dry-run  只列计划，不探测板卡或连接远端
-      --background  用用户级 systemd 服务启动新一轮受监护板测
-  -h, --help  显示帮助
-```
-
 ## `specferry analyze`
 
 ```text
 离线检查定义、测量结果与数值证据
 用法 specferry analyze <COMMAND>
 子命令
+  codebase      统计源码文件和物理行数，可比较工作区与 Git 版本
   model         查看模型结构及生命周期
   operator      查看已登记算子
   compilation   按核查看编译证据目录中的静态内存估计
@@ -199,6 +188,20 @@
   grouping      用已释放队列模拟本地 Gemma Session 独立启动的合组
   impact        建议复测范围，未知改动覆盖所有活跃用例
 选项
+  -h, --help  显示帮助
+```
+
+## `specferry analyze codebase`
+
+```text
+统计源码文件和物理行数，可比较工作区与 Git 版本
+用法 specferry analyze codebase [OPTIONS]
+选项
+      --group-by <GROUP_BY>  按语言、平台或模块分组，逗号分隔  [默认 language]  [可选 language, platform, module]
+      --revision <REVISION>  分支、标签或提交，默认取当前工作区  [别名 --branch]
+      --baseline <BASELINE>  从指定 Git 版本到所选版本的净变化
+      --platform <PLATFORM>  仅统计标明指定平台或未标明平台的源码  [可选 rk1828, np101, shared]
+      --module <MODULE>  选取仓库内的目录，如 framework/models
   -h, --help  显示帮助
 ```
 
@@ -254,7 +257,7 @@
       --features  按执行路径拆分覆盖情况，validation 按功能统计各级通过数/实测数
       --tag <TAG>  请求标签或工作流任务组
       --format <FORMAT>  [默认 table]  [可选 markdown, table]
-      --view <VIEW>  breakdown 读计时，compare 比较两次执行，timeline 用同一时钟统计并行与等待时间  [默认 summary]  [可选 summary, breakdown, compare, timeline]
+      --view <VIEW>  breakdown 读计时，compare 比较两次执行，timeline 统计并行与等待  [默认 summary]  [可选 summary, breakdown, compare, timeline]
       --in-queue <QUEUE>  按名称读取已登记观察的板测队列  [别名 --queue]
       --recompute  用原始计时及张量重算已释放的共享专家回放
       --reference <REFERENCE>  模型包不在运行目录时显式指定 FP32 回放参考
@@ -274,9 +277,9 @@
       --batch <BATCH>  逐行读取 JSON 张量或快照配对，路径相对清单
       --threads <THREADS>  本次离线分析复用的最大线程数，默认 1
       --kernel <KERNEL>  自动选择或指定标量、NEON、AVX2、AVX-512 实现  [可选 auto, scalar, avx2, avx512, neon]
-      --reference <REFERENCE>
+      --reference <REFERENCE>  参考张量或快照目录
       --snapshots  比较两扁平目录中的同名张量，按扩展名推断类型
-      --actual <ACTUAL>
+      --actual <ACTUAL>  实测张量或快照目录
       --dtype <DTYPE>  [可选 f16, bf16, f32, f64, i8, u8, i16, i32, u32]
       --elements <ELEMENTS>  每个张量必须恰含指定数量的值
       --row-elements <ROW_ELEMENTS>  另按连续行比较，每行含指定个元素，行列从 0 开始
@@ -463,8 +466,15 @@
 列出、获取、暂存或验证部署包，不打开设备
 用法 specferry manage artifacts [OPTIONS] [COMMAND]
 子命令
-  pack-session  打包本地 C2048 M128 的 Gemma4-E4B 或分段 Qwen3.5-9B Session
-  pack-gemma    打包 Gemma4-12B（W4 两段或三段）或确定性排名的 Gemma4-14B 四段
+  rk1828             读取 JSON 请求，处理 RK1828 的 ONNX 图、导出与参考检查
+  pack-qwen4-inputs  核验分片、复制嵌入并组合旋转位置表
+  pack-graphs        打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1
+  pack-e4b-bank      打包 Gemma4-E4B 图组，可核对 M1 和 M128 一起常驻时的预算
+  pack-12b-bank      组合 Gemma4-12B 的 M64 或 M128 宽图，支持 M128 与 M1 共享权重
+  pack-qwen4         打包 Qwen4-9B-A3B C128 四卡通用图
+  patch-qwen4        生成 Qwen4 扩容补丁，含替换文件及完整目标包清单，须配合原包使用
+  pack-session       打包本地 C2048 M128 的 Gemma4-E4B 或分段 Qwen3.5-9B Session
+  pack-gemma         打包 Gemma4-12B（W4 两段或三段）或确定性排名的 Gemma4-14B 四段
 选项
       --name <NAME>
       --target <TARGETS>
@@ -476,6 +486,113 @@
       --stage <STAGE>
       --verify <VERIFY>
       --output <OUTPUT>
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts rk1828`
+
+```text
+读取 JSON 请求，处理 RK1828 的 ONNX 图、导出与参考检查
+用法 specferry manage artifacts rk1828
+选项
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-qwen4-inputs`
+
+```text
+核验分片、复制嵌入并组合旋转位置表
+用法 specferry manage artifacts pack-qwen4-inputs [OPTIONS] --source <SOURCE> --rotary <ROTARY> --output <OUTPUT>
+选项
+      --source <SOURCE>  已验证的 Qwen4-9B-A3B 检查点
+      --rotary <ROTARY>  与目标容量匹配的旋转位置表目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --capacity <CAPACITY>  [默认 128]
+      --reuse-assets <REUSE_ASSETS>  复用已验证的 assets.json，只生成新容量的旋转位置表和元数据
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-graphs`
+
+```text
+打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1
+用法 specferry manage artifacts pack-graphs [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --name <NAME>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --name <NAME>  与导出图和词表匹配的模型名  [可选 qwen3.5-9b, gemma4-e4b, gemma4-12b, gemma4-14b-a4b]
+      --capacity <CAPACITY>  [默认 128]
+      --precision <PRECISION>  [默认 w4a16]  [可选 w4a16, w6a16, w8a16]
+      --base <BASE>  已验证、同精度且容量更小的 M1 包
+      --fixed-kv-budget  仅对 A4B M1 W6 C2048 或 W8 C1024 计一次固定 KV，仍须检查设备余量
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-e4b-bank`
+
+```text
+打包 Gemma4-E4B 图组，可核对 M1 和 M128 一起常驻时的预算
+用法 specferry manage artifacts pack-e4b-bank [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --rows <ROWS>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --rows <ROWS>  图的输入行数
+      --capacity <CAPACITY>  [默认 128]
+      --precision <PRECISION>  [默认 w4a16]  [可选 w4a16, w6a16, w8a16]
+      --packed
+      --packed-producers  只合并写入 KV 的层，读取共享 KV 的层保留独立端口
+      --base <BASE>  已验证的 E4B C128 基础包
+      --rotary <ROTARY>  与目标容量匹配的旋转位置表目录
+      --paired-m1 <PAIRED_M1>  用此 M1 包检查与 M128 图组一起常驻时的逐核预算
+      --ple-bank <PLE_BANK>  在 C1024 复用已验证的 C512 M128 逐层嵌入投影
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-12b-bank`
+
+```text
+组合 Gemma4-12B 的 M64 或 M128 宽图，支持 M128 与 M1 共享权重
+用法 specferry manage artifacts pack-12b-bank [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --base <BASE> --rows <ROWS>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --base <BASE>  已验证的同精度 C512 基础包
+      --rows <ROWS>  图的输入行数
+      --layers <LAYERS>...  选用宽图的各层编号，不重复，默认全部 48 层
+      --packed
+      --prefill-only  有宽图的层不再保留 M1，只允许预测一个 token
+      --resident  按受监护的常驻方案检查 M128 与 M1，须另外检查设备余量
+      --split-heads <SPLIT_HEADS>  按顺序导出的八份词表切片目录
+      --pair-precision <PAIR_PRECISION>  启用 M128 和 M1 共用权重，指定编译精度  [可选 w4a16, w6a16, w8a16]
+      --capacity <CAPACITY>  [默认 512]
+      --rotary <ROTARY>  与目标容量匹配的旋转位置表目录
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-qwen4`
+
+```text
+打包 Qwen4-9B-A3B C128 四卡通用图
+用法 specferry manage artifacts pack-qwen4 [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --precision <PRECISION>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --precision <PRECISION>  解码器编译精度  [可选 w4a16, w6a16, w8a16]
+      --devices <DEVICES> <DEVICES> <DEVICES> <DEVICES>  按执行顺序传入四张不同的 PCIe 卡的设备标识
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts patch-qwen4`
+
+```text
+生成 Qwen4 扩容补丁，含替换文件及完整目标包清单，须配合原包使用
+用法 specferry manage artifacts patch-qwen4 [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --base <BASE> --inputs <INPUTS>
+选项
+      --converted <CONVERTED>  扩容后的十个注意力核心图及元数据目录
+      --output <OUTPUT>  新补丁目录，不能直接当作完整包验证或部署
+      --base <BASE>  已验证的 Qwen4 C128 原包，保持不变
+      --inputs <INPUTS>  匹配的旋转位置表及输入资源清单目录
+      --capacity <CAPACITY>  [默认 512]
   -h, --help  显示帮助
 ```
 
@@ -540,8 +657,11 @@
 用法 specferry manage queues [OPTIONS]
 选项
       --next <NEXT>  为 --location 的运行中监护程序选择下一条合格请求
-      --stop-after <STOP_AFTER>  当前实现对照完成 Gemma 配对后停止  [可选 gemma-rk]
       --name <NAME>
+      --paths  按队列名列出运行目录、日志和已有报告，只读
+      --log  按外部队列名查看控制器日志，单项日志用 manage jobs --log
+      --errors  各日志末尾只保留错误
+      --tail <TAIL>  取日志末尾 N 行，最多读取 64 KiB
       --type <KIND>  [可选 compile, bench]
       --state <STATES>  只读筛选队列状态，逗号分隔，如 running,in-progress  [可选 idle, paused, pending, running, blocked, safety-stop, planned, in-progress, done, partial, unverified, released-unverified, unknown]
       --observe <OBSERVE>  登记已有 RK1828 运行，只读查询进度，不调度
@@ -580,7 +700,7 @@
       --latest  多队列查询时每个队列取最后一条匹配任务
       --log  查看持久保存的尝试记录
       --errors  各日志末尾只保留错误
-      --tail <TAIL>
+      --tail <TAIL>  取日志末尾 N 行，最多读取 64 KiB
       --status  检查 --location 下记录的控制器或设备恢复状态
       --check-remote  显式查询远端最近一次编译，不重新提交
       --move-before <MOVE_BEFORE>
@@ -619,8 +739,7 @@
 用法 specferry manage workspace [OPTIONS]
 选项
       --of-job <JOB>  [别名 --job]
-      --publish-cli  将本仓库已链接的 Release CLI 发布为 build/specferry
-      --test  离线工作区测试，默认在本机 CPU 上用 Release
+      --test  离线测试执行器，默认 Release。CLI 测试用 make test-cli
       --debug  仅本次离线测试使用 Debug
       --filter <FILTER>  按测试名子串筛选本机离线测试，零匹配报错
       --check-format  只检查格式和行宽，不改文件
@@ -637,7 +756,7 @@
 离线查看主题、命令、示例和指定命令路径
 用法 specferry help [OPTIONS] [TOPIC]...
 位置参数
-  [TOPIC]...  命令路径、targets、profiles 或 experiments，省略时列顶层命令
+  [TOPIC]...  命令路径、targets 或 profiles，省略时列顶层命令
 选项
       --target <TARGET>  按执行目标筛选配置或实验
       --format <FORMAT>  向标准输出写入完整参考  [可选 markdown, man]

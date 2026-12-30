@@ -1,197 +1,144 @@
-# Faster four-card Qwen4 Decode with paired device rows
+# 设备行配对加速四卡 Qwen4 解码
 
-> **摘要**　19对相邻层直接交接后，四卡Decode从2.692提升到2.828tok/s。该结果来自特定放置，原厂Session的故障路径仍暂停。
+> **摘要**　19 对相邻层直接交接后，四卡解码从 2.692 提升至 2.828 tok/s。结果限于特定放置，原厂 Session 故障路径仍暂停。
 
-The [subsequent four-card qualification](../performance/context-scaling.md#qualification)
-covers supervised paired W8 generation after reboot. The separate two-layer
-Session is still on hold. Read the [release status](#decision-and-outstanding-checks)
-and the local recovery ledger before using the board.
+[配对 W8 对照](#四卡验收)仅用 SpecFerry。后续[四卡检查](../performance/context-pilots.md#运行资格验证)未解除[双层 Session 暂停限制](#结论及待核查项)。
+[混合后端故障](../models/whole-model-coverage.md#qwen4-混合-session-卸载故障与停用限制)另记。任何设备使用前先读事故记录。
 
-## Result
+## 结果
 
-On the pruned Qwen4-9B-A3B model, directly forwarding **19 adjacent layer
-pairs** reduced median single-request Decode latency from **371.445 to
-353.564 ms** (−4.81%). Decode rose from **2.692 to 2.828 tok/s** (+5.06%).
-Time to first token dropped 8.55% and generation wall dropped 6.53%.
-The change reuses the W8A16 model and W6A16 vocabulary head on four RK1828
-cards. It is opt-in. The default and the previous four-link schedule remain
-available. The gap to 10 tok/s is still large. That target requires a further
-71.7% reduction from the new step time.
+剪枝版 Qwen4-9B-A3B 的 **19 对相邻层**改为直接转交后，
+单请求解码中位延迟从 **371.445 降至 353.564 ms**（−4.81%），
+解码由 **2.692 升至 2.828 tok/s**（+5.06%）。
+首 token 延迟（TTFT）降 8.55%，生成总耗时降 6.53%。
+复用四张 RK1828 卡上的 W8A16 模型和 W6A16 词表头。须显式启用，保留默认和原四处直连调度。
+距 10 tok/s 仍远，单步耗时还须降 71.7%。
 
-## Four-card acceptance
+## 四卡验收
 
-Use one request at a time, 96 input and 16 output tokens, C128, one valid
-row at a time (M1), five workers per card and RK3588 CPUs 4–7. The same
-Release binary ran four fresh processes in the order shown, each with three
-untraced requests after setup. Stopwatches for setup and reset are separate.
-TTFT means time to first token. Output rate is 16 / generation wall. Decode
-rate is 15 / (generation wall − TTFT). Aggregate each metric independently.
+C128 单请求，96 输入、16 输出，M1，每卡五线程，RK3588 CPU 4–7。
+同一发布程序启动四个进程，各三次无跟踪请求。各列按[计时定义](../deployment/inference-roadmap.md#测量规则)独立汇总。
 
-| Process | Requests | Setup s | Reset s | TTFT s | Wall s | Output tok/s | Decode tok/s | Decode step ms (range) |
+| 进程 | 请求数 | 准备 s | 重置 s | TTFT s | 总耗时 s | 输出 tok/s | 解码 tok/s | 单步解码 ms（范围） |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Control A | 3 | 177.837 | 0.106 | 5.175 | 10.755 | 1.488 | 2.688 | 371.963 (370.237–373.812) |
-| Paired A | 3 | 177.299 | 0.108 | 4.720 | 10.016 | 1.597 | 2.841 | 352.005 (350.929–355.458) |
-| Paired B | 3 | 176.981 | 0.107 | 4.729 | 10.058 | 1.591 | 2.823 | 354.274 (352.854–356.420) |
-| Control B | 3 | 177.434 | 0.105 | 5.164 | 10.737 | 1.490 | 2.694 | 371.175 (370.380–371.715) |
-| Control, pooled | 6 | 177.635 | 0.105 | 5.166 | 10.738 | 1.490 | 2.692 | 371.445 (370.237–373.812) |
-| Paired, pooled | 6 | 177.140 | 0.108 | 4.725 | 10.037 | 1.594 | 2.828 | 353.564 (350.929–356.420) |
+| 对照 A | 3 | 177.837 | 0.106 | 5.175 | 10.755 | 1.488 | 2.688 | 371.963 (370.237–373.812) |
+| 配对 A | 3 | 177.299 | 0.108 | 4.720 | 10.016 | 1.597 | 2.841 | 352.005 (350.929–355.458) |
+| 配对 B | 3 | 176.981 | 0.107 | 4.729 | 10.058 | 1.591 | 2.823 | 354.274 (352.854–356.420) |
+| 对照 B | 3 | 177.434 | 0.105 | 5.164 | 10.737 | 1.490 | 2.694 | 371.175 (370.380–371.715) |
+| 对照合并 | 6 | 177.635 | 0.105 | 5.166 | 10.738 | 1.490 | 2.692 | 371.445 (370.237–373.812) |
+| 配对合并 | 6 | 177.140 | 0.108 | 4.725 | 10.037 | 1.594 | 2.828 | 353.564 (350.929–356.420) |
 
-Step latency improved by 5.37% in the first comparison and 4.55% in reverse
-order. Even the slowest paired request beat the fastest control. The previous
-[accepted schedule](qwen4-decode-followup-results.md) measured 2.683 tok/s
-in an earlier campaign. The new comparison uses fresh controls. See
-`full-requests.tsv` for every request and `full-requests.json` for the gates.
+首轮单步延迟降 5.37%，逆序降 4.55%，最慢配对请求也快于最快对照。
+[此前通过的调度](qwen4-decode-followup-results.md)早期测得 2.683 tok/s，本次用新对照。
+逐请求见 `full-requests.tsv`，验收检查见 `full-requests.json`。
 
-Both schedules used the same model files. The 39/2
-diagnostic compared all 800 stage-end hidden rows and the state after
-positions 38 and 39 against the archived five-worker reference. The logits,
-per-layer embedding (PLE) history, convolution, FP32 recurrence, masks and
-valid packed and dense KV were finite and bitwise identical. The 16 generated
-IDs of each of the 12 performance requests matched the BF16 reference.
+两调度模型文件相同。39/2 诊断将 800 行级末隐藏状态和位置 38、39 后的状态
+对照归档五线程参考。logits、逐层嵌入（PLE）历史、卷积、FP32 递归、掩码和有效打包及稠密 KV
+均有限且逐位相同。12 次性能请求各生成 16 个 ID，全匹配 BF16。
 
-On 107/16 the new path took 5.166 s TTFT and 10.440 s in total
-(1.533 tok/s output, 2.844 tok/s Decode). The first 15 IDs agree with
-BF16. The last ID remains 3172 on the board and 2688 in BF16. The original
-and paired implementations agree on that discrepancy.
+107/16 新路径 TTFT 5.166 s，总耗时 10.440 s（输出 1.533 tok/s，解码 2.844 tok/s）。
+前 15 个 ID 与 BF16 一致，末 ID 仍为板上 3172、BF16 2688。原版与配对版差异相同。
 
-In a separate two-turn test, replay and retain produced the same eight IDs
-per turn. The second turn reused 46 out of 69 input positions and ran 23
-new positions. Its TTFT was 1.567 s with reuse and 3.609 s with replay.
-Generation wall was 4.047 and 6.091 s respectively. This is a history
-check with one request per policy, separate from the placement comparison.
+另测两轮对话，回放和保留历史每轮得到相同八个 ID。
+第二轮在 69 个输入位置中复用 46 个，新算 23 个。
+复用和回放 TTFT 为 1.567、3.609 s，生成总耗时 4.047、6.091 s。
+每策略仅一次历史检查，独立于放置比较。
 
-## Borrowing rows across layers
+## 跨层借用行
 
-The original five-worker configuration has ten layers per card. Each worker
-processes two layers. Only 2→3, 18→19, 22→23 and 38→39 can forward a hidden
-row directly. The row has 8,192 FP16 values (16 KiB). A second DeltaNet
-layer requires an allocation of 256 KiB for its residual input even though
-it reads one logical row.
+原五线程配置每卡十层，每线程两层。
+只有 2→3、18→19、22→23、38→39 能直传隐藏行。
+每行 8,192 个 FP16 值（16 KiB），第二个 DeltaNet 层虽仅读一逻辑行，残差输入仍须分配 256 KiB。
 
-The paired placement keeps layer 0 on a separate core from the concurrent
-per-layer embedding (PLE) projection. The other 19 workers each own a core for
-both of their layers. The first DeltaNet in each of nine DeltaNet pairs now
-reserves enough space for its consumer's residual. This adds 2.11 MiB of
-requested output capacity across the four cards. The SDK tensor descriptors
-and logical row sizes stay unchanged. Both consumers borrow the output in
-synchronous calls before its owner can overwrite it. The original same-card,
-same-single-core, layout and capacity checks still apply. The ten attention
-pairs use the existing link.
+配对放置保持第 0 层与并发 PLE 投影分核。其余 19 个线程各自的两层独占同一核。
+九个 DeltaNet 层对的首层均为消费者残差需求预留空间，四卡请求输出容量合计增加 2.11 MiB。
+SDK 张量描述符和逻辑行大小不变。两消费者在同步调用中借用输出，完成前所有者不可覆盖。
+沿用同卡、同一单核、布局和容量检查。十个注意力层对复用已有连接。
 
-The 15 additional links remove 15 host reads and 15 uploads per step. The
-two-layer workers still exchange rows through the host. The host also still
-performs the FP32 DeltaNet update. This change affects communication and
-placement, with no graph recompilation or change to expert arithmetic.
+新增 15 处直连每步省 15 次主机读和 15 次上传。双层线程之间仍经主机交换行，
+FP32 DeltaNet 更新仍在主机。仅改通信和放置，未重编图或改变专家算术。
 
-### Four-layer prerequisite
+### 四层先决检查
 
-The stock replay of layers 4–7 started at 33.497 ms per step. An isolated
-replay executable then compared three modes using the same software and
-fixture. Each process warmed up and ran five clean collections of positions
-96–110, plus a separate instrumented collection bracketed by clean ones.
-The second series reversed the order. All returned hidden rows and the
-checked recurrent, convolution and valid KV snapshots matched bit for bit.
+原版第 4–7 层回放起初 33.497 ms/步。独立回放程序用相同软件和数据比较三种模式。
+各进程预热后对位置 96–110 测五组无跟踪，中间另插一组跟踪。第二轮逆序。
+返回的全部隐藏行及受检递归、卷积、有效 KV 快照逐位一致。
 
-| Placement and handoff | Forward median (ms) | Reverse median (ms) | Pooled median (range, ms) |
+| 放置与交接 | 正序中位数 (ms) | 逆序中位数 (ms) | 合并中位数（范围，ms） |
 | --- | ---: | ---: | ---: |
-| Original four-worker replay | 33.384 | 32.977 | 33.189 (32.428–33.927) |
-| Co-locate each pair, keep host transfer | 33.669 | 32.304 | 32.770 (32.021–34.337) |
-| Co-locate and borrow both rows | 31.942 | 31.800 | 31.850 (30.912–32.805) |
+| 原四线程回放 | 33.384 | 32.977 | 33.189 (32.428–33.927) |
+| 各层对同核，保留主机传输 | 33.669 | 32.304 | 32.770 (32.021–34.337) |
+| 同核并借用两行 | 31.942 | 31.800 | 31.850 (30.912–32.805) |
 
-The 4.0% lower median with device links in this replay warranted checking the
-whole model. Ranges overlap. Placement alone moved in opposite directions
-between the two orders. The full request below is the acceptance test.
+设备直连在此回放中使中位数降低 4.0%，值得测整模。区间重叠，单改放置在两种顺序下方向相反。
+以完整请求作验收。
 
-### Where the time was saved
+### 省时环节
 
-A separate instrumented build passed the 800-row and state checks and
-returned all expected 96/16 IDs. It buffered per-worker timings in memory.
-The middle traced request averaged 355.768 ms per Decode step, 0.082% above
-its two clean neighbors (355.476 ms). Generation wall changed by +0.302%.
-The comparison uses the same trace method as the [previous five-worker
-trace](../performance/qwen4-decode-gap.md#direct-measurement-of-the-selected-schedule).
-These are separate traces. The performance decision uses the clean processes.
+另一个跟踪构建通过 800 行及状态核查，96/16 ID 全符合预期。
+各线程计时缓存在内存。中间跟踪请求平均解码 355.768 ms/步，
+高于相邻两次无跟踪均值（355.476 ms）0.082%，生成总耗时改变 +0.302%。
+与[此前五线程跟踪](../performance/qwen4-decode-gap.md#所选调度的直接测量)方法相同，分别采集。性能决策用无跟踪进程。
 
-| Serial work per post-first step | Earlier control | Paired |
+| 首 token 后每步串行工作 | 此前对照 | 配对 |
 | --- | ---: | ---: |
-| Synchronous SDK graph calls | 93 / 228.76 ms | 93 / 229.43 ms |
-| Explicit IO | 145 / 106.77 ms | 115 / 87.67 ms |
-| Of which, decoder hidden rows | 72 / 51.38 ms | 42 / 32.09 ms |
-| Of which, DeltaNet projection and mixer exchange | 60 / 45.08 ms | 60 / 45.32 ms |
-| FP32 DeltaNet update and conversions | 33.54 ms | 33.64 ms |
-| Other work, gaps and waits | 4.99 ms | 5.03 ms |
-| Total, excluding overlapping work | 374.06 ms | 355.77 ms |
+| 同步 SDK 图调用 | 93 / 228.76 ms | 93 / 229.43 ms |
+| 显式 IO | 145 / 106.77 ms | 115 / 87.67 ms |
+| 其中解码器隐藏行 | 72 / 51.38 ms | 42 / 32.09 ms |
+| 其中 DeltaNet 投影与混合器交换 | 60 / 45.08 ms | 60 / 45.32 ms |
+| FP32 DeltaNet 更新和转换 | 33.54 ms | 33.64 ms |
+| 其他工作、间隙与等待 | 4.99 ms | 5.03 ms |
+| 总计，排除重叠工作 | 374.06 ms | 355.77 ms |
 
-The two “Of which” rows are included in explicit IO. The concurrent PLE
-projection and the other 87 transfers can overlap the serial path. Synchronous
-graph timers include dispatch and completion waits. The hidden-row time saved
-is consistent with the 30 eliminated calls. No graph-speed improvement is
-evident. The 40 residual and MoE graphs still total 118.38 ms. DeltaNet
-projections, suffixes, host updates and their two dedicated transfers total
-224.46 ms before hidden-row handoffs. Eliminating every nongraph cost at
-the observed graph durations would still leave 229.43 ms, about 4.36 tok/s.
+两个“其中”行已计入显式 IO。并发 PLE 投影和另 87 次传输可与串行路径重叠。
+同步图计时含派发及完成等待。隐藏行省时与减少 30 次调用一致，未见图执行提速。
+40 张残差和 MoE 图仍合计 118.38 ms。DeltaNet 投影、后缀、主机更新及两次专用传输共 224.46 ms，
+尚未计隐藏行交接。若图时间不变，即使免去全部图外成本，仍需 229.43 ms，约 4.36 tok/s。
 
-## Official LLM Session
+## 官方 LLM Session
 
-The real layer-3 Session uses C128, W8A16 and a 4,096-logit vocabulary slice.
-Its four test embeddings are inputs to a diagnostic network. The SDK receives
-a length and an embedding callback. To exercise actual Decode the sampling
-callback records logits and selects the next prescribed input row. The SDK
-counters must show one Prefill position and three Decode positions or the
-corresponding 2+2 or 3+1 split. Greedy IDs are measured before overriding
-the input. These checks do not measure generated answers.
+以下为独立片段测试，以冻结输入行建立共同历史，仅代表这些片段。
+不可推算完整 Qwen4 Session 吞吐。见[后续 Session 工作](../models/whole-model-coverage.md#qwen4-9b-a3b-session)。
 
-The original compiled shapes [1, 128] behave differently for one input row.
-A fresh Session on 2, 3 or 4 rows returned 3156, 3437 or 801 as expected.
-A fresh one-row request chose 3763 instead of 290. A new Session, explicit
-embeddings, a single core, cache clearing and the alternative sampling callback
-did not fix the one-row case. The first Decode after a valid three-row prefix
-also produced nonfinite logits. A successful SDK call alone misses this failure.
+真实第 3 层 Session 为 C128、W8A16，含 4,096 个 logits 的词表切片。
+四个测试嵌入为诊断网络输入。向 SDK 提供长度和嵌入回调。
+为实际触发解码，采样回调记录 logits，选下一指定输入行。SDK 计数须为一行预填充加三行解码，
+或相应的 2+2、3+1。覆盖输入前先记录贪心 ID，不评生成答案。
 
-Dropping the mixture-of-experts (MoE) block left a finite one-row failure.
-The four retained greedy IDs were 3468, 1387, 509 and 252, the same IDs as
-a CPU control passing each original row directly to the mixer and head.
-Moving the final row selection or using the SDK's output gathering did not
-repair it. These observations do not identify an internal kernel.
+原编译形状 [1, 128] 在单行输入时异常。
+新建 Session 传 2、3 或 4 行依次按预期返回 3156、3437、801。
+新建单行请求选 3763，预期 290。重建 Session、显式嵌入、单核、清缓存和替代采样回调均无效。
+有效三行前缀后的首次解码还产生非有限 logits。仅查 SDK 调用成功会漏判。
 
-Using only the 128-row **compiled** shape with the same logical lengths
-changed the result. The real layer including MoE returned 290, 3156, 3437
-and 801 in both four successive retained Prefills and a single request with
-one Prefill and three Decode rows. The last sliced-logit relative L2 error
-was 8.06% against its FP32 reference. All four rows supplied at once still
-returned 801 at 5.42%. These are different numerical paths. A [1, 2] control
-worked after removing MoE but failed with MoE, and a single compiled size of
-two gave all zeros on the latter. Small shapes need independent validation.
+删除混合专家（MoE）块后单行仍错，但数值有限。保留历史所得四个贪心 ID 为 3468、1387、509、252，
+与 CPU 对照将原行直接送入混合器和头时相同。
+改变末行选择位置或用 SDK 输出收集均无效，无法定位内部内核。
 
-The streaming-convolution export now folds the constant initial convolution
-state before the vendor pattern matcher runs. The two-layer graph retains
-the runtime's control variables and the convolution and linear-attention state
-ports. On the original two-shape graph the compiler emitted exConvStreaming,
-exLinearAttention and exPagedAttention on real layers 2 and 3. The four-row
-Prefill and two retained two-row calls both chose 774. Their last logits differed
-by 0.149% relative L2. This is evidence for the combined path only. Resetting
-one type of history in the CPU control did not always change the greedy ID.
+保持逻辑长度、仅**编译** 128 行形状后，含 MoE 真实层连续四次保留历史预填充、
+以及单请求一次预填充加三行解码，均返回 290、3156、3437、801。
+末行切片 logits 相对 FP32 的 L2 误差 8.06%。一次传四行仍返回 801，误差 5.42%。
+两者数值路径不同。[1, 2] 对照去 MoE 后正常，含 MoE 时失败，后者仅编译大小 2 时全零。
+小形状须独立验证。
 
-### Real 96 + 15 input rows
+流式卷积导出已在厂商模式匹配前折叠常量初始卷积状态。
+双层图保留运行时控制变量及卷积、线性注意力状态端口。
+原双形状图在真实第 2、3 层编出 exConvStreaming、exLinearAttention、exPagedAttention。
+四行预填充与保留历史的两次双行调用均选 774，末 logits 相对 L2 差 0.149%。
+仅证明组合路径，CPU 对照单独重置一类历史不一定改变贪心 ID。
 
-The independent BF16 run reproduced the original 16-token answer. Capture
-the inputs of the decoder segment, convert each row to FP16 and compute a
-separate FP32 reference for the same segment and vocabulary slice. Each
-run supplies the same 96 prefix rows and 15 further rows. The callback's
-next ID indexes the fixture. It does not feed the network's greedy prediction
-back into the model. The SDK also fetches one more embedding after the final
-sample. The first checker rejected this event. The corrected checker
-requires that exact terminal ID and verifies 111 consumed positions, 96
-Prefill positions, 15 Decode positions and 16 sampled logits rows.
+### 真实 96 + 15 个输入行
 
-All 16 rows of 4,096 logits must be finite and match the corresponding
-first execution bit for bit after each reset. Each timed process contains a
-warmup, five clean collections and one instrumented collection between clean
-neighbors. Prefix time ends at the first sampling callback. Decode is the
-duration from the first callback to the last divided by 15. Host callbacks
-and the sliced head are included. FP32 agreement is evaluated independently.
+独立 BF16 运行复现原 16 token 答案。捕获解码器片段输入，逐行转 FP16，
+对同片段和词表切片另算 FP32 参考。各次均给相同 96 行前缀和后续 15 行。
+回调下一 ID 索引测试数据，不把网络贪心预测喂回模型。
+SDK 在末次采样后还会多取一个嵌入，初版检查器拒绝该事件。
+修正版须匹配此确切末 ID，并验证消耗 111 位置，含 96 预填充、15 解码和 16 行采样 logits。
 
-| Layers | Compiled rows | Slice ID matches | Relative L2 | Prefix ms | Per Decode row, ms (range) |
+每次重置后，16 行各 4,096 个 logits 均须有限且与首次对应执行逐位一致。
+各计时进程先预热，测五组无跟踪，中间插一组跟踪。前缀计至首次采样回调。
+解码取首末回调间隔除以 15，含主机回调及切片头。与 FP32 的一致性另评。
+
+| 层 | 编译行数 | 切片 ID 匹配数 | 相对 L2 | 前缀 ms | 每解码行 ms（范围） |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 3 | 128 | 14/16 | 8.690% | 200.81 | 193.221 (193.189–193.324) |
 | 3 | 8 | 14/16 | 8.690% | 403.04 | 33.742 (33.633–33.931) |
@@ -199,473 +146,323 @@ and the sliced head are included. FP32 agreement is evaluated independently.
 | 2–3 | 128 | 15/16 | 8.419% | 379.30 | 371.345 (371.253–371.360) |
 | 2–3 | 8 | 15/16 | 8.405% | 577.54 | 48.343 (48.280–48.381) |
 
-For both successful single-shape versions, layer 3 disagreed with FP32 at
-positions 98 and 109. The layer 2–3 pair disagreed at 109. All 16 greedy
-IDs were identical across the 8-row and 128-row versions of each fragment.
-Forcing a 128-row graph on short input made one incremental call almost as
-expensive as the first 96 positions together.
+两种成功的单形状版本，第 3 层在位置 98、109 与 FP32 不符，第 2–3 层对只在 109 不符。
+各片段的 8 行与 128 行版本全部 16 个贪心 ID 相同。
+短输入强制用 128 行图时，一次增量调用耗时接近前 96 个位置之和。
 
-A dual-shape [8, 128] build recovered both the faster layer-3 Prefill and
-the shorter Decode interval. Position 95 matches the 128-row graph bitwise.
-All 15 subsequent rows match the 8-row graph bitwise. At positions 100, 101
-and 108 those two static graphs disagree. The SDK reported the 128-row shape
-both before and after the synchronous call. The endpoint queries cannot
-show which shape ran at each intermediate position. A [2, 128] build returned
-zero logits on its fresh single-row test and failed qualification.
+双形状 [8, 128] 兼得第 3 层较快预填充和较短解码间隔。
+位置 95 逐位匹配 128 行图，后 15 行逐位匹配 8 行图。两张静态图在位置 100、101、108 不符。
+SDK 同步调用前后均报告 128 行形状，端点查询不能说明中间各位置的实际形状。
+[2, 128] 构建新开单行测试返回零 logits，未通过验证。
 
-The table uses the first complete five-collection series per configuration.
-A second complete process reproduced the layer-3 M8 and [8, 128] results
-at 33.776 and 33.883 ms per step. The M8 two-layer reverse series timed
-out during shutdown. Its timings are excluded and the two remaining M128
-repeats were canceled. The M8 two-layer number is a single successful
-diagnostic series. The independent direct four-layer comparison below
-completed both orders before the timeout.
+表取各配置首轮完整五组。第二个完整进程复现第 3 层 M8 与 [8, 128]，单步各 33.776、33.883 ms。
+M8 双层逆序系列在关闭时超时，剔除其计时，取消余下两次 M128 复测。
+M8 双层数值仅来自一次成功诊断系列。下述独立四层直接对照在超时前已完成正逆序。
 
-### Four consecutive layers with the same input and output
+### 同输入输出的连续四层
 
-The full-model control saved the W8 hidden rows entering layer 4. Position
-96, shared with the existing replay, matched exactly. Using the BF16
-upstream rows instead would have changed the FP32 readout ID at three of
-16 positions. Both paths below therefore use the **same 111 rows**. The
-SpecFerry replay restores the state after position 95 and runs positions
-96–110. Its reference states came from that W8 prefix. The Session consumes
-all 96 prefix rows before the same 15 incremental positions.
+整模对照保存进入第 4 层的 W8 隐藏行。与既有回放共有的位置 96 精确一致。
+若换 BF16 上游行，16 个位置中三个 FP32 读出 ID 会变化，故两路径用**相同 111 行**。
+SpecFerry 回放恢复位置 95 后状态，执行位置 96–110，参考状态来自该 W8 前缀。
+Session 先消耗全部 96 个前缀行，再处理相同 15 个增量位置。
 
-The Session fragment contains three DeltaNet layers and one attention
-layer with the actual 48-expert routers, top eight and shared expert.
-The sampling callback exposes the last valid 8,192-element FP16 hidden row
-as features. No vocabulary head or final mixer is present on either path.
-The Session uses the [8, 128] shapes. It starts on a different RK1828 card
-and uses its own cache format. The SpecFerry arm uses the paired layout,
-M1, four CPU threads for the recurrent updates and explicit KV maintenance.
-These are measured software paths with different arithmetic and callback
-costs. They do not establish a comparison of individual kernels or complete
-models.
+Session 片段含三个 DeltaNet 层、一个注意力层，实际 48 专家路由器、前八及共享专家。
+采样回调将末个有效的 8,192 元素 FP16 隐藏行作为特征输出。
+两路径均无词表头和最终混合器。Session 用 [8, 128] 形状，
+初测在另一张 RK1828 卡上，用自身缓存格式。SpecFerry 用配对布局、M1，
+四 CPU 线程递归更新，显式维护 KV。两实测软件路径的算术和回调成本不同，
+不构成单个内核或整模比较。
 
-| Ordered run | Median ms per incremental position | Range ms |
+| 运行顺序 | 每个增量位置中位数 ms | 范围 ms |
 | --- | ---: | ---: |
-| SpecFerry first | 31.108 | 30.768–31.451 |
-| Two-core Session first | 61.849 | 61.764–62.100 |
-| Two-core Session second | 61.839 | 61.758–61.982 |
-| SpecFerry second | 31.186 | 30.887–31.699 |
+| SpecFerry 首次 | 31.108 | 30.768–31.451 |
+| 双核 Session 首次 | 61.849 | 61.764–62.100 |
+| 双核 Session 第二次 | 61.839 | 61.758–61.982 |
+| SpecFerry 第二次 | 31.186 | 30.887–31.699 |
 
-The independent 96-row Prefill matched the first callback exactly. Both
-Session processes reproduced all 16 hidden rows on every reset. The final
-row of a joined 111-position Prefill differed from the retained path by
-1.467% relative L2. Over the 15 continuations the Session was closer to a
-full-history CPU reference (3.79%) than to the same computation dropping
-the convolution history (6.35%), recurrent matrices (9.85%), attention KV
-(13.39%) or all prior state (18.68%). These distances use the normal CPU
-result as the common denominator. This is output-level evidence of history
-use. It cannot prove each internal state update.
+独立 96 行预填充与首回调精确一致。两个 Session 进程每次重置均复现全部 16 个隐藏行。
+合并 111 位置预填充的末行与保留历史路径相对 L2 差 1.467%。
+15 次续写中，Session 与完整历史 CPU 参考更近（3.79%），
+去掉卷积历史、递归矩阵、注意力 KV 或全部旧状态时依次为 6.35%、9.85%、13.39%、18.68%。
+距离共用正常 CPU 结果作分母。这从输出层面支持使用了历史，不能证明每项内部状态更新。
 
-| 16 output positions vs the same FP32 segment | Hidden relative L2 | Maximum absolute error | Same FP32 readout, relative L2 | Sliced ID matches |
+| 16 个输出位置对同一 FP32 片段 | 隐藏状态相对 L2 | 最大绝对误差 | 同一 FP32 读出相对 L2 | 切片 ID 匹配数 |
 | --- | ---: | ---: | ---: | ---: |
 | SpecFerry W8 | 0.734% | 0.00693 | 1.736% | 15/16 |
-| Two-core Session W8 | 3.780% | 0.03516 | 7.053% | 15/16 |
+| 双核 Session W8 | 3.780% | 0.03516 | 7.053% | 15/16 |
 
-Apply the same mixer and 4,096-row projection to both captures outside
-timing. At position 96 the reference selected 3727, SpecFerry 3271 and the
-Session 3792. Reading the same captures through an independent W8 graph
-reproduced each path's FP32 readout IDs at all 16 positions. The W8 mixer
-and head alone cost 19.57 ms per 8-row graph call in isolation. Their
-partitioning changes when attached to the decoder, so the isolated timing
-cannot be subtracted from the earlier Session results.
+计时外对两份捕获用同一混合器及 4,096 行投影。
+位置 96 参考选 3727，SpecFerry 3271，Session 3792。
+另以独立 W8 图读相同捕获，全部 16 位置均复现各自的 FP32 读出 ID。
+单测 W8 混合器和头每次 8 行图调用 19.57 ms。
+接入解码器后分区改变，不能从前面 Session 结果中减去此独立耗时。
 
-To remove the card assignment as a variable, both paths were repeated on
-0000:01:00.0 in SpecFerry–Session–Session–SpecFerry order. The Session
-reproduced all 16 rows from the earlier card bit for bit. The pooled
-ten-collection medians on this **same card** were 31.804 ms for SpecFerry
-(range 30.183–32.765) and 62.184 ms for the two-core Session (62.129–62.558).
-These values refer to the four-layer replay only.
+为排除卡分配影响，两路径在 0000:01:00.0 按 SpecFerry–Session–Session–SpecFerry 顺序重测。
+Session 逐位复现此前卡的全部 16 行。**同卡**合并十组中位数为 SpecFerry 31.804 ms
+（30.183–32.765），双核 Session 62.184 ms（62.129–62.558），仅指四层回放。
 
-## DeltaNet state residency
+## DeltaNet 状态常驻
 
-### Localizing the accuracy loss
+### 定位精度损失
 
-The unquantized layer-0 graph on a fixed nonzero state had 26.7449% relative
-L2 error on its updated recurrent state. Rounding just the reference output
-to FP16 gave 0.02075%. Isolated replication of 16 query/key heads into 32
-value heads produced the exact requested pairs with Tile, explicit Gather
-and packed inputs. The zero-state outer product pointed to the key rather
-than the value. Exposing intermediate tensors changed the result, so the
-final comparison used the normal graph outputs only.
+固定非零状态下，未量化第 0 层图的更新递归状态相对 L2 误差为 26.7449%，
+仅将参考输出舍入至 FP16 时为 0.02075%。
+单测将 16 个查询/键头复制为 32 个值头，Tile、显式 Gather 和打包输入均产生精确配对。
+零状态外积表明问题更可能在键而非值。外露中间张量会改变结果，最终仅比常规图输出。
 
-Replacing the sum of squared key components with a dot product against a
-vector of ones reduced state error to 0.1075% and output error from 28.97%
-to 0.3721%. The result is sensitive to how the key normalization is expressed.
-It does not identify a unique faulty compiler pass or establish a general
-head-permutation bug.
+键分量平方求和改为与全一向量点积后，状态误差降至 0.1075%，输出误差从 28.97% 降至 0.3721%。
+结果对键归一化表达方式敏感，不能锁定唯一故障编译步骤，也不能证明普遍的头置换缺陷。
 
-### Correct transfer and changed arithmetic
+### 传输正确，算术改变
 
-The corrected W8 graph exposes matching contiguous recurrent state ports
-shaped [1, 32, 16384] and convolution ports shaped [1, 8192, 4]. Restore the
-same nonzero history, run 15 steps with explicit host feedback, restore again
-and swap the two compatible state allocations on the device. Check a second
-device pass without per-step state readback. Each input uses the same
-recorded layer-4 hidden row at positions 96 through 110. Device and host
-feedback on the same graph matched at every inspected position and after
-reset. The hidden row, required synchronization and final state commit are
-included in the complete time.
+修正 W8 图的递归状态连续端口形状 [1, 32, 16384]，卷积端口 [1, 8192, 4]，输入输出匹配。
+恢复相同非零历史，以显式主机反馈执行 15 步，再恢复，在设备交换两个兼容的状态分配。
+另查不逐步读回状态的第二轮设备执行。输入均为录制的第 4 层位置 96 至 110 的相同隐藏行。
+同图设备和主机反馈在各受检位置及重置后均匹配。完整耗时含隐藏行、必要同步及最终状态提交。
 
-| Layer 4, 15 real positions per collection | Median ms | Range ms |
+| 第 4 层，每组 15 个真实位置 | 中位数 ms | 范围 ms |
 | --- | ---: | ---: |
-| Two graphs and four-thread FP32 host update, bracketing control | 6.602 | 6.112–7.083 |
-| One corrected graph, read and upload both states each step | 27.683 | 27.430–28.813 |
-| Same graph, exchange device buffers | 9.272 | 9.103–9.645 |
-| Exchange FP16 state buffers | 8.241 | 8.136–8.616 |
-| Normalize the 16 distinct keys before replicating them | 7.856 | 7.700–8.133 |
-| Additional batched matrix multiplies for two state reductions | 8.613 | 8.481–8.831 |
-| Two cores, original corrected graph with FP32 ports | 8.117 | 8.012–8.351 |
+| 双图加四线程 FP32 主机更新，前后对照 | 6.602 | 6.112–7.083 |
+| 单张修正图，每步读写两状态 | 27.683 | 27.430–28.813 |
+| 同图，交换设备缓冲区 | 9.272 | 9.103–9.645 |
+| 交换 FP16 状态缓冲区 | 8.241 | 8.136–8.616 |
+| 先归一化 16 个不同键，再复制 | 7.856 | 7.700–8.133 |
+| 另用批量矩阵乘做两次状态归约 | 8.613 | 8.481–8.831 |
+| 双核，原修正图配 FP32 端口 | 8.117 | 8.012–8.351 |
 
-There are ten clean collections per single-graph variant, five per order.
-The two bracketing controls contain 12. The measured state exchange itself
-took less than a microsecond in the single-core trace. An explicit round trip
-took about 18.4 ms. The selected implementation already avoids these large
-transfers by keeping state on the CPU. Against that implementation the early
-layout change left a 19.0% penalty. See the layout measurements below.
+各单图变体十组无跟踪，各顺序五组。前后两项对照共含 12 组。
+单核跟踪中状态交换本身不到一微秒，显式往返约 18.4 ms。
+选定实现把状态留在 CPU，已避免大传输。早期布局改动仍比它慢 19.0%，详见后续布局测量。
 
-Even with FP32 ports, every observed recurrent value was exactly representable
-as FP16. The smaller ports and moving normalization before replication both
-preserved the corrected graph's observed values. The latter also removed a
-16 MiB conversion weight. Neither matches the original host path bit for bit.
-The first hidden-row difference is element 1 at position 96, with a maximum
-absolute error of 0.0004883 over the replay and a relative L2 of 0.04658%.
-Against the same Transformers reference the corrected and original paths
-have 0.3429% and 0.3465% hidden error respectively. The corrected recurrent
-state has 0.4080% error at the first position and 0.4588% at the last.
-Keep the existing FP32 host update for whole-model results.
+即使用 FP32 端口，所有观测递归值也可由 FP16 精确表示。
+缩小端口、归一化前移至复制前均保留修正图观测值，后者还去掉 16 MiB 转换权重。
+两者都未逐位匹配原主机路径。隐藏行首差为位置 96 元素 1，
+回放最大绝对误差 0.0004883，相对 L2 为 0.04658%。
+相对同一 Transformers 参考，修正及原路径的隐藏误差为 0.3429%、0.3465%。
+修正递归状态首、末位置误差 0.4080%、0.4588%。整模结果保留现有主机 FP32 更新。
 
-### What the operator profiler showed
+### 算子剖析结果
 
-On the graph with the key normalization moved before replication, the SDK
-reported 6.395 and 6.383 ms for 103 nodes at positions 96 and 108. Four state
-layout operations took about 1.76 ms, including a 0.618 ms reshape, a 0.635 ms
-transpose and a 0.425–0.429 ms output conversion. The routed MoE feed-forward
-operation alone took 1.26 ms. The profiling call itself took 74.1 ms compared
-with about 7.0 ms in ordinary execution immediately before and after it.
-Use the operator table to guide changes and ordinary replay to measure them.
+键归一化前移至复制前的图，在位置 96、108，SDK 报 103 个节点分别耗 6.395、6.383 ms。
+四次状态布局操作约 1.76 ms，含重塑 0.618 ms、转置 0.635 ms、输出转换 0.425–0.429 ms。
+单个路由 MoE 前馈操作 1.26 ms。剖析调用本身耗 74.1 ms，
+紧邻前后常规执行约 7.0 ms。用算子表指导改动，以常规回放衡量效果。
 
-A 4D activation layout with channels blocked in groups of 16 (NC1HWC2)
-allowed both recurrent ports to use the same shape, strides and size.
-This removed three operations. The profiled table fell to 100 nodes and
-5.253 ms at both positions. The remaining read transpose still cost
-0.635–0.636 ms. The original key correction's values were preserved after
-unpacking all 15 state updates. Ordinary replay reached 6.773 ms
-(6.535–7.156). Storing the value dimension first removed both large
-transposes but changed the recurrent arithmetic. It measured 6.692 ms
-(6.573–7.031). Both distributions overlap the CPU control.
+每 16 通道分块的 4D 激活布局（NC1HWC2）让两递归端口形状、步幅和大小相同。
+去掉三项操作后，两个位置均降至 100 节点、5.253 ms。剩余读转置仍占 0.635–0.636 ms。
+解包全部 15 次状态更新后保留原键修正值。常规回放 6.773 ms（6.535–7.156）。
+值维优先存储去掉两次大转置，但改变递归算术，实测 6.692 ms（6.573–7.031）。
+两者分布均与 CPU 对照重叠。
 
-### Layout controls with the same bridge
+### 同一桥接下的布局对照
 
-Each arm restores the same nonzero state and passes its own host-versus-device
-checks. All measurements include the two logical 16 KiB hidden transfers per
-step. Reversing the order gives ten timed collections per row.
+各组恢复相同非零状态，均通过自身主机对设备检查。
+每步含两次逻辑 16 KiB 隐藏传输，正逆序合计每行十组计时。
 
-| Single graph, cumulative changes | Median ms (range) | Reproduces corrected single graph |
+| 单图，逐项叠加 | 中位数 ms（范围） | 复现修正单图 |
 | --- | ---: | --- |
-| Block recurrent input and output by 16 channels | 6.693 (6.596–6.944) | Yes |
-| Also block convolution history and shift via Slice + Concat | 6.349 (6.189–6.427) | Yes |
-| Also change the RMS normalization view and retain the old averaging axis | 6.241 (6.073–6.535) | Yes |
-| Also move the four-way average to the batch dimension | 7.744 (7.509–8.095) | No |
+| 递归输入输出按 16 通道分块 | 6.693 (6.596–6.944) | 是 |
+| 再分块卷积历史，用 Slice + Concat 移位 | 6.349 (6.189–6.427) | 是 |
+| 再改 RMS 归一化视图，保留原平均轴 | 6.241 (6.073–6.535) | 是 |
+| 再将四路平均移到批次维 | 7.744 (7.509–8.095) | 否 |
 
-The last change affects both speed and results. At position 101 the inputs,
-history, normalization, gate values and 8,192 gated products were identical.
-Only channel 1,731 differed at the first divergent four-way average. The two
-FP16 values were −0.23291015625 and −0.2330322265625. This one-step rounding
-difference affected 724 hidden components even with the same selected experts.
-The state first differed at 102. Each layer input here is fixed externally,
-so a changed hidden row at 101 is not fed back as input at 102.
+最后一项同时影响速度和结果。位置 101 的输入、历史、归一化、门控值和 8,192 个门控乘积全相同。
+首次分歧的四路平均仅通道 1,731 不同，两个 FP16 值为 −0.23291015625、−0.2330322265625。
+即便选择相同专家，这一步舍入差也影响 724 个隐藏分量。状态首差在 102。
+各层输入由外部固定，位置 101 的变化行未反馈至 102。
 
-A separate four-channel layout failed to reproduce its own first output at
-position 96 after restoring the same history. This happened before the first
-buffer exchange. It was excluded from timing. The checker did not retain the
-mismatching vector, so its error magnitude is unknown.
+另一个四通道布局恢复相同历史后，在首次缓冲区交换前已无法复现自身位置 96 的首输出。
+排除计时。检查器未保留不符向量，误差大小未知。
 
-The two average operations on the original axes took 31–33 µs together
-in the device profile. After the change they took about 1,970 µs. Both
-remained on the NPU. Removing six transposes in this variant did not offset
-the slower reductions.
+设备剖析原轴两次平均共 31–33 µs，改后约 1,970 µs，均仍在 NPU。
+此版去掉六次转置也未抵消归约变慢。
 
-### Two adjacent DeltaNet layers
+### 相邻两个 DeltaNet 层
 
-Replay layers 4→5 at the same 15 positions on core 0 with both handoffs.
-The original FP32 control captures a fresh intermediate row while checking
-all 15 layer-7 outputs and the original first and last states. Each
-single-graph variant checks its state and output against its own reference.
+核 0 在相同 15 个位置用两种交接回放第 4→5 层。
+原 FP32 对照新捕获中间行，同时检查第 7 层全部 15 个输出和原首尾状态。
+各单图变体按自身参考核查状态和输出。
 
-| Update and layer link | Complete median ms | Range ms |
+| 更新与层间交接 | 完整中位数 ms | 范围 ms |
 | --- | ---: | ---: |
-| FP32 host update, hidden row via host | 15.604 | 14.816–15.848 |
-| FP32 host update, borrowed row | 13.015 | 12.304–13.650 |
-| Blocked on-device state, hidden row via host | 13.465 | 13.268–13.673 |
-| Blocked on-device state, borrowed row | 12.848 | 12.554–13.290 |
+| 主机 FP32 更新，隐藏行经主机 | 15.604 | 14.816–15.848 |
+| 主机 FP32 更新，借行 | 13.015 | 12.304–13.650 |
+| 设备状态分块，隐藏行经主机 | 13.465 | 13.268–13.673 |
+| 设备状态分块，借行 | 12.848 | 12.554–13.290 |
 
-The hybrid host control reads the first output through a 256 KiB allocation,
-then uploads the 16 KiB live row. The resident control synchronizes only
-16 KiB in each direction. The gains cannot be compared as identical IO.
-The two borrowed-row distributions overlap. The resident two-layer result
-differs from the hybrid one by 0.07012% relative L2, first differing
-element 2, maximum absolute error 0.000977. It remains diagnostic.
+混合主机对照从 256 KiB 分配读首个输出，再上传 16 KiB 有效行。
+常驻对照双向仅各同步 16 KiB，不能按相同 IO 比较收益。
+两借行方案分布重叠。常驻双层与混合方案相对 L2 差 0.07012%，
+首差元素 2，最大绝对误差 0.000977，仍限诊断。
 
-## Why the multicore gain shrinks
+## 多核收益为何缩小
 
-### Match the handoff before comparing core counts
+### 比核数前先统一交接
 
-For layer 4 keep the nonzero history, positions 96–110, single-core projection
-and four-thread FP32 host update fixed. Measure complete collections twice
-in opposite order. Each width uses its own validated graph outputs. Replaying
-a frozen suffix measures just that graph. Complete times also contain the
-projection, host update, transfers, packing and waits.
+第 4 层固定非零历史、位置 96–110、单核投影和四线程主机 FP32 更新。
+正逆序各测一次完整系列。各宽度用自身已验证图输出。
+回放冻结后缀只测该图，完整耗时还含投影、主机更新、传输、打包及等待。
 
-| W8 suffix placement | Complete median (range), ms | Error vs original one-core row |
+| W8 后缀放置 | 完整中位数（范围），ms | 相对原单核行误差 |
 | --- | ---: | ---: |
-| 1 core, reuse device rows | 6.763 (6.169–7.235) | Bitwise |
-| 1 core, transfer scales through host | 7.247 (6.783–8.386) | Bitwise |
-| 1 core, host rows, original padded residual upload | 8.803 (8.494–8.973) | Bitwise |
-| 1 core, host rows, matched 16 KiB residual upload | 7.411 (7.123–8.762) | Bitwise |
-| 2 cores, matched host rows | 6.979 (6.054–7.835) | 0.5291% |
-| 8 cores, matched host rows | 6.641 (5.692–7.557) | 0.0408% |
-| 1 core, packed host rows | 6.773 (6.137–7.360) | Bitwise |
-| 2 cores, packed host rows | 6.126 (5.645–6.403) | 0.5291% |
-| 8 cores, packed host rows | 5.700 (5.180–6.320) | 0.0408% |
+| 1 核，复用设备行 | 6.763 (6.169–7.235) | 逐位一致 |
+| 1 核，经主机传系数 | 7.247 (6.783–8.386) | 逐位一致 |
+| 1 核，主机行，按原填充上传残差 | 8.803 (8.494–8.973) | 逐位一致 |
+| 1 核，主机行，匹配 16 KiB 残差上传 | 7.411 (7.123–8.762) | 逐位一致 |
+| 2 核，匹配主机行 | 6.979 (6.054–7.835) | 0.5291% |
+| 8 核，匹配主机行 | 6.641 (5.692–7.557) | 0.0408% |
+| 1 核，打包主机行 | 6.773 (6.137–7.360) | 逐位一致 |
+| 2 核，打包主机行 | 6.126 (5.645–6.403) | 0.5291% |
+| 8 核，打包主机行 | 5.700 (5.180–6.320) | 0.0408% |
 
-The frozen suffix took 2.601, 2.050 and 1.628 ms on 1, 2 and 8 cores.
-With matched host IO, using eight cores saved 0.770 ms in the complete
-layer. Giving up one-core buffer reuse cost 0.649 ms. The latter is about
-84% of the former. This ratio of differences of medians is specific to
-this control. It does not measure time inside any device barrier.
+冻结后缀在 1、2、8 核耗 2.601、2.050、1.628 ms。
+相同主机 IO 下，八核整层省 0.770 ms，放弃单核缓冲复用损失 0.649 ms，
+后者约为前者 84%。此中位数差值之比限于本对照，不能衡量设备屏障内耗时。
 
-A new projection returns the scales and projection in a single row. The
-host builds one 24,608-byte suffix input containing mixer, residual and
-scales. The packed path needs four explicit transfers instead of seven.
-It preserves the original outputs at **the same width** and both state
-checkpoints. It saves 14.2% on eight cores relative to the unpacked host
-path. Compared with the one-core device path the 15.7% lower median comes
-with changed arithmetic. It is ineligible for the unchanged-output pipeline.
+新投影把系数和投影合成一行返回。主机建单个 24,608 字节的后缀输入，含混合器、残差和系数。
+打包后显式传输从七次降至四次，保留**同宽**原输出和两个状态检查点。
+八核比未打包主机路径省 14.2%。比单核设备路径中位数低 15.7%，但算术改变，
+不满足输出不变的流水线要求。
 
-### Where a numerical difference became a routing decision
+### 数值差异何时改变路由
 
-The independent single-graph DeltaNet control exposes the router on the
-device. At position 108 its one- and two-core feature dumps show the same
-first seven expert IDs (25, 33, 38, 3, 2, 8, 39). The last selected expert
-changes. Ordinary execution before and after each dump and the dump itself
-reproduced the corresponding qualified graph output and state exactly.
+独立单图 DeltaNet 对照在设备上外露路由器。
+位置 108 的单、双核特征转储中，前七个专家 ID 相同（25、33、38、3、2、8、39），末位入选专家改变。
+每次转储及前后常规执行均精确复现相应合格图输出和状态。
 
-| Expert | Single-core score | Sum of two captured partial scores | Two-core stored score | Selected |
+| 专家 | 单核分数 | 捕获的两个部分分数之和 | 双核存储分数 | 入选路径 |
 | --- | ---: | ---: | ---: | --- |
-| 46 | −4.953125 | −4.951171875 | −4.953125 | Single core |
-| 34 | −4.95703125 | −4.955078125 | −4.953125 | Two cores |
+| 46 | −4.953125 | −4.951171875 | −4.953125 | 单核 |
+| 34 | −4.95703125 | −4.955078125 | −4.953125 | 双核 |
 
-Rounding the sums to nearest-even FP16 reproduces all 48 observed scores.
-These two sums land exactly at opposite midpoints around the same stored
-value. The dump confirms the tie and the changed selection. It does not
-locate the rounding instruction within the collective or its writeback.
-For the separate two-graph path, substituting 34 for 46 in an offline
-control gives cosine 0.99978 with the measured change. Direct routing
-observations apply to the single-graph experiment. The two-graph path's
-aggregate relative L2 drops from 0.5291% to 0.03465% when excluding just
-position 108 for diagnosis. The acceptance comparison includes every row.
+将和按最近偶数规则舍入至 FP16，可复现全部 48 个分数。
+这两个和恰落在同一存储值两侧的中点。转储确认并列和选择变化，
+不能确定舍入指令发生在集合通信内还是写回时。
+另一个双图路径的离线对照用 34 替 46，变化与实测的余弦相似度为 0.99978。
+直接路由观测仅适用于单图。双图仅为诊断排除位置 108 时，
+总体相对 L2 从 0.5291% 降至 0.03465%。验收仍须比较全部行。
 
-The router weights are FLOAT16 in this W8A16 model. The input to the
-two-core router differs from the single-core input by 0.06466% relative L2.
-An offline check crossed both recorded inputs with both reduction orders.
-For each input, computing a full 2,048-element dot product and casting once
-to FP16 selected 46. Splitting into 1,024-element halves, rounding each half
-and then rounding the sum produced the tie for both inputs. Using the actual
-input for each graph reproduced all 48 single-core scores, both sets of 48
-partial scores and all 48 final two-core scores. Intermediate rounding alone
-therefore suffices to explain the change in this example.
+此 W8A16 模型的路由权重为 FLOAT16。双核路由输入相对单核 L2 差 0.06466%。
+离线交叉两份已存输入与两种归约顺序。
+各输入完整计算 2,048 元素点积、只转一次 FP16 均选 46。
+拆成两半各 1,024 元素，分别舍入再对和舍入，两输入均并列。
+各图用实际输入时复现全部 48 个单核分数、两组各 48 个部分分数及 48 个双核末分数。
+因此仅中间舍入就足以解释本例变化。
 
-### Routing and execution controls
+### 路由与执行对照
 
-Use the layer-0 router with the same 16 real W8 input rows. A constrained
-48-expert router holds eight active IDs fixed by adjusting columns. An
-explicit static graph contains eight routed branches plus the shared expert.
-It uses the CPU route fixture, including its coefficients, for every row.
-Only one original dynamic row has the same complete route. The compiler
-folds coefficients into down-projection weights. These static shapes are
-cost diagnostics with their own references.
+第 0 层路由器用相同 16 行真实 W8 输入。约束版 48 专家路由器通过调整列固定八个活跃 ID。
+显式静态图含八个路由分支及共享专家，每行都套用同一 CPU 路由测试数据（含系数）。
+原动态路径仅一行完整路由相同。编译器将系数折入下投影权重。
+静态形状仅诊断成本，各有独立参考。
 
-| MoE graph, ms per row | 1 core | 2 cores | 8 cores |
+| MoE 图，ms/行 | 1 核 | 2 核 | 8 核 |
 | --- | ---: | ---: | ---: |
-| Original dynamic router | 1.949 | 1.405 | 1.058 |
-| Constrained router, same 48-expert topology | 1.931 | — | 1.057 |
-| Explicit fixed branches | 1.015 | 0.915 | 0.819 |
-| Packed into 14 matrix multiplies | 1.016 | — | 0.944 |
-| Packed into 7 matrix multiplies | 1.027 | — | 0.758 |
+| 原动态路由器 | 1.949 | 1.405 | 1.058 |
+| 受约束路由器，保留 48 专家拓扑 | 1.931 | — | 1.057 |
+| 显式固定分支 | 1.015 | 0.915 | 0.819 |
+| 打包为 14 次矩阵乘 | 1.016 | — | 0.944 |
+| 打包为 7 次矩阵乘 | 1.027 | — | 0.758 |
 
-Holding the routes fixed while retaining the dynamic graph barely changes
-its graph latency. The compact graph saves 0.061 ms over the explicit version
-on eight cores, but complete medians are 1.438 and 1.447 ms with overlapping
-ranges. The eight-core suffix has 24 barrier nodes per core and the two-core
-suffix has 27. Counts alone cannot explain either difference.
+保留动态图而固定路由几乎不改图延迟。八核紧凑图比显式版省 0.061 ms，
+完整耗时中位数却为 1.438、1.447 ms，范围重叠。
+八核后缀每核 24 个屏障节点，双核 27 个，单凭数量不能解释差异。
 
-### How the eight cores divide work
+### 八核如何分工
 
-For the native layer-0 MoE control, profile six real positions independently.
-Use a fresh context for ordinary, profiled and ordinary execution at each
-position, plus ordinary 16-row controls on both sides. Each path matches
-its own golden outputs. The profiler multiplied call wall by 6.3 on one
-core and 278 on eight. The entries below are means of device-reported
-operator durations. They do not measure application latency.
+原生第 0 层 MoE 对照独立剖析六个真实位置。
+各位置新建上下文依次常规、剖析、常规执行，两侧另做常规 16 行对照。
+各路径匹配自身标准输出。剖析使单核调用总耗时变为 6.3 倍、八核 278 倍。
+下表为设备所报算子耗时均值，不能代表应用延迟。
 
-| SDK operator time on core 0, µs per row | One core | Eight cores |
+| 核 0 的 SDK 算子耗时，µs/行 | 单核 | 八核 |
 | --- | ---: | ---: |
-| Routed expert feed-forward computation | 1,243.8 | 240.7 |
-| Top-k and expert gather | 159.8 | 146.8 |
-| Inter-core communication | 0 | 233.3 |
-| All listed operators on core 0 | 1,556.3 | 741.7 |
+| 路由专家前馈计算 | 1,243.8 | 240.7 |
+| Top-k 和专家收集 | 159.8 | 146.8 |
+| 核间通信 | 0 | 233.3 |
+| 核 0 所列全部算子 | 1,556.3 | 741.7 |
 
-The expert computation sped up 5.17× on core 0. Reported expert weight
-reads went from 24 MiB on one core to 3 MiB on each of eight. Core 0 still
-runs top-k and gathers expert inputs. Its 233 µs of communication includes
-75 µs broadcast, 71 µs gather, 56 µs reduction and 31 µs scatter. The
-other cores reported 346–385 µs each. The core streams can overlap. The
-SDK provides no duration for the retained barriers. The clean graph
-measurement improved only 1.84× and the complete MoE call 1.55×.
+核 0 专家计算加速 5.17×。所报专家权重读取从单核 24 MiB 降至八核每核 3 MiB。
+核 0 仍做 top-k 并收集专家输入。通信 233 µs 含广播 75、收集 71、归约 56、分散 31 µs。
+其余各核报 346–385 µs，核间执行流可重叠。SDK 不给保留屏障的耗时。
+无跟踪图实测仅加速 1.84×，完整 MoE 调用 1.55×。
 
-At positions 96 and 108 the layer-0 graphs agree on all 48 router scores,
-the selected experts and their coefficients. The routed expert terms
-already differ after reduction. Combining adjacent partial sums in a
-three-level tree with FP16 rounding at every level reproduced all 229,376
-captured intermediate and final values. Accumulating the same partials
-in FP32 reduced differences with one core from 8,972 to 6,537 values on
-position 96 and from 9,082 to 6,642 on position 108. Moving only the last
-reduction to FP32 cannot undo earlier rounding.
+位置 96、108 的第 0 层各图，48 个路由分数、入选专家及系数均相同。
+路由专家项在归约后已出现差异。将相邻部分和按三级树合并，每级 FP16 舍入，
+可复现捕获的全部 229,376 个中间和最终值。
+相同部分和改 FP32 累加，与单核差异数在位置 96 从 8,972 降至 6,537，
+位置 108 从 9,082 降至 6,642。仅把最后归约改 FP32 无法消除早先舍入。
 
-Splitting whole experts across two independent contexts also changed
-4,139 of 32,768 values, despite keeping the routed and shared branches
-and checked weight encodings. No speed claim follows. Finally, an offline
-unit-cost simulation on 600 held-out city decisions gave 3.23× for
-contiguous assignment, 3.38× for round-robin and 3.25× for a placement
-tuned on the dinner conversation. A replica per worker raised that estimate
-to 3.65×. These figures omit dispatch, bandwidth and reduction costs.
+保留路由和共享分支、权重编码也经核查，把完整专家分给两个独立上下文仍改变 32,768 个值中的 4,139 个。
+不据此作速度结论。离线单位成本模拟用 600 次留出城市决策，
+连续分配得 3.23×、轮转 3.38×、按晚餐对话调放置 3.25×，每线程一个副本升至 3.65×。
+未计调度、带宽及归约成本。
 
-### Splitting an actual output projection
+### 拆分真实输出投影
 
-A 4,096 by 2,048 projection is the first operation in the layer-4 suffix.
-Two or eight cores split the input dimension (K), produce partial sums
-and reduce them. Splitting the exported weights into two column blocks and
-joining their outputs in a two-core graph still led to a K split. This
-explicit graph reproduced the native two-core rounding. Both native widths
-already diverge from one core at the projection. Relative L2 errors were
-0.03488% and 0.04406% on 15 actual rows.
+第 4 层后缀首操作为 4,096 × 2,048 投影。双核、八核按输入维 K 拆分，产生部分和再归约。
+将导出权重拆成两列块、在双核图拼接输出仍得到 K 维切分。显式图复现原生双核舍入。
+两种原生宽度从投影起就偏离单核，15 个真实行上相对 L2 误差分别为 0.03488%、0.04406%。
 
-Two separate single-core contexts assigned to disjoint 1,024-column blocks
-avoided the reduction. All 30,720 outputs matched the original bits. Parallel
-graph wall increased from 0.549 to 0.686 ms and complete latency from 1.171
-to 1.424 ms. Duplicating the input transfer and collecting two outputs did
-not pay for this batch-one shape.
+两个独立单核上下文各处理互不重叠的 1,024 列块，无需归约。
+30,720 个输出逐位匹配原版。并行图总耗时由 0.549 升至 0.686 ms，
+完整延迟 1.171 → 1.424 ms。此单批次形状下，重复传输入、收集两份输出得不偿失。
 
-### A failure specific to compiler-managed column splitting
+### 编译器管理的列切分特有故障
 
-With `best_perf`, an isolated projection used broadcast, column splits and
-gather. Only the first 1,024 of 2,048 values were correct on two cores, or
-the first 256 on eight cores. The rest were constant over 15 different inputs.
-Full-buffer and range reads matched. Two different finite sentinel patterns
-in the output did not survive execution. On the W8 model each core received
-a correct input copy. The first observable discrepancy was the product on
-nonzero cores. The gathered output reproduced the partial tensors exactly.
+`best_perf` 下独立投影采用广播、列切分和收集。
+2,048 个值中双核仅前 1,024 个正确，八核仅前 256 个正确，余值在 15 个不同输入下恒定。
+全缓冲和范围读取结果相同。预填输出的两种有限哨兵模式在执行后均被覆盖。
+W8 各核均收到正确输入副本，首个可见差异是非零号核的乘积。收集结果精确复现各部分张量。
 
-On the two-core graph the second half remained constant for x, zero, −x
-and x again with both W8 and FP16 weights. All 1,024 values were nonzero
-for zero input despite the absence of bias. The profiler listed matrix
-multiplication and the expected weight byte counts on both cores. Those
-counts cannot verify the addresses or values used inside a kernel. The
-independent single-core split passed on the same physical cores 0 and 1.
-This narrows the failure to a specific execution path. No latency result
-from this failing path qualifies as a speedup.
+双核图换 W8 或 FP16 权重，输入依次为 x、零、−x、再 x，后半始终不变。
+无偏置，零输入时 1,024 个值却均非零。
+剖析器列出两核矩阵乘及预期权重字节数，不能据此验证内核实际地址或数值。
+相同物理核 0、1 的独立单核切分通过。故障限定在特定执行路径，失败路径计时不得当作加速。
 
-### Per-core workspace and placement
+### 逐核工作区与放置
 
-After reboot, the W8 column-split projection on card 0, cores 0 and 1,
-still failed with FP32 output or automatic FP16 workspace allocation.
-Setting `user_mem_internal` and binding the two reported workspaces
-(20,480 and 15,360 bytes) with `rknn3_set_internal_mem` restored all
-30,720 FP16 values, including a reverse-order repeat. The single-core
-and two-core explicit-workspace medians were 1.120 and 1.080 ms per row
-including transfers. The ranges overlap.
+重启后，卡 0 核 0、1 的 W8 列切分投影用 FP32 输出或自动分配 FP16 工作区仍失败。
+设置 `user_mem_internal`，再用 `rknn3_set_internal_mem` 绑定报告的两个工作区
+（20,480、15,360 字节），30,720 个 FP16 值全部恢复，含逆序复测。
+显式工作区单、双核含传输中位数为 1.120、1.080 ms/行，范围重叠。
 
-Moving the same two-core graph to cores 4 and 5 left all 15,360 values
-in the second half incorrect with either allocation policy. Returning to
-cores 0 and 1 with explicit workspaces restored exact output. With eight
-cores, explicit buffers recovered only five of eight partitions. Keep
-single-core execution as the reference. Treat the working two-core
-configuration as a placement-specific diagnostic. These buffers are
-device allocations, separate from the host CMA pool. See `memory-*`,
-`precise/`, `columns-*`, `remap-*` and `restore-pair/` in the local
-`.cache/rk1828/qwen4-decode-recovery-02a6Ooaa/` directory.
+同一双核图移至核 4、5，任一分配策略下后半全部 15,360 个值都错误。
+移回核 0、1 且显式指定工作区可恢复精确输出。八核显式缓冲只恢复八个分区中的五个。
+保留单核参考，成功的双核配置仅供特定放置诊断。
+这些缓冲区在设备上分配，独立于主机 CMA 池。
+见 `.cache/rk1828/qwen4-decode-recovery-02a6Ooaa/` 内的
+`memory-*`、`precise/`、`columns-*`、`remap-*` 和 `restore-pair/`。
 
-## Decision and outstanding checks
+## 结论及待核查项
 
-Retain the paired-row option for the verified four-card deployment. The
-existing defaults, host FP32 state and single-core decoder graphs stay in
-place. A faster graph needs to preserve routing and avoid expensive layout
-conversions. Treat the independent-expert and state-resident variants as
-experiments until they meet the generation and state checks.
+已验证四卡部署保留配对行选项。现有默认配置、主机 FP32 状态及单核解码图不变。
+更快的图须保留路由，避免昂贵布局转换。独立专家和状态常驻方案通过生成与状态检查前只作实验。
 
-The repeated two-layer M8 Session returned all requested outputs but did
-not finish closing before its fixed 120 s limit. The process exited with
-status 124. One accelerator did not recover its original free memory and
-a later readout was unavailable. After reboot a single fresh layer-3 M128
-Session reproduced all 4,096 archived logits bitwise. Session destruction
-took 2.34 ms. Memory was back at the initialized baseline after 15 seconds.
-This test did not exercise repeated cache clears or the two-layer workload.
-See the local incident ledger before using the hardware. There is no
-confirmed root cause. The four-card generator and the earlier matched
-four-layer comparisons had exited and released their resources normally.
+重复运行双层 M8 Session 时，全部输出已返回，但未在固定 120 s 时限内关闭。
+进程退出码 124。一个加速器原空闲内存未恢复，之后一次读数不可用。
+重启后新建一次第 3 层 M128 Session，逐位复现归档的 4,096 个 logits。
+Session 销毁耗 2.34 ms，15 秒后内存回到初始化基线。
+该测试未覆盖重复清缓存或双层负载。使用硬件前查本地事故记录。根因未确认。
+四卡生成器及早前配对四层对照均已正常退出、释放资源。
 
-The eight-core four-layer Session and layer-3 [4, 128] artifacts compiled
-on the development host and were never deployed. A different four-way
-reduction layout and the revised layer-5 graph remain unmeasured. No score or
-speedup is assigned to these cases.
+本轮八核四层 Session 和第 3 层 [4, 128] 构建止于编译。
+另一四路归约布局和修订第 5 层图也无测量结果。
 
-## Reproduction
+## 复现
 
-Use the [build and fixture variables](qwen4-pipeline-results.md#reproduction)
-and a fresh [supervised queue](../deployment/inference-roadmap.md#before-any-future-board-work).
-Build the Rust generator with its matching C++ bridge. The following are
-workload arguments inside that queue. Supply a fresh output directory.
-The original control and the candidate use the same executable.
+用 [C128 测试数据](qwen4-pipeline-results.md#复现)及[选定传输调度](qwen4-decode-followup-results.md#复现)。
+配对对照仅将 `--adjacent-rows`（四处）改为 `--paired-rows`（19 处）。
+两方案共用同一发布版生成器和桥接库。计时前核查 39/2 快照及释放情况。
+[四卡验收](#四卡验收)列进程顺序、独立 107/16 和历史检查。严禁复用历史控制器。
 
-```bash
-common=(--attention-kv ranged --prefill-pipeline 1 --device-rows --workers-per-card 5
-        --ranged-hidden --prepare-attention --overlap-kv --overlap-ple
-        --device-ple-history --delta-threads 4)
-head -n 1 "$conversation" > "$out/first-turn.ids"
-for policy in --adjacent-rows --paired-rows
-do
-    taskset -c 4-7 "$runner" "$package" "$out/first-turn.ids" 2 \
-        "${common[@]}" "$policy" --snapshot "$out/state-$policy"
-done
-```
+改变编译形状、端口布局、核映射或 SDK 后须重新验证。
+W4 在第 11 次预测的分歧来自另一项 C128 测试。
 
-Stop for state and release checks before the timing series. Each iteration
-below is a separate process. The warm model handles three requests after
-loading. The final two invocations check the longer prompt and history.
+## 证据
 
-```bash
-for policy in --adjacent-rows --paired-rows --paired-rows --adjacent-rows
-do
-    taskset -c 4-7 "${dinner[@]}" 16 3 "${common[@]}" "$policy"
-done
-taskset -c 4-7 "$runner" "$package" "$fixtures/dinner.ids" 16 "${common[@]}" --paired-rows
-taskset -c 4-7 "$runner" "$package" "$conversation" 8 --conversation compare \
-    "${common[@]}" --paired-rows
-```
-
-A compiled shape, port layout, core map or SDK change requires requalification.
-The optimized options are specific to this W8 package. The previous W4
-result and its known disagreement at prediction 11 remain separate.
-
-## Evidence
-
-The raw data are in `.cache/rk1828/qwen4-decode-investigation-7NvibO6B/`.
-Its README identifies the fixtures and controls. Each board job has a command, clocks,
-status, owner checks, memory, temperatures and kernel records. Compiler inputs,
-selected model artifacts, host oracles and isolated experiments are under
-`session/`, `delta/`, `states/`, `cores/` and `pairs/`. The supervisor is
-bound to this boot and deadline. The Rust generator and C++ bridge in the
-project implement the paired setting. Other graph variants remain diagnostics.
+原始数据在 `.cache/rk1828/qwen4-decode-investigation-7NvibO6B/`，
+README 标明测试数据和对照。每个板上任务保留命令、时钟、状态、所有者检查、内存、温度及内核记录。
+编译输入、选定模型产物、主机参考和独立实验见
+`session/`、`delta/`、`states/`、`cores/`、`pairs/`。
+监督器绑定本次启动和时限。项目 Rust 生成器与 C++ 桥接已实现配对选项，其余图变体限诊断。

@@ -15,21 +15,22 @@
 按目录或文件格式化，先预览，再按需写入或只检查。
 
 ```sh
-specferry manage workspace --format cli/build tools/format/python.py --dry-run
-specferry manage workspace --format cli/build tools/format/python.py
-specferry manage workspace --format cli/build tools/format/python.py --check
+specferry manage workspace --format cli/build tools/benchmark/performance.py --dry-run
+specferry manage workspace --format cli/build tools/benchmark/performance.py
+specferry manage workspace --format cli/build tools/benchmark/performance.py --check
 specferry manage workspace --check-format
-specferry manage workspace --test --filter graph_chain
+make test-cli FILTER=queue_paths
+specferry manage workspace --test --filter supervised_steps
 ```
 
 - `--format` 可混选 Rust、C++ 和 Python。相对路径从仓库根算，支持仓库内绝对路径。
   只处理 Git 跟踪或未忽略的源码，排除根目录的 build、.cache 和符号链接。重复路径只处理一次。
   指定 Rust 父模块不会连带改写其他文件。选目录时会包含其中未提交的源码。
 - `--check` 只检查所选文件，`--check-format` 只检查全仓库。缺工具会报告失败并继续其余检查。
-  `--json` 可查实际命令。C++ 优先用 clang-format，无同名程序时尝试带版本号的程序。
-  Python 默认用当前解释器的 Ruff。可在 `.specferry/local.toml` 的 `[format]` 下指定
+  `--json` 可查实际命令，同一步有多条指令时见 `commands`。C++ 将所选文件一次交给 clang-format，无同名程序时尝试带版本号的程序。
+  Python 优先用可执行文件 `ruff`，找不到时回退到 `python3 -m ruff`。可在 `.specferry/local.toml` 的 `[format]` 下指定
   `ruff` 可执行文件路径，版本与 `environment.yml` 一致。写入时先安全修复和格式化，再检查行宽。
-- `--test` 默认在本机 CPU 上运行 Release 测试。`--filter` 按名称筛选本机 Cargo 测试，零匹配报错。加 `--debug` 改用 Debug。以上操作均可用 `--dry-run` 预览。
+- CLI 自身测试用 `make test-cli`，用 `FILTER` 筛选。执行器离线测试用 `manage workspace --test`，本机默认测推理库与监护程序。`--filter` 按名称筛选，零匹配报错。默认 Release，加 `--debug` 改用 Debug。工作区操作可用 `--dry-run` 预览。
 
 ```sh
 specferry manage env --target rk1828,np101-ep --show
@@ -48,7 +49,7 @@ specferry bench model --name qwen4-9b-a3b --workload dinner-96 --target rk1828 -
 输入文件每行一条自备的 token ID 序列，检查时预估块数。`--dry-run` 不访问设备，列任务与排除原因。示例省略模型导出器与部署，新仓库会提示不满足条件。用 [`--json`](../specferry.md#路径与输出) 看设置和依赖。
 
 - `--name` 选对象，唯一产物能确定时可省略。`--job-name` 命名本次任务，`--tag` 可重复分类。
-- `--compile-host` 选编译机，`--target` 可重复或逗号分隔，按序去重，`native` 指本机。`--device` 按序选物理设备，`--backend` 选 SpecFerry 或 LLM Session，`--implementation` 选本地执行器语言。
+- `--compile-host` 选编译机，`--target` 可重复或逗号分隔，按序去重，`native` 指本机。`--device` 按序选物理设备，`--backend` 选 SpecFerry 或 LLM Session。RK1828 执行器只使用 Rust，旧 C++ 对照记录仍可用 `analyze parity --location DIR` 查看。
 - 层范围含两端。不指定层和组件时用声明范围。`--tokens-per-pass 4,128` 静态编两份，动态编一份。`--cores 1,2` 让任一方案任务数翻倍，不改编译并行度。
 - 优先级从高到低为命令行、`--plan FILE`（TOML）、本机、对象、目标默认。数组整组替换。各目标设备分写 `[target-options.rk1828]` 等表，须符合产物不可变属性。
 
@@ -66,6 +67,21 @@ specferry bench model --name qwen4-9b-a3b --workload dinner-96 --target rk1828 -
 没有可比的连续计时就只显示无法估时的原因。只读队列、任务、产物列表和分析支持
 `--fields`，例如 `specferry manage jobs --in-queue NAME --fields job,state,attempt`。
 未知尝试编号保留为空。任务退出、资源释放和结果合格分别判断。
+
+```sh
+specferry manage queues --name NAME --paths
+specferry manage queues --name NAME --log --tail 5
+specferry manage jobs --in-queue NAME --name JOB --log --tail 5
+```
+
+- `--paths` 按登记记录列出运行目录、已有日志和报告。表格路径相对 `base`，
+  `base` 和 `report_dir` 相对仓库根目录，`--json` 给绝对路径。文件存在不代表测试通过。
+- 外部观察队列的首行是整个实验，其余按计划列出。仅当同名报告目录的 `run` 文件指向
+  当前实验才显示 `report_dir`。`--log` 依次查找 `evidence/` 下的 `controller.log`、
+  `queue.log`、`board.log`。工作流队列按任务列出最近一次尝试，日志用 `manage jobs`。
+- 两种日志查询都支持 `--tail N` 和 `--errors`。在末尾 64 KiB 内先取行，再按关键词
+  筛选可疑消息。单独的 `failed=0` 和 `errors=0` 不算错误。同一行的其他错误仍显示。
+  日志筛选不改变队列状态。
 
 ```sh
 specferry manage queues --state running,in-progress --fields queue,state,progress,running,next
@@ -90,15 +106,14 @@ specferry manage jobs --all-queues --target np101-ep,np101-soc --summary
 
 ```sh
 specferry manage queues
-specferry compile program --name cli --target native --job-name cli-build --enqueue
-specferry bench program --from-job cli-build --tag startup --job-name start-cli
+specferry bench program --name cli --target native --tag startup --job-name start-cli
 specferry analyze performance --job start-cli
 specferry bench operator --name gemm --target native --tag control --background
 specferry manage jobs --tag control
 specferry analyze performance --tag control --operator gemm --format markdown
 ```
 
-`--enqueue` 只保存供当前或后续调度，`--background` 通过 `systemd-run --user` 启动调度器，活动和可执行任务耗尽后退出。默认同步调度。若启动失败先查已保存队列，`--request-id` 可识别重复提交。CLI 构建固定生成程序供 `bench program --from-job` 使用。
+`--enqueue` 只保存供当前或后续调度，`--background` 通过 `systemd-run --user` 启动调度器，活动和可执行任务耗尽后退出。默认同步调度。若启动失败先查已保存队列，`--request-id` 可识别重复提交。`bench program --name cli` 仅测当前程序的启动耗时。
 
 上板前把兼容请求放入**同一个负载**，再提交 [`bench model`](#编译与设备执行的条件)。不同任务不会自动合并或保留权重。systemd 可托管 CLI 或外部控制器，以队列归属和启动命令判断谁执行。
 
@@ -169,6 +184,27 @@ specferry analyze performance --in-queue qwen4-prefill --view breakdown
   任务完成、输出相同、回答符合要求及最终状态一致各需对应证据。
 - 安全停机后未启动项入 `blocked_jobs`，不计 `--latest`、`--failed` 或已结束项。失败查退出码、停机说明与延迟释放。缺 Context 销毁结果只能定位最后有记录的释放步骤。
 
+**E4B 整模联合调度。** 对已登记的外部队列读取同名 `.metrics` 和 `.tsv`。
+
+```bash
+specferry analyze performance --in-queue QUEUE --input 411
+specferry analyze performance --in-queue QUEUE --tag long \
+  --fields input,arm,m_blocks,c_blocks,history_bytes,ttft_x,wall_x,decode_x,kv_saved_pct
+```
+
+同一任务、同一进程内按请求编号比较。以执行器 `audit` 中首项为 `baseline`，
+按声明顺序核对其余策略，适用于双策略、多策略和尾块拆分。只读正式计时。
+`m_bins`、`c_bins` 给出表头中的档位，`m_blocks`、`c_blocks` 是对应块数，
+`single_rows` 单列 M1 行。若某两组这些计数相同而历史 KV 同步字节数不同，
+两行都标 `same_blocks_different_kv=true`。计数无法证明顺序和缓存内容相同，
+`history_bytes` 只计历史 KV，不含其余 PCIe 流量。
+
+现有导入器只给 Gemma4-E4B W4A16 C2048 的纯 SpecFerry 整模生成计算倍率。
+执行、释放、各策略校验及本请求的输出 ID 和参考必须全部通过。首词和整轮耗时比取
+基线除以候选，吞吐比取候选除以基线。KV 节省百分比允许为负。`matched` 不保证
+内部状态逐位一致。部分层、来源或释放不明只供诊断。原始日志与表格冲突时报错。
+新实验优先按[公共报告](reports.md)记录，不按策略名新增读取器。
+
 **局部 Prefill 回放。** 外部队列已保存的 `.metrics` 可直接按输入或任务筛选。
 
 ```bash
@@ -209,11 +245,11 @@ Gemma MoE 的 `--resident-diagnostic` 增加 `--phase-times` 后可比较 Prefil
 
 ## 编译与设备执行的条件
 
-本地 `compile program` 默认构建 Release。仅本地 CLI 和执行器可加 `--debug`，如
-`specferry compile program --name cli --target native --debug --dry-run`。
+RK 板端 CLI 和 RK1828 执行器默认在 fpga03 [交叉编译](../specferry.md#rk-交叉编译)。
+`compile program` 构建执行器，默认 Release，可加 `--debug`，如
+`specferry compile program --name runtime --target native --debug --dry-run`。
 新任务在提交时固定构建模式，用 `manage jobs --in-queue compile --fields job,state,build_mode` 查看。
-旧任务缺少该字段时，沿用原有的 CLI Debug、执行器 Release。
-CLI 任务按所选模式固定程序供后续测试，只有 Release 能[发布入口](../workspace.md#首次发布和旧入口迁移)。
+CLI 自身的[构建与发布](../workspace.md#首次发布和旧入口迁移)由 Make 管理，不进入队列。
 
 远端最小 C 编译用 `compile program --name compiler-smoke --target native --compile-host fpga03`，无需模型 SDK。RK1828 模型或算子导出需受信任脚本、`--script FILE --memory-mib N --scratch-mib N --package-mib N` 和本机 `[export]`。工作进程查私有 RISC-V 工具链，将请求以 JSON 写入 `SPECFERRY_REQUEST`，在新临时目录运行。脚本读 `SPECFERRY_MODELS` 下持久输入，生成 `package/SHA256SUMS` 及所列文件，不嵌入凭据。见[远端包约定](../specferry.md#远端模型包)。
 
@@ -261,6 +297,27 @@ specferry bench model --artifact qwen4-9b-a3b-w6 --workload dinner-96 \
 ```
 
 监护确认释放和身份后，`numerical-invalid` 中的 `all-zero` 或 `tolerance-exceeded` 排除该组。父任务标为 `invalid`，依赖项跳过，独立组可继续。缺安全证据或设备故障原因未知立即停板。恢复队列不能解禁。
+
+### 从 RK1828 普通图构建部署包
+
+完成 SDK 转换后，`specferry manage artifacts` 可直接读取图目录。用
+`specferry analyze compilation --location DIR --fields job,graph_budget_bytes`
+复核图预算。按模型和包类型选择一个入口，详见[命令参考](reference.md)。
+
+| 子命令 | 适用范围 |
+|---|---|
+| `pack-graphs` | 单行 Qwen3.5 或 Gemma，按具体规模核对容量、精度及基础包 |
+| `pack-e4b-bank` | Gemma4-E4B 的多行图，与给定的单行图配合 |
+| `pack-12b-bank` | Gemma4-12B 的多行或双形状图，可只选部分层 |
+| `pack-qwen4`、`patch-qwen4` | Qwen4 全包或相对基础包的差分。差分需先在独立副本上合成完整包再校验 |
+
+```sh
+specferry manage artifacts pack-graphs --name qwen3.5-9b --converted DIR --output NEW_DIR
+specferry manage artifacts --verify NEW_DIR
+```
+
+输入、输出在同一文件系统，输出父目录须存在，目标须为输入树外的新目录。
+硬链接共享的文件不能原地改写。图预算只用于放置和编译检查，实测占用与上板资格另查。
 
 ### Qwen4 独立测试配置
 
