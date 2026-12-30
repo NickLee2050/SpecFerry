@@ -24,16 +24,17 @@ Make 从 PATH 或发行版的 `/usr/lib/rust-*/bin` 找引导工具链。可用 
 ### RK 交叉编译
 
 在 RK 工作区的 `.specferry/local.toml` 原有 `[rk1828]` 下设置 `compile_host = "fpga03"`。
-未设置时沿用本机编译。显式指定的主机优先，连接失败直接报错。执行器编译、NP101、`make test-cli`、
+未设置时沿用本机编译。显式指定的主机优先，连接失败直接报错。NP101、`make test-cli`、
 `manage workspace --test` 及模型导出任务不受此选项影响。
 
 | 用途 | 默认入口 | 临时本机对照 |
 |---|---|---|
 | CLI | `make cli` | `make cli COMPILE_HOST=local` |
+| RK1828 执行器 | `specferry compile program --name runtime --target rk1828` | 同命令追加 `--compile-host local` |
 
-Make 的小型引导程序在本机运行。编译机使用 `nproc` 给 Cargo 设置并行上限。
+Make 的小型引导程序在本机运行。编译机使用 `nproc` 给 Cargo 和 Ninja 设置并行上限。
 SSH 只同步构建输入，排除权重、报告、机器配置及 Git 历史。每个工作区在 fpga03 的
-`/tmp` 单独缓存源码镜像、Cargo 中间文件。服务器重启后首次编译会重建缓存。
+`/tmp` 单独缓存源码镜像、Cargo 和 CMake 中间文件。服务器重启后首次编译会重建缓存。
 返回板端先检查 ARM64 文件、构建配置与预期文件，再逐文件替换。使用中的程序须先固定版本。
 
 **环境维护**　fpga03 用户目录 `~/.local/share/specferry/rk1828/` 下的 `active/`
@@ -207,7 +208,7 @@ Python、Shell、CMake 和 Makefile。模块取所在目录前两级，根目录
 ## 估计测试工作量
 
 ```sh
-specferry analyze impact --change framework/devices/rk1828/graph/graph.cpp --compact
+specferry analyze impact --change framework/devices/rk1828/graph/native.rs --compact
 specferry analyze grouping --location RUN --prefix sess-u4-expanded- --max-group 3 --budget 900
 ```
 
@@ -286,7 +287,7 @@ specferry manage env --target rk1828 --check
 specferry manage env --target rk1828 --paths
 specferry manage env --exec -- rustc --version
 specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
-specferry compile program --name runtime --target rk1828 --implementation all --dry-run
+specferry compile program --name runtime --target rk1828 --dry-run
 ```
 
 在可信仓库中执行 `specferry manage env --target TARGET --check`。多个目标可用逗号分隔，任一失败则返回非零。`--dry-run` 只预览。
@@ -308,7 +309,7 @@ specferry compile program --name runtime --target rk1828 --implementation all --
 本地 `compile program` 和 `manage workspace --test` 默认 Release，Rust 使用 `opt-level = 3`。
 显式 `--debug` 只改变本次构建或测试，CMake 调用的 Cargo 同步使用 Debug。
 模型量化、图编译配置、SDK 和监护程序选择维持原设置。
-RK1828 默认 Rust，`--implementation all` 分别输出至 `build/runtime/rk1828/{cpp,rust}/release`。见[板端构建](rk1828/deployment/qwen4.md#board-build)。
+RK1828 执行器位于 `build/runtime/rk1828/rust/release/`。见[板端构建](rk1828/deployment/qwen4.md#board-build)。
 `specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
 
 ## 远端模型包
@@ -332,3 +333,82 @@ specferry manage queues --location RUN --next grouped-0004
 `specferry analyze parity --location RUN` 只读历史 Gemma Session 与 Qwen4 对照。
 报告排除种子请求，比较 token ID 和停止条件，区分主机 RSS 与设备释放。
 保留原始停止记录 `original_stop`。已删除专用对照启动入口。
+
+## RK1828 离线导出与参考
+
+在导出主机（通常为 fpga03）用 `make cli COMPILE_HOST=local` 构建本机可执行的 `build/specferry`。
+RK 板用的 aarch64 程序不能替代 x86 导出工具。按[板端构建说明](rk1828/deployment/qwen4.md#board-build)
+准备稠密模型参考工具。按需使用下列命令。
+
+```sh
+cargo build --locked --release -p specferry-inference --bin specferry_rk1828_dense_reference
+specferry manage artifacts pack-qwen4-inputs --source CHECKPOINT --rotary TABLES --output NEW_DIR
+```
+
+`pack-qwen4-inputs` 从验证过的分片提取嵌入，也可指定 `--reuse-assets` 只更新位置表。
+稠密参考的误差平方和按 FP64 累加，容差不变。
+
+### 本机导出与参考
+
+`specferry manage artifacts rk1828 --json` 从标准输入读取单个 JSON 对象或**互相独立**的请求数组。
+路径相对调用目录。Rust 管理参数、图改写、权重切片、编译参数、清单和参考校验。
+Python 仅作库适配及独立数值参考。旧 Python 命令行入口已移除。
+数组按顺序执行，连续同模块、同检查点、同线程设置的请求复用进程。
+数组结果的 index 从 1 开始，adapter_starts 统计主适配器启动次数，不含独立 SDK 进程。
+失败会记录错误，后续独立项继续。批次有错时退出码非零，禁止发布。相互依赖的任务应分批。
+
+| task | request.action | 参数定义 |
+|---|---|---|
+| qwen | compile-graph、context、history、delta-chunk、projected-delta、embedding、head、attention、causal-attention、delta-pair、delta-prefill、inputs | [Qwen 及通用图](../cli/deploy/rk1828/qwen.rs) |
+| layers | dense、dense-io、row-probe、gemma-rows | [分层导出](../cli/deploy/rk1828/layers.rs) |
+| oracle | portfolio、qwen4、dense | [参考程序](../cli/deploy/rk1828/oracle.rs) |
+
+字段名用下划线。attention 的 compile 是精度列表，缺省只导出。
+causal-attention、delta-pair 的 compile 是布尔值，开启时编译单核 W8。
+compile-graph 要显式指定 precision，非量化转换填 unquantized。
+参考生成按样本复用权重，每条独立初始化状态。Qwen4 仍要求 greedy 为 true。
+
+```sh
+specferry manage artifacts rk1828 --json <<'JSON'
+[
+  {"task":"qwen","request":{"action":"context","source":"decoder.onnx","capacity":512,"check":true}},
+  {"task":"oracle","request":{"action":"portfolio","checkpoint":"CHECKPOINT","check_shapes":true}}
+]
+JSON
+```
+
+Python 适配器以隔离模式运行。默认用 python3，可通过 SPECFERRY_EXPORT_PYTHON 指定解释器。
+SPECFERRY_QWEN4_SOURCE 指向指定版本 Transformers 的 src。转换前按
+[工具链要求](rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)检查实际环境。
+SPECFERRY_EXPORT_TOOLKIT 与 SPECFERRY_EXPORT_DEPS 仅在 SDK 子进程导入，
+按工具包、配套依赖、解释器自身依赖的顺序查找，避免误用系统 Protobuf。
+
+### fpga03 内置导出
+
+按 [配置示例](../.specferry/local.example.toml) 填写本地 [export]。
+workspace 指向编译机上已准备的同版本原生 CLI 和适配器目录，interpreter 指向 Python，
+dependencies、compiler_bin 和 qwen4_source 按安装情况填写。已有队列使用的版本须保持不变。
+新参数 --export-request 与 --script 互斥，保留原有三项资源预算。模型与目录名须核实，
+预览不连接远端，也不检查实际权重。模型专属选项写在请求里，不再从命令行重复传入。
+只接受 qwen 或 layers，输入用编译机绝对路径，output 相对新包，禁止重叠或覆盖。
+
+下例的预算仅演示预览，实际编译须按任务重算。
+
+```sh
+specferry compile model --name qwen3.5-0.8b --target rk1828 --export-request /dev/stdin \
+  --memory-mib 4096 --scratch-mib 512 --package-mib 64 --dry-run <<'JSON'
+{"model":"qwen3.5-0.8b","tasks":[
+  {"task":"qwen","request":{"action":"delta-chunk","width":8,"output":"chunk.onnx"}}
+]}
+JSON
+```
+
+### 已有底层动作
+
+例如用下列请求计算剩余容量允许的输出上限，结果为 2 个 token。
+
+```sh
+specferry manage artifacts rk1828 --json <<'EOF'
+{"task":"reference","request":{"action":"output-limit","input_count":511,"capacity":512,"requested":64}}
+EOF
+```

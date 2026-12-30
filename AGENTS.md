@@ -44,6 +44,7 @@
 <a id="rk3588-disk-space"></a>
 
 ## 离线编译与存储
+- 本机 RK 的 `make cli` 与 `specferry compile program --name runtime --target rk1828` 默认在 fpga03 [交叉编译](docs/specferry.md#rk-交叉编译)，使用全部可用核（当前 96 核），复用同一工作区的增量缓存。工作区单独配置 `[rk1828].compile_host`，新工作区先配置。仅在明确需要本机对照或排错时切换本机构建。测试、离线工具和其他平台沿用各自环境。
 
 - RK1828 例行编译只用 fpga03，fpga02 仅灾备。工作进程设好最终 HOME 和库路径后、导入 RKNN3 前执行[工具链检查](docs/rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)，环境改变后重查。新 HOME 可能解出不兼容的 Clang，须实际通过 RISC-V 编译和链接。保留原解包，不改系统库。
 - 每轮编码或实验先用 `df` 查实际输出文件系统，共用盘只计一次。大规模传输或构建先算暂存、解包和副本写入峰值，板测保留 4 GiB，按需查具体大小。尽量一次暂存一个模型，大中间文件放板外。权重、断点下载及元数据、保留部署均持久化。编译临时区与正式包分开，部署前保证持久包完整、板端副本已核验。传输不计正式用时。

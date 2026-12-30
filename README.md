@@ -36,7 +36,7 @@ VS Code 使用 `SpecFerry: build CLI`，新终端自动加载项目 PATH。Codex
 | `cli/` | 查询、调度、部署与张量校验 |
 | `framework/` | `cli/` 执行入口及长度报告，`inference/` 共享请求、生成循环与报告，`supervision/` 独立监护与超时终止，`io/` 二进制输出，`models/` 模型组装与检查点策略 |
 | `framework/devices/np101/api/` | 图、张量与 SDK，`ep/` 和 `soc/` 分管主机与板端执行策略 |
-| `framework/devices/rk1828/` | RKNN3 图和旧 C++ 桥接。`runtime/` 模型包和共享推理导出，`graph/` 直连 SDK 及桥接，`session/` 生命周期与回调，`probes/` 可选图与层诊断 |
+| `framework/devices/rk1828/` | RKNN3 图与 Rust 绑定。`runtime/` 模型包和共享推理导出，`graph/` 直连 SDK，`session/` 生命周期与回调，`probes/` 可选图与层诊断 |
 | `tools/` | `deploy/` 导出、打包、执行，`reference/` 独立 CPU 参考，`validate/` 数值及执行检查，`benchmark/` 性能测量，`format/` 格式化 |
 | `cmake/`、`tests/`、`docs/` | 构建与交叉编译、单元/集成/显式上板测试、使用设计与验证记录（含 `rk1828/` 和 `archive/`） |
 

@@ -49,7 +49,7 @@ specferry bench model --name qwen4-9b-a3b --workload dinner-96 --target rk1828 -
 输入文件每行一条自备的 token ID 序列，检查时预估块数。`--dry-run` 不访问设备，列任务与排除原因。示例省略模型导出器与部署，新仓库会提示不满足条件。用 [`--json`](../specferry.md#路径与输出) 看设置和依赖。
 
 - `--name` 选对象，唯一产物能确定时可省略。`--job-name` 命名本次任务，`--tag` 可重复分类。
-- `--compile-host` 选编译机，`--target` 可重复或逗号分隔，按序去重，`native` 指本机。`--device` 按序选物理设备，`--backend` 选 SpecFerry 或 LLM Session，`--implementation` 选本地执行器语言。
+- `--compile-host` 选编译机，`--target` 可重复或逗号分隔，按序去重，`native` 指本机。`--device` 按序选物理设备，`--backend` 选 SpecFerry 或 LLM Session。RK1828 执行器使用 Rust。
 - 层范围含两端。不指定层和组件时用声明范围。`--tokens-per-pass 4,128` 静态编两份，动态编一份。`--cores 1,2` 让任一方案任务数翻倍，不改编译并行度。
 - 优先级从高到低为命令行、`--plan FILE`（TOML）、本机、对象、目标默认。数组整组替换。各目标设备分写 `[target-options.rk1828]` 等表，须符合产物不可变属性。
 
@@ -396,3 +396,24 @@ JSON 的 `stage_counts` 区分失败、仅诊断和缺证。去掉 `--features` 
 - 若 `source` 是不超过 64 KiB 的 `analyze output --json` 张量报告，读取元素总数、超差数和检查结果。发现超差时，以原报告为准。设备查询和未解析记录只计入 `unclassified`。
 - `source` 指向同目录或子目录的非空原始记录。局部要求已核对释放和数值。扩大（`expanded`）还需 `state_match=true`，确认上下游和连续状态。整模（`full`）另需 `quality=passed`、`reset_match=true`、实际输出数 `output` 和停止原因 `stop`（`eos` 或达到上限的 `max_new_tokens`）。仅计划可填 `status=planned`。
 - 表中 `not-tested/missing/failed/diagnostic/passed` 依次表示未测、缺证、失败、仅供诊断、通过。每条记录独立核对，整模通过不补前两级。相同配置的重复通过不能抹去失败、诊断或缺证。`checks` 列出待核项，`next` 给出下一步，JSON 的 `evidence` 保留各条来源及结果。命令只读，索引由记录者负责，不能代替核对原始数值、监护或上板许可。
+
+### 从 RK1828 普通图构建部署包
+
+完成 SDK 转换后，`specferry manage artifacts` 可直接读取图目录。用
+`specferry analyze compilation --location DIR --fields job,graph_budget_bytes`
+复核图预算。按模型和包类型选择一个入口，详见[命令参考](reference.md)。
+
+| 子命令 | 适用范围 |
+|---|---|
+| `pack-graphs` | 单行 Qwen3.5 或 Gemma，按具体规模核对容量、精度及基础包 |
+| `pack-e4b-bank` | Gemma4-E4B 的多行图，与给定的单行图配合 |
+| `pack-12b-bank` | Gemma4-12B 的多行或双形状图，可只选部分层 |
+| `pack-qwen4`、`patch-qwen4` | Qwen4 全包或相对基础包的差分。差分需先在独立副本上合成完整包再校验 |
+
+```sh
+specferry manage artifacts pack-graphs --name qwen3.5-9b --converted DIR --output NEW_DIR
+specferry manage artifacts --verify NEW_DIR
+```
+
+输入、输出在同一文件系统，输出父目录须存在，目标须为输入树外的新目录。
+硬链接共享的文件不能原地改写。图预算只用于放置和编译检查，实测占用与上板资格另查。

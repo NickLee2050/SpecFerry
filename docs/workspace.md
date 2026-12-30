@@ -13,7 +13,7 @@
 | `runtime/<配置>/` | 正式执行程序和配套动态库 |
 | `intermediate/` | Cargo 工作区用 `cargo/`，Ninja 构建树与 `build.json` 用 `cmake/<配置>/`，clangd 用 `compile_commands.json` |
 
-配置固定为 `<目标>/<实现>/<模式>`。`native` 映射为 `host`，其余用 `rk1828`、`np101-ep`、`np101-soc`。RK1828 实现选 `cpp` 或 `rust`，其余 `default`。模式默认 `release`，显式 `--debug` 改用 `debug`。手动配置 CMake 时保持目标、实现和模式一致，勿在已有树内再建树。独立实验用 `.cache/build/` 下的独立树，程序留在该树的 `bin/`。
+配置固定为 `<目标>/<实现>/<模式>`。`native` 映射为 `host`，其余用 `rk1828`、`np101-ep`、`np101-soc`。RK1828 仅用 `rust`，其余 `default`。模式默认 `release`，显式 `--debug` 改用 `debug`。手动配置 CMake 时保持目标、实现和模式一致，勿在已有树内再建树。独立实验用 `.cache/build/` 下的独立树，程序留在该树的 `bin/`。
 
 ### 首次发布和旧入口迁移
 
