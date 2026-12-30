@@ -1,6 +1,6 @@
 //! One JSON object per line, with paths relative to the manifest. Tensor pairs
 //! are independent. A snapshot keeps its own ordered checks and report layout.
-use super::{pool::WINDOW, Comparator, Dtype, Report, Result, Validate};
+use super::{pool::WINDOW, Comparator, Dtype, Prefixes, Report, Result, Validate};
 use crate::common::Query;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,6 +17,8 @@ struct Pair {
   id: String,
   reference: PathBuf,
   actual: PathBuf,
+  #[serde(skip)]
+  prefixes: Option<Prefixes>,
   dtype: Option<Dtype>,
   elements: Option<u64>,
   row_elements: Option<u64>,
@@ -56,6 +58,7 @@ impl Pair {
     Validate {
       expected: self.reference.clone(),
       actual: self.actual.clone(),
+      prefixes: self.prefixes,
       dtype: self.dtype.expect("validated tensor dtype"),
       elements: self.elements,
       row_elements: self.row_elements,
@@ -93,13 +96,11 @@ impl Pair {
   }
 }
 
-fn manifest(path: &Path) -> Result<(Vec<Pair>, HashSet<PathBuf>)> {
+fn manifest(path: &Path) -> Result<Vec<Pair>> {
   let base = path.parent().ok_or("Missing batch directory")?;
   let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
   let mut pairs = Vec::new();
   let mut ids = HashSet::new();
-  let mut references = HashSet::new();
-  let mut repeated = HashSet::new();
   for (index, line) in BufReader::new(file).lines().enumerate() {
     let line = line?;
     if line.trim().is_empty() {
@@ -110,20 +111,27 @@ fn manifest(path: &Path) -> Result<(Vec<Pair>, HashSet<PathBuf>)> {
     if !ids.insert(pair.id.clone()) {
       return Err(format!("Duplicate comparison id {:?}", pair.id).into());
     }
-    if !references.insert(pair.reference.clone()) {
-      repeated.insert(pair.reference.clone());
-    }
     pairs.push(pair);
   }
   if pairs.is_empty() {
     return Err("Empty comparison batch".into());
   }
-  Ok((pairs, repeated))
+  Ok(pairs)
 }
 
 impl Comparator {
   pub fn batch(&mut self, path: &Path, check: bool) -> Result<Report> {
-    let (pairs, repeated) = manifest(path)?;
+    self.compare_pairs(&manifest(path)?, check)
+  }
+
+  fn compare_pairs(&mut self, pairs: &[Pair], check: bool) -> Result<Report> {
+    let mut references = HashSet::new();
+    let mut repeated = HashSet::new();
+    for pair in pairs {
+      if !references.insert(&pair.reference) {
+        repeated.insert(pair.reference.clone());
+      }
+    }
     self.reuse(repeated);
     let mut report = Report::new(&[
       "id",
@@ -136,7 +144,7 @@ impl Comparator {
       "first_failed_tensor",
       "error",
     ]);
-    let mut rest = pairs.as_slice();
+    let mut rest = pairs;
     while let Some(pair) = rest.first() {
       if pair.snapshots {
         let result = self.snapshots(

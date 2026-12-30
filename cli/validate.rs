@@ -17,8 +17,8 @@ use specferry_inference::{fp16, Result};
 use std::{
   collections::BTreeSet,
   fs::{self, File},
-  io::Read,
-  os::unix::fs::OpenOptionsExt,
+  io::{self, Read},
+  os::unix::fs::{FileExt, OpenOptionsExt},
   path::{Path, PathBuf},
 };
 
@@ -80,6 +80,7 @@ impl Dtype {
 pub struct Validate {
   pub expected: PathBuf,
   pub actual: PathBuf,
+  pub prefixes: Option<Prefixes>,
   pub dtype: Dtype,
   pub elements: Option<u64>,
   pub row_elements: Option<u64>,
@@ -215,6 +216,7 @@ fn compare_tensors(
     jobs.push(Validate {
       expected: expected.join(name),
       actual: actual.join(name),
+      prefixes: None,
       dtype,
       elements: None,
       row_elements: None,
@@ -275,6 +277,45 @@ fn open_tensor(path: &Path) -> Result<(File, fs::Metadata)> {
   Ok((file, metadata))
 }
 
+/// Read only the visible prefix of each fixed-size record in the observed file.
+#[derive(Clone, Copy)]
+pub struct Prefixes {
+  visible: u64,
+  stride: u64,
+}
+
+impl Prefixes {
+  fn file_len(self, logical: u64) -> Result<u64> {
+    if self.visible == 0 || self.visible > self.stride || logical % self.visible != 0 {
+      return Err("Invalid tensor record size".into());
+    }
+    (logical / self.visible)
+      .checked_mul(self.stride)
+      .ok_or_else(|| "Tensor byte count overflow".into())
+  }
+}
+
+struct Actual {
+  file: File,
+  prefixes: Option<Prefixes>,
+  position: u64,
+}
+
+impl Read for Actual {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    let Some(Prefixes { visible, stride }) = self.prefixes else {
+      return self.file.read(buf);
+    };
+    // file_len checked the full extent. A block can span several disjoint prefixes.
+    let within = self.position % visible;
+    let offset = self.position / visible * stride + within;
+    let len = (visible - within).min(buf.len() as u64) as usize;
+    let count = self.file.read_at(&mut buf[..len], offset)?;
+    self.position += count as u64;
+    Ok(count)
+  }
+}
+
 impl Validate {
   fn run(
     &self,
@@ -289,11 +330,17 @@ impl Validate {
       return Err("Expected finite nonnegative tolerances".into());
     }
     let (mut expected, metadata) = open_tensor(&self.expected)?;
-    let (actual, observed) = open_tensor(&self.actual)?;
+    let (file, observed) = open_tensor(&self.actual)?;
     let size = metadata.len();
-    if size != observed.len() {
+    let physical = self.prefixes.map_or(Ok(size), |p| p.file_len(size))?;
+    if physical != observed.len() {
       return Err("Empty, truncated or mismatched tensor sizes".into());
     }
+    let actual = Actual {
+      file,
+      prefixes: self.prefixes,
+      position: 0,
+    };
     if let Some(cache) = cache {
       let bytes = cache.read(&mut expected, metadata)?;
       self.compare(bytes, actual, size, decoder, buffers, Some(cache))
@@ -435,6 +482,7 @@ fn identical_prefix_keeps_exact_norm_and_full_error_statistics() {
   let mut job = Validate {
     expected: PathBuf::new(),
     actual: PathBuf::new(),
+    prefixes: None,
     dtype: Dtype::F32,
     elements: Some(length as u64),
     row_elements: None,
@@ -500,6 +548,7 @@ fn identical_nonfinite_and_overflowing_squares_use_full_checks() {
   let mut job = Validate {
     expected: PathBuf::new(),
     actual: PathBuf::new(),
+    prefixes: None,
     dtype: Dtype::F64,
     elements: None,
     row_elements: None,
@@ -542,6 +591,7 @@ fn compare_rows_across_read_boundaries() {
   let mut comparison = Validate {
     expected: PathBuf::new(),
     actual: PathBuf::new(),
+    prefixes: None,
     dtype: Dtype::U8,
     elements: Some(90000),
     row_elements: Some(30000),

@@ -256,6 +256,7 @@ impl Output {
       comparator.tensor(&validate::Validate {
         expected: reference.clone(),
         actual: actual.clone(),
+        prefixes: None,
         dtype: self.dtype.ok_or("Missing --dtype")?,
         elements: self.elements,
         row_elements: self.row_elements,
