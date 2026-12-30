@@ -1,11 +1,7 @@
-#[cfg(any(
-  not(feature = "native-sdk"),
-  not(feature = "native-delta"),
-  all(test, feature = "delta-reference-test")
-))]
-mod bridge;
 use specferry_inference::fp16;
 pub mod graph;
+#[path = "../../models/qwen3_5/rk1828/mod.rs"]
+pub mod qwen35;
 #[path = "../../models/qwen4/rk1828/ops/mod.rs"]
 pub mod qwen4_ops;
 pub mod runtime;
@@ -24,16 +20,40 @@ pub use qwen4_ops::{
 pub use runtime::kv as qwen4_attention;
 pub use text as dense;
 
-#[cfg(feature = "native-sdk")]
-pub mod sdk {
+pub(crate) mod sdk {
   #![allow(
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
+    unused_imports,
     dead_code
   )]
   include!(concat!(env!("OUT_DIR"), "/sdk.rs"));
+
+  pub(crate) fn check(status: i32, operation: &str) -> Result<(), String> {
+    if status == RKNN3_SUCCESS as i32 {
+      Ok(())
+    } else {
+      Err(format!("{operation} returned {status}"))
+    }
+  }
+
+  pub(crate) fn tensor_name(attr: &rknn3_tensor_attr) -> Result<&[u8], String> {
+    // c_char may be signed. Never read beyond the fixed-size SDK field.
+    let bytes = unsafe { std::slice::from_raw_parts(attr.name.as_ptr().cast(), attr.name.len()) };
+    std::ffi::CStr::from_bytes_until_nul(bytes)
+      .map(std::ffi::CStr::to_bytes)
+      .map_err(|_| "Unterminated RKNN3 tensor name".into())
+  }
+
+  #[test]
+  fn tensor_names_are_bounded() {
+    let mut attr = rknn3_tensor_attr::default();
+    attr.name.fill(65);
+    assert!(tensor_name(&attr).is_err());
+    attr.name[1] = 0;
+    assert_eq!(tensor_name(&attr).unwrap(), b"A");
+  }
 }
 
-#[cfg(feature = "native-sdk")]
 pub mod session;

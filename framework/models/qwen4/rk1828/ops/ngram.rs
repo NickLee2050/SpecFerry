@@ -52,6 +52,10 @@ impl NgramHistory {
     self.heads.len()
   }
 
+  pub(crate) fn previous_tokens(&self) -> &[u32] {
+    &self.previous
+  }
+
   pub fn reset(&mut self) {
     self.previous.fill(self.eos);
   }

@@ -1,12 +1,19 @@
 use super::*;
 use std::ffi::OsString;
 
+#[path = "segmented_session/turns.rs"]
+mod turns;
+
 pub const USAGE: &str = concat!(
   "Usage: specferry_rk1828_qwen_segmented_session [--local-9b] FIRST_CARD ",
-  "SECOND_CARD DIRECTORY (PROMPT_IDS MAX_NEW | --inspect-config)"
+  "SECOND_CARD DIRECTORY (PROMPT_IDS MAX_NEW ",
+  "[--history reset|retain | --prime-rows N,N,... | --request-channel | ",
+  "--checkpoint-rows N --max-page-bytes BYTES_PER_CORE] ",
+  "[--request-caps N,N,...] | --inspect-config)"
 );
 
 pub fn run(args: &[OsString]) -> Result<()> {
+  let (args, options) = RequestOptions::split(args)?;
   let local = args.first().is_some_and(|s| s == "--local-9b");
   let [first, second, directory, request @ ..] = &args[local as usize..] else {
     return Err(USAGE.into());
@@ -34,6 +41,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
       })
     })
     .collect::<Result<Vec<_>>>()?;
+  if let [ids, limit, extra @ ..] = request {
+    if local && capacity == 2048 && !extra.is_empty() {
+      return turns::run(
+        &spec,
+        &packages,
+        spec.requests(ids)?,
+        positive(limit)?,
+        options,
+        extra,
+      );
+    }
+  }
   let [ids, limit] = request else {
     return match request {
       [flag] if flag == "--inspect-config" => spec.inspect(&packages),
@@ -44,6 +63,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     &packages,
     &mut spec.requests(ids)?,
     positive(limit)?,
+    options,
     1,
     None,
   )

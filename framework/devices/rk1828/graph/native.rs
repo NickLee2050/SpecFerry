@@ -1,13 +1,26 @@
 //! Synchronous RKNN3 graph backend. All SDK allocations belong to one handle.
 //! A Port borrows its graph and stores a slot, never an allocation address.
-use super::{Graph, Port, Region, TensorLayout};
+use super::{Graph, Layout, Port, Region, TensorLayout};
 use crate::sdk::*;
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
+// Resolve every graph call to a host fixture when testing the library. Never
+// open a device to execute synthetic model files, even with a real SDK linked.
+#[cfg(test)]
+#[path = "../../../../tests/unit/devices/rk1828/qwen_sdk.rs"]
+mod mock;
+#[cfg(test)]
+use mock::{
+  rknn3_create_mem, rknn3_destroy, rknn3_destroy_mem, rknn3_init, rknn3_load_model_from_path,
+  rknn3_mem_sync, rknn3_mem_sync_range, rknn3_model_init, rknn3_query, rknn3_run, rknn3_set_shape,
+};
+
+#[path = "fixed.rs"]
+pub(crate) mod fixed;
 #[path = "layout.rs"]
 mod layout;
 use layout::{check_region, compact, packing, row_bytes, same_layout, same_shape};
@@ -17,6 +30,7 @@ const LIMIT: u64 = 1 << 30;
 
 pub(super) struct Binding {
   index: usize,
+  shape: Option<usize>,
   pub(super) fp16_row_bytes: usize,
 }
 
@@ -38,22 +52,6 @@ pub(super) struct Handle {
   remaining: u64,
 }
 
-fn check(status: i32, operation: &str) -> Result<(), String> {
-  if status == RKNN3_SUCCESS as i32 {
-    Ok(())
-  } else {
-    Err(format!("{operation} returned {status}"))
-  }
-}
-
-fn name(attr: &rknn3_tensor_attr) -> Result<&[u8], String> {
-  // c_char can be signed. The name must terminate within the SDK array.
-  let bytes = unsafe { std::slice::from_raw_parts(attr.name.as_ptr().cast(), attr.name.len()) };
-  CStr::from_bytes_until_nul(bytes)
-    .map(CStr::to_bytes)
-    .map_err(|e| e.to_string())
-}
-
 impl Handle {
   pub(super) fn open(
     device: &OsStr,
@@ -61,8 +59,13 @@ impl Handle {
     inputs: u32,
     outputs: u32,
     first_core: u32,
-    fixed_capacity: Option<usize>,
+    layout: Layout,
   ) -> Result<Self, String> {
+    let (reserve, shape_count) = match layout {
+      Layout::Fixed(capacity) => (capacity as u64, 1),
+      Layout::Dynamic(n) if (2..=RKNN3_MAX_DYNAMIC_SHAPE_NUM as usize).contains(&n) => (0, n),
+      _ => return Err("Invalid RK1828 shape count".into()),
+    };
     let model = directory.join("model.rknn");
     let weights = directory.join("model.weight");
     if !model.is_file() || !weights.is_file() {
@@ -90,7 +93,7 @@ impl Handle {
       open: true,
       device,
       core_mask: 0,
-      shape: Cell::new(fixed_capacity.is_none().then_some(0)),
+      shape: Cell::new((shape_count > 1).then_some(0)),
       inputs: Ports::default(),
       outputs: Ports::default(),
       allocations: Vec::new(),
@@ -117,29 +120,45 @@ impl Handle {
     if count.n_input != inputs || count.n_output != outputs {
       return Err("Compiled graph has an unexpected number of ports".into());
     }
-    if fixed_capacity.is_none() {
+    if shape_count > 1 {
       let shapes = handle.query(
         RKNN3_QUERY_DYNAMIC_SHAPE_CONFIG,
         rknn3_shape_config::default(),
       )?;
-      let routed_ffn = cores == 8 && inputs == 2 && outputs == 1;
-      if (cores != 1 && !routed_ffn) || shapes.n_shapes != 2 {
-        return Err("Expected a two-shape single-core graph or eight-core FFN".into());
+      // One M1 shape and either one or two Prefill widths share the expert weights.
+      let routed_ffn = matches!(shape_count, 2 | 3) && cores == 8 && inputs == 2 && outputs == 1;
+      if (cores != 1 && !routed_ffn) || shapes.n_shapes as usize != shape_count {
+        return Err(format!(
+          "Expected {shape_count} shapes on one core or a two/three-shape eight-core FFN, \
+           got {} shapes on {cores} cores with {inputs} inputs and {outputs} outputs",
+          shapes.n_shapes
+        ));
       }
     }
-    let reserve = fixed_capacity.unwrap_or_default() as u64;
     let joined = inputs == 3 && outputs == 3;
     if reserve != 0 && outputs != 1 && !joined {
       return Err("Unsupported reserved output capacity".into());
     }
-    handle.inputs = handle.allocate(inputs, RKNN3_QUERY_INPUT_ATTR, 0)?;
-    handle.outputs = handle.allocate(outputs, RKNN3_QUERY_OUTPUT_ATTR, reserve)?;
+    handle.inputs = handle.allocate(inputs, RKNN3_QUERY_INPUT_ATTR, 0, shape_count)?;
+    handle.outputs = handle.allocate(outputs, RKNN3_QUERY_OUTPUT_ATTR, reserve, shape_count)?;
     if reserve != 0 && joined {
       for key in ["output", "projection", "next_attn_scales"] {
         handle.bind_port(key, true)?;
       }
     }
     Ok(handle)
+  }
+
+  pub(super) fn free_bytes(&self) -> Result<[u64; 8], String> {
+    let info: rknn3_dev_mem_info = self.query(RKNN3_QUERY_DEVICE_MEM_INFO, Default::default())?;
+    if info.node_num != 8
+      || info.node_mem_info[..8]
+        .iter()
+        .any(|n| n.total == 0 || n.free > n.total)
+    {
+      return Err("Invalid RK1828 core memory report".into());
+    }
+    Ok(std::array::from_fn(|i| info.node_mem_info[i].free))
   }
 
   fn query<T>(&self, command: rknn3_query_cmd, mut value: T) -> Result<T, String> {
@@ -163,6 +182,7 @@ impl Handle {
     count: u32,
     command: rknn3_query_cmd,
     reserve: u64,
+    shape_count: usize,
   ) -> Result<Ports, String> {
     if count == 0 || count as usize > MAX_PORTS {
       return Err("Invalid graph port count".into());
@@ -181,26 +201,27 @@ impl Handle {
         .collect::<Result<Vec<_>, _>>()
     };
     let mut ports = Ports::default();
-    if self.shape.get().is_some() {
+    for id in 1..shape_count {
       check(
-        unsafe { rknn3_set_shape(self.context, 1) },
+        unsafe { rknn3_set_shape(self.context, id as i32) },
         "select alternate shape",
       )?;
-      let alternate = query_ports()?;
+      ports.attributes.push(query_ports()?);
+    }
+    if shape_count > 1 {
       check(
         unsafe { rknn3_set_shape(self.context, 0) },
         "restore default shape",
       )?;
-      ports.attributes.push(alternate);
     }
     ports.attributes.insert(0, query_ports()?);
     for index in 0..count as usize {
       let attr = &ports.attributes[0][index];
-      let key = name(attr)?;
+      let key = tensor_name(attr)?;
       if attr.aligned_size == 0
         || ports.attributes[0][..index]
           .iter()
-          .any(|a| name(a).ok() == Some(key))
+          .any(|a| tensor_name(a).ok() == Some(key))
       {
         return Err("Invalid or duplicate port".into());
       }
@@ -208,8 +229,8 @@ impl Handle {
       if count == 1 || key == b"output" {
         size = size.max(reserve);
       }
-      if let Some(other) = ports.attributes.get(1).map(|list| &list[index]) {
-        if key != name(other)?
+      for other in ports.attributes.iter().skip(1).map(|list| &list[index]) {
+        if key != tensor_name(other)?
           || attr.core_id != other.core_id
           || attr.dtype != other.dtype
           || other.aligned_size == 0
@@ -250,13 +271,31 @@ impl Handle {
     Ok(ports)
   }
 
+  pub(super) fn current_shape(&self) -> Option<usize> {
+    self.shape.get()
+  }
+
+  pub(super) fn find_shape(
+    &self,
+    key: &str,
+    output: bool,
+    layout: TensorLayout,
+    shape: &[u32],
+  ) -> Result<u32, String> {
+    let index = self.bind_port(key, output)?.index;
+    let mut found = None;
+    for (id, attrs) in self.ports(output).attributes.iter().enumerate() {
+      if matches_fp16(&attrs[index], &layout, shape) && found.replace(id as u32).is_some() {
+        return Err(format!("Multiple shapes match port {key}"));
+      }
+    }
+    found.ok_or_else(|| format!("No matching FP16 shape at port {key}"))
+  }
+
   pub(super) fn select_shape(&self, id: u32) -> Result<(), String> {
     let index = id as usize;
-    if self.shape.get().is_none() || index > 1 {
-      return Err("Expected two compiled shapes".into());
-    }
-    if self.shape.get() == Some(index) {
-      return Ok(());
+    if self.shape.get().is_none() || index >= self.inputs.attributes.len() {
+      return Err("No such dynamic shape".into());
     }
     check(
       unsafe { rknn3_set_shape(self.context, id as i32) },
@@ -294,10 +333,11 @@ impl Handle {
     let attrs = &ports.attributes[self.shape.get().unwrap_or(0)];
     let index = attrs
       .iter()
-      .position(|attr| name(attr).ok() == Some(key.as_bytes()))
+      .position(|attr| tensor_name(attr).ok() == Some(key.as_bytes()))
       .ok_or_else(|| format!("Missing graph port {key}"))?;
     Ok(Binding {
       index,
+      shape: self.shape.get(),
       fp16_row_bytes: row_bytes(&attrs[index]),
     })
   }
@@ -343,6 +383,8 @@ impl Graph {
     } else {
       scratch[..fixed.len()].copy_from_slice(&fixed);
       for (source, target) in rows {
+        source.check_current()?;
+        target.check_current()?;
         let other = &source.graph.handle;
         let index = target.binding.index;
         let from = source.memory();
@@ -354,6 +396,7 @@ impl Graph {
           || !layout::can_borrow(other.core_mask, owner.core_mask, source.attr(), from.size)
           || !layout::can_borrow(other.core_mask, owner.core_mask, target.attr(), to.size)
           || !source.compatible(target)
+          || (!other.core_mask.is_power_of_two() && from.core_id != source.attr().core_id)
           || from.size < target.attr().aligned_size
           || ptr::eq(from, to)
         {
@@ -379,7 +422,22 @@ impl Graph {
   }
 }
 
+fn matches_fp16(a: &rknn3_tensor_attr, layout: &TensorLayout, shape: &[u32]) -> bool {
+  let expected = match layout {
+    TensorLayout::Nchw => RKNN3_TENSOR_NCHW,
+    TensorLayout::Nc1hwc2 => RKNN3_TENSOR_NC1HWC2,
+    TensorLayout::Undefined => RKNN3_TENSOR_UNDEFINED,
+  };
+  a.layout == expected && compact(a, RKNN3_TENSOR_FLOAT16) && &a.shape[..a.n_dims as usize] == shape
+}
+
 impl Port<'_> {
+  fn check_current(&self) -> Result<(), String> {
+    if self.binding.shape != self.graph.handle.current_shape() {
+      return Err("Rebind port after selecting a different shape".into());
+    }
+    Ok(())
+  }
   fn tensor(&self) -> rknn3_tensor {
     self.graph.handle.ports(self.output).bindings.borrow()[self.binding.index]
   }
@@ -407,16 +465,7 @@ impl Port<'_> {
   }
 
   pub(super) fn check_layout(&self, layout: TensorLayout, shape: &[u32]) -> Result<(), String> {
-    let expected = match layout {
-      TensorLayout::Nchw => RKNN3_TENSOR_NCHW,
-      TensorLayout::Nc1hwc2 => RKNN3_TENSOR_NC1HWC2,
-      TensorLayout::Undefined => RKNN3_TENSOR_UNDEFINED,
-    };
-    let a = self.attr();
-    if a.layout != expected
-      || !compact(a, RKNN3_TENSOR_FLOAT16)
-      || &a.shape[..a.n_dims as usize] != shape
-    {
+    if !matches_fp16(self.attr(), &layout, shape) {
       return Err("Unexpected compact FP16 tensor layout".into());
     }
     Ok(())
@@ -452,6 +501,7 @@ impl Port<'_> {
   }
 
   pub(super) fn write_bytes(&self, region: Region, bytes: &[u8]) -> Result<(), String> {
+    self.check_current()?;
     let offset = check_region(self.attr(), region, bytes.len())?;
     // check_region bounds both copies by aligned_size, checked at allocation time.
     unsafe {
@@ -465,6 +515,7 @@ impl Port<'_> {
   }
 
   pub(super) fn read_bytes(&self, region: Region, bytes: &mut [u8]) -> Result<(), String> {
+    self.check_current()?;
     let offset = check_region(self.attr(), region, bytes.len())?;
     self.sync(offset, bytes.len())?;
     unsafe {
@@ -478,6 +529,7 @@ impl Port<'_> {
   }
 
   pub(super) fn clear(&self) -> Result<(), String> {
+    self.check_current()?;
     if self.attr().qnt_type != RKNN3_TENSOR_QNT_NONE {
       return Err("State initialization requires an unquantized input".into());
     }
@@ -493,6 +545,8 @@ impl Port<'_> {
   }
 
   pub(super) fn copy_row(&self, input: &Self) -> Result<(), String> {
+    self.check_current()?;
+    input.check_current()?;
     let bytes = self.row_bytes();
     if bytes == 0
       || bytes != row_bytes(self.attr())
@@ -505,6 +559,8 @@ impl Port<'_> {
   }
 
   pub(super) fn commit(&self, input: &Self) -> Result<(), String> {
+    self.check_current()?;
+    input.check_current()?;
     let (a, b) = (self.attr(), input.attr());
     if let Some((groups, plane, lanes)) = packing(a, b) {
       self.sync(None, 0)?;
@@ -567,6 +623,8 @@ impl Port<'_> {
   }
 
   pub(super) fn swap(&self, input: &Self) -> Result<(), String> {
+    self.check_current()?;
+    input.check_current()?;
     let owner = &self.graph.handle;
     let (a, b) = (self.attr(), input.attr());
     if !owner.core_mask.is_power_of_two()

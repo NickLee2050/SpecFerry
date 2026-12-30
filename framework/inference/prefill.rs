@@ -35,6 +35,12 @@ impl PromptPlan {
     self
   }
 
+  /// Allow a padded partial block before switching banks, e.g. 64 + 1.
+  pub fn reserve_tail(mut self, first_single: usize) -> Self {
+    self.first_single = self.first_single.min(first_single);
+    self
+  }
+
   /// Keep consecutive valid positions even when the last wide graph pads.
   pub fn chunks(
     self,
@@ -46,7 +52,14 @@ impl PromptPlan {
         return None;
       }
       let wide = position < self.first_single;
-      let count = if wide { self.rows.min(tokens.len()) } else { 1 };
+      let count = if wide {
+        self
+          .rows
+          .min(tokens.len())
+          .min(self.first_single - position)
+      } else {
+        1
+      };
       let (ids, rest) = tokens.split_at(count);
       let chunk = (position, ids, wide);
       position += count;
@@ -65,6 +78,21 @@ impl PromptPlan {
 mod tests {
   use super::*;
   use crate::generation::{GenerationPolicy, Mode, Phase};
+
+  #[test]
+  fn partial_last_block_can_hand_off_to_a_single_row() {
+    let plan = PromptPlan::new(449, 128, 1, 2048)
+      .unwrap()
+      .reserve_tail(448);
+    let pieces: Vec<_> = plan
+      .chunks(0, &[1; 449])
+      .skip(3)
+      .map(|(p, ids, wide)| (p, ids.len(), wide))
+      .collect();
+    assert_eq!(pieces, [(384, 64, true), (448, 1, false)]);
+    assert!(!plan.incremental(448, true));
+    assert!(plan.incremental(449, true));
+  }
 
   #[test]
   fn reject_empty_and_ambiguous_plans() {

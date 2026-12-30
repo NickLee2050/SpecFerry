@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 mod hybrid_router;
 mod moe;
+mod shared_expert;
 
 const INPUT_BYTES: usize = 1024 * 2;
 const OUTPUT_BYTES: usize = 3584 * 2;
@@ -19,6 +20,7 @@ const USAGE: &str =
   "Usage: specferry_rk1828_projection [--moe] DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin
        specferry_rk1828_projection --moe-pair DEVICE_A DEVICE_B MODEL_DIR SAMPLES.bin GOLDEN.bin
        specferry_rk1828_projection --split DEVICE MODEL_DIR OUTPUT.bin
+       specferry_rk1828_projection --shared-expert DEVICE CASE_DIR SAMPLES.bin OUTPUT_DIR
        specferry_rk1828_projection --hybrid DEVICE SCORES_DIR EXPERTS_DIR OUTPUT_DIR
        specferry_rk1828_projection --routed-layer DEVICE LAYER_DIR OUTPUT_DIR
        specferry_rk1828_projection --routed-chunks DEVICE LAYER_DIR BUNDLES OUTPUT_DIR
@@ -47,6 +49,9 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     }
   }
   if let [mode, device, model, samples, outputs] = arguments {
+    if mode == "--shared-expert" {
+      return shared_expert::run(device, model, samples, outputs);
+    }
     if mode == "--routed-chunks" || mode == "--compare-relay" {
       return hybrid_router::layer(
         device,

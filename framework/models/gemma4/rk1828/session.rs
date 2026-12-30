@@ -3,13 +3,19 @@ use std::ffi::OsString;
 
 pub const USAGE: &str = concat!(
   "Usage: specferry_rk1828_gemma_session [--local-e4b] DEVICE E4B_DIRECTORY PROMPT_IDS MAX_NEW\n",
-  "       specferry_rk1828_gemma_session [--local-12b] FIRST SECOND DIRECTORY PROMPT_IDS MAX_NEW\n",
+  "       --local-e4b FIRST SECOND DIRECTORY PROMPT_IDS MAX_NEW\n",
+  "       [--local-12b] FIRST SECOND DIRECTORY PROMPT_IDS MAX_NEW\n",
+  "       --local-12b FIRST SECOND THIRD DIRECTORY PROMPT_IDS MAX_NEW\n",
+  "       --local-12b FIRST SECOND [THIRD] DIRECTORY IDS --trace-stages REF\n",
   "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY PROMPT_IDS MAX_NEW\n",
   "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY IDS --trace-stages REF\n",
+  "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY --replay-stages PLAN\n",
   "       --local-14b FIRST SECOND THIRD FOURTH DIRECTORY IDS --compare-chunks OUTPUT\n",
   "       Append --chunks N,N,... to select distinct prompt split sizes from 1 to 128.\n",
   "       --probe-moe DEVICE DIRECTORY LAYER OUTPUT_DIRECTORY\n",
-  "Append --progress FILE for provisional results. Replace PROMPT_IDS MAX_NEW with ",
+  "Append --progress FILE for provisional results or ",
+  "--request-caps N,N,... for per-request limits. ",
+  "Replace PROMPT_IDS MAX_NEW with ",
   "--inspect-config for a supervised configuration query without generation."
 );
 const VOCAB: u32 = 262144;
@@ -50,6 +56,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     }
   }
   let start = Instant::now();
+  let (args, options) = RequestOptions::split(args)?;
   let (args, chunks) = match args {
     [rest @ .., flag, values] if flag == "--chunks" => {
       if rest.len() != 9 || rest[0] != "--local-14b" || rest[7] != "--compare-chunks" {
@@ -69,9 +76,12 @@ pub fn run(args: &[OsString]) -> Result<()> {
   };
   let (args, trace) = match args {
     [rest @ .., flag, path]
-      if (flag == "--trace-stages" || flag == "--compare-chunks")
-        && rest.len() == 7
-        && rest[0] == "--local-14b" =>
+      if (rest.len() == 7
+        && rest[0] == "--local-14b"
+        && (flag == "--trace-stages" || flag == "--compare-chunks"))
+        || (matches!(rest.len(), 5 | 6)
+          && rest[0] == "--local-12b"
+          && flag == "--trace-stages") =>
     {
       (&args[..args.len() - 1], Some(Path::new(path)))
     }
@@ -82,9 +92,9 @@ pub fn run(args: &[OsString]) -> Result<()> {
     _ => (args, None),
   };
   let local = match args.first().and_then(|s| s.to_str()) {
-    Some("--local-14b") => Some(("gemma4-14b", 4)),
-    Some("--local-12b") => Some(("gemma4-12b", 2)),
-    Some("--local-e4b") => Some(("gemma4-e4b", 1)),
+    Some("--local-14b") => Some("gemma4-14b"),
+    Some("--local-12b") => Some("gemma4-12b"),
+    Some("--local-e4b") => Some("gemma4-e4b"),
     _ => None,
   };
   let (devices, root, request) = match &args[local.is_some() as usize..] {
@@ -94,25 +104,25 @@ pub fn run(args: &[OsString]) -> Result<()> {
     [devices @ .., root, ids, limit] => (devices, root, Some((ids, limit))),
     _ => return Err(USAGE.into()),
   };
-  let segmented = devices.len() == 2;
-  if (local.is_none() && !matches!(devices.len(), 1 | 2))
-    || local.is_some_and(|(_, count)| count != devices.len())
-  {
-    return Err(USAGE.into());
-  }
   let root = Path::new(root);
   let manifest = local
-    .map(|(family, _)| inputs::Manifest::open(root, family))
+    .map(|family| inputs::Manifest::open(root, family))
     .transpose()?;
+  match &manifest {
+    Some(package) if package.segments() != devices.len() => return Err(USAGE.into()),
+    None if !matches!(devices.len(), 1 | 2) => return Err(USAGE.into()),
+    _ => {}
+  }
+  let segmented = devices.len() > 1;
   let capacity = manifest
     .as_ref()
     .map_or(if segmented { 40960 } else { 16384 }, |m| m.capacity);
-  let (width, name) = if devices.len() == 4 {
-    (2816, "gemma-4-14b.embed.bin")
-  } else if segmented {
-    (3840, "gemma-4-12b-it.embed.bin")
-  } else {
+  let (width, name) = if local == Some("gemma4-e4b") || !segmented {
     (2560, "gemma-4-e4b-it.embed.bin")
+  } else if devices.len() == 4 {
+    (2816, "gemma-4-14b.embed.bin")
+  } else {
+    (3840, "gemma-4-12b-it.embed.bin")
   };
   let spec = Model {
     vocabulary: VOCAB,
@@ -134,6 +144,9 @@ pub fn run(args: &[OsString]) -> Result<()> {
   let Some((ids, limit)) = request else {
     return spec.inspect(&packages);
   };
+  if ids == "--replay-stages" && local == Some("gemma4-14b") && packages.len() == 4 {
+    return engine::replay::run(&spec, &packages, Path::new(limit));
+  }
   if let Some(dir) = trace {
     let mut prompts = spec.requests(ids)?;
     if prompts.len() != 1 || prompts[0].len() != 128 || prompts[0][0] != 2 {
@@ -143,8 +156,13 @@ pub fn run(args: &[OsString]) -> Result<()> {
     if limit == "--compare-chunks" {
       return compare_chunks(&spec, &packages, &mut prompts[0], dir, &chunks);
     }
-    let mut reference = Vec::new();
-    for i in 0..3 {
+    let boundaries = packages
+      .len()
+      .checked_sub(1)
+      .filter(|n| *n > 0)
+      .ok_or(USAGE)?;
+    let mut reference = Vec::with_capacity(boundaries);
+    for i in 0..boundaries {
       let data = fs::read(dir.join(format!("seg{i}.f16")))?;
       if data.len() != 128 * width as usize * 2 {
         return Err("Invalid reference length".into());
@@ -161,7 +179,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let table = Embedding::open(&spec.embedding, VOCAB, width as usize * 2)?;
     let mut stages = Vec::new();
     for (i, package) in packages.iter().enumerate() {
-      stages.push(Stage::open(&spec, package, &table, true, i < 3)?);
+      stages.push(Stage::open(&spec, package, &table, true, i < boundaries)?);
     }
     for (name, input) in [
       ("chain", None),
@@ -174,7 +192,13 @@ pub fn run(args: &[OsString]) -> Result<()> {
       }
       let out = dir.join(name);
       fs::create_dir(&out)?;
-      stages[3].trace_bucket(&stages[..3], &spec, &mut prompts[0], input, &out)?;
+      stages[boundaries].trace_bucket(
+        &stages[..boundaries],
+        &spec,
+        &mut prompts[0],
+        input,
+        &out,
+      )?;
     }
     for stage in stages.iter_mut().rev() {
       stage.close()?;
@@ -185,6 +209,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     &packages,
     &mut spec.requests(ids)?,
     positive(limit)?,
+    options,
     1,
     Some((progress, start)),
   )

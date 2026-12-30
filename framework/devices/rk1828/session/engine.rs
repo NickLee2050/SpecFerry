@@ -1,12 +1,41 @@
 use super::*;
 use crate::sdk::*;
-use callbacks::{capture, lookup, receive, Handoff};
+use callbacks::{capture, receive, Handoff};
 use std::ffi::CString;
 use std::io::Read;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
-const BUCKET: u32 = 128;
+#[path = "replay.rs"]
+pub(super) mod replay;
+
+pub(super) const BUCKET: u32 = 128;
+
+// A segmented run samples each token via a separate prefill-only call. In
+// RKNN3 1.2.0 the callback can carry a token while the state reports no
+// outputs. Keep validating every SDK-reported ID, including a hidden EOS.
+fn sample_source(
+  result: Option<&Observation>,
+  reported: u64,
+  queried: Option<i32>,
+) -> &'static str {
+  match (result, reported, queried) {
+    (None, 0, None) => "none",
+    (Some(r), 0, None) if !r.hidden && r.callbacks > 0 && r.callbacks == r.ids.len() => "callback",
+    (Some(r), 1, Some(id)) if r.ids.last() == Some(&id) => "sdk",
+    _ => "mismatch",
+  }
+}
+
+// RKNN3 1.2.0 returns a callback error on a hidden-only stage with no EOS entries.
+// Use an in-range placeholder only when sampling is disabled on an intermediate stage.
+fn session_stops(stops: &[i32], intermediate: bool) -> &[i32] {
+  if intermediate && stops.is_empty() {
+    &[0]
+  } else {
+    stops
+  }
+}
 
 // Keep the previous buffer locked until the next synchronous call returns.
 fn forward_chain<'a>(
@@ -14,7 +43,7 @@ fn forward_chain<'a>(
   tokens: &mut [u32],
   width: u32,
   mut forward: impl FnMut(usize, rknn3_llm_tensor) -> Result<std::sync::MutexGuard<'a, Handoff>>,
-  tail: impl FnOnce(rknn3_llm_tensor) -> Result<()>,
+  tail: impl FnOnce(rknn3_llm_tensor, &[u16], &mut [u32]) -> Result<()>,
 ) -> Result<()> {
   let rows = tokens.len();
   if count == 0 || rows == 0 || rows > BUCKET as usize || width == 0 {
@@ -38,7 +67,8 @@ fn forward_chain<'a>(
     };
     live = Some(next);
   }
-  let result = tail(input);
+  let last = live.as_ref().ok_or("Missing intermediate Session state")?;
+  let result = tail(input, &last.data[..last.expected], tokens);
   drop(live);
   result
 }
@@ -95,12 +125,15 @@ pub(super) struct Stage<'a> {
   result: Box<Mutex<Observation>>,
   hidden: Box<Mutex<Handoff>>,
   name: Vec<u8>,
-  _table: &'a Embedding,
+  embedding: &'a Embedding,
+  external: Option<&'a inputs::Tables>,
 }
 
 impl Drop for Stage<'_> {
   fn drop(&mut self) {
-    let _ = self.close();
+    if let Err(error) = self.close() {
+      eprintln!("Session cleanup failed: {error}");
+    }
   }
 }
 
@@ -141,7 +174,8 @@ impl<'a> Stage<'a> {
       result: Box::new(Mutex::new(Observation::new(0))),
       hidden: Box::default(),
       name: Vec::new(),
-      _table: table,
+      embedding: table,
+      external: package.external.as_ref(),
     };
     let mut device = CString::new(package.device.as_encoded_bytes())?.into_bytes_with_nul();
     let mut options = rknn3_init_extend {
@@ -186,7 +220,7 @@ impl<'a> Stage<'a> {
     // Local Qwen exports name the logits "output". Older packages use "logits".
     let mut output = rknn3_tensor_attr::default();
     stage.query(RKNN3_QUERY_OUTPUT_ATTR, &mut output)?;
-    stage.name = match inputs::name(&output) {
+    stage.name = match tensor_name(&output)? {
       b"output" => b"output\0".to_vec(),
       b"logits" if !segmented && package.external.is_none() => b"logits\0".to_vec(),
       _ => return Err("Unexpected Session output name".into()),
@@ -201,16 +235,16 @@ impl<'a> Stage<'a> {
     params.sampling_param.temperature = 1.;
     params.sampling_param.repeat_penalty = 1.;
     params.vocab_info.vocab_size = spec.vocabulary as i32;
-    params.vocab_info.n_special_eos_id = spec.stops.len() as i32;
-    params.vocab_info.special_eos_id[..spec.stops.len()].copy_from_slice(spec.stops);
+    let stops = session_stops(spec.stops, front);
+    params.vocab_info.n_special_eos_id = stops.len() as i32;
+    params.vocab_info.special_eos_id[..stops.len()].copy_from_slice(stops);
     params.vocab_info.linefeed_id = spec.linefeed;
     let mut callbacks = RKLLMCallback {
       result_callback: Some(receive),
       result_userdata: userdata(&*stage.result),
-      embed_callback: Some(lookup),
-      embed_userdata: userdata(table),
       ..Default::default()
     };
+    table.register(&mut callbacks);
     if spec.capacity > 512 {
       let mut geometry = rknn3_llm_config::default();
       stage.query(RKNN3_QUERY_LLM_CONFIG, &mut geometry)?;
@@ -226,6 +260,7 @@ impl<'a> Stage<'a> {
     }
     if let Some(inputs) = &package.external {
       stage.indices = inputs.ports(&stage)?;
+      inputs.register_source(&mut callbacks);
       callbacks.input_tensors_index = stage.indices.as_mut_ptr();
       callbacks.n_input_tensors = stage.indices.len() as u32;
       callbacks.input_callback = Some(inputs::supply);
@@ -328,16 +363,33 @@ impl<'a> Stage<'a> {
 
   fn run(&self, tensor: rknn3_llm_tensor, options: &mut rknn3_llm_infer_param) -> Result<()> {
     let mut input = rknn3_llm_input::default();
-    input.input_type = if tensor.embed.is_null() {
-      RKNN3_LLM_INPUT_TOKEN
-    } else {
-      RKNN3_LLM_INPUT_EMBED
-    };
+    input.input_type = self.embedding.input_type(&tensor)?;
     input.__bindgen_anon_1.llm_input = tensor;
-    check(
-      unsafe { rknn3_session_run(self.handle, &mut input, 1, options) },
-      "Session run",
-    )
+    let status = unsafe { rknn3_session_run(self.handle, &mut input, 1, options) };
+    self.embedding.check_lookup()?;
+    check(status, "Session run")
+  }
+
+  fn run_tail(
+    &self,
+    input: rknn3_llm_tensor,
+    hidden: &[u16],
+    tokens: &mut [u32],
+    offset: usize,
+    options: &mut rknn3_llm_infer_param,
+  ) -> Result<()> {
+    if let Some(tables) = self.external {
+      if tables.bind_hidden(offset, tokens, hidden)? {
+        let ids = rknn3_llm_tensor {
+          tokens: tokens.as_mut_ptr().cast(),
+          n_tokens: tokens.len() as u64,
+          ..Default::default()
+        };
+        self.run(ids, options)?;
+        return tables.check_hidden();
+      }
+    }
+    self.run(input, options)
   }
 
   fn state(&self) -> Result<RKLLMRunState> {
@@ -351,6 +403,110 @@ impl<'a> Stage<'a> {
 
   fn take_result(&self) -> Observation {
     std::mem::replace(&mut *self.result.lock().unwrap(), Observation::new(0))
+  }
+
+  // Opt-in only. Keep one rolling checkpoint, aligned to one complete prefill bucket.
+  pub(super) fn rolling_checkpoint(&self) -> Result<()> {
+    let mut policy = rknn3_kvcache_policy_param::default();
+    policy.save_checkpoint.checkpoint_interval = BUCKET as i64;
+    policy.save_checkpoint.max_checkpoint_count = 1;
+    policy.save_checkpoint.checkpoint_tail_overwrite = true;
+    check(
+      unsafe {
+        rknn3_session_set_kvcache_policy(
+          self.handle,
+          RKNN3_KVCACHE_POLICY_SAVE_CHECKPOINT,
+          &mut policy,
+        )
+      },
+      "Enable one Session checkpoint",
+    )
+  }
+
+  // The caller must verify model support and the exact prefix on every stage.
+  pub(super) fn restore_checkpoint(&self, rows: u32) -> Result<u64> {
+    if rows == 0 || rows % BUCKET != 0 {
+      return Err("A Session checkpoint must cover complete M128 buckets".into());
+    }
+    let mut keep = rknn3_kvcache_clear_policy_param::default();
+    keep.keep_n_tokens.n_tokens = rows;
+    check(
+      unsafe { rknn3_session_clear_kvcache(self.handle, RKNN3_KVCACHE_KEEP_N_TOKENS, &mut keep) },
+      "Restore Session checkpoint",
+    )?;
+    Ok(self.state()?.n_total_tokens)
+  }
+
+  // For segmented runs each SDK invocation consumes one input chunk, not the
+  // whole prompt. Its last sampled token has not been fed back to either stage.
+  pub(super) fn check_history(
+    &self,
+    slot: usize,
+    stage: usize,
+    total: usize,
+    rows: usize,
+    sampled: Option<&Observation>,
+  ) -> Result<bool> {
+    let s = self.state()?;
+    let output =
+      (s.n_output_tokens == 1 && !s.output_tokens.is_null()).then(|| unsafe { *s.output_tokens });
+    let source = sample_source(sampled, s.n_output_tokens, output);
+    let valid = s.n_total_tokens == total as u64
+      && s.n_reuse_tokens + rows as u64 == s.n_total_tokens
+      && s.n_input_tokens == rows as u64
+      && s.n_prefill_tokens == s.n_input_tokens
+      && s.n_decode_tokens == 0
+      && source != "mismatch";
+    println!(
+      concat!(
+        "session_slot={} stage={} total={} expected={} reuse={} input={} prefill={} ",
+        "decode={} output={} sampled={} sample_source={} state_match={}"
+      ),
+      slot,
+      stage,
+      s.n_total_tokens,
+      total,
+      s.n_reuse_tokens,
+      s.n_input_tokens,
+      s.n_prefill_tokens,
+      s.n_decode_tokens,
+      s.n_output_tokens,
+      output.unwrap_or(-1),
+      source,
+      valid as u8
+    );
+    Ok(valid)
+  }
+
+  // Build a real prefix in both stages. This neither imports a checkpoint nor
+  // claims to restore the recurrent state of a previous turn.
+  pub(super) fn prime_prefix(
+    &self,
+    heads: &[Self],
+    spec: &Model,
+    prefix: &mut [u32],
+  ) -> Result<()> {
+    self.prepare(0);
+    for (i, chunk) in prefix.chunks_mut(BUCKET as usize).enumerate() {
+      let mut options = rknn3_llm_infer_param {
+        keep_history: 1,
+        max_new_tokens: 1,
+        prefill_only: true,
+        disable_sampling: true,
+        ..Default::default()
+      };
+      forward_chain(
+        heads.len(),
+        chunk,
+        spec.width,
+        |j, input| heads[j].forward(input, spec.width),
+        |input, hidden, ids| self.run_tail(input, hidden, ids, i * BUCKET as usize, &mut options),
+      )?;
+      if let Some(reason) = self.result.lock().unwrap().failure {
+        return Err(reason.into());
+      }
+    }
+    Ok(())
   }
 
   pub fn independent(
@@ -399,8 +555,8 @@ impl<'a> Stage<'a> {
       ..Default::default()
     };
     self.run(input, &mut options)?;
-    if self.result.lock().unwrap().failed {
-      return Err("Intermediate Session failed or sampled".into());
+    if let Some(reason) = self.result.lock().unwrap().failure {
+      return Err(reason.into());
     }
     let hidden = self.hidden.lock().unwrap();
     if !hidden.received {
@@ -446,9 +602,12 @@ impl<'a> Stage<'a> {
         }
         Ok(hidden)
       },
-      |input| {
-        self.run(
+      |input, hidden, ids| {
+        self.run_tail(
           input,
+          hidden,
+          ids,
+          0,
           &mut rknn3_llm_infer_param {
             keep_history: 1,
             max_new_tokens: 1,
@@ -460,7 +619,10 @@ impl<'a> Stage<'a> {
       },
     )?;
     let result = self.take_result();
-    if result.failed || result.ids.len() != 1 {
+    if let Some(reason) = result.failure {
+      return Err(reason.into());
+    }
+    if result.ids.len() != 1 {
       return Err("Expected one diagnostic output".into());
     }
     println!("trace={} first_id={}", output.display(), result.ids[0]);
@@ -494,6 +656,7 @@ impl<'a> Stage<'a> {
       } else {
         std::slice::from_mut(&mut previous)
       };
+      let position = offset;
       offset += tokens.len();
       let sampling = offset >= prompt_len;
       let mut options = rknn3_llm_infer_param {
@@ -518,10 +681,10 @@ impl<'a> Stage<'a> {
           }
           Ok(state)
         },
-        |input| self.run(input, &mut options),
+        |input, hidden, ids| self.run_tail(input, hidden, ids, position, &mut options),
       )?;
       let mut result = self.result.lock().unwrap();
-      if sampling && count == result.ids.len() && !result.failed {
+      if sampling && count == result.ids.len() && result.failure.is_none() {
         let state = self.state()?;
         if state.n_output_tokens == 1 && !state.output_tokens.is_null() {
           let last = unsafe { *state.output_tokens };
@@ -532,7 +695,10 @@ impl<'a> Stage<'a> {
         }
       }
       count += sampling as usize;
-      if result.failed || result.ids.len() != count {
+      if let Some(reason) = result.failure {
+        return Err(reason.into());
+      }
+      if result.ids.len() != count {
         return Err("Unexpected segment output count".into());
       }
       if let Some(&id) = result.ids.last() {
@@ -553,6 +719,33 @@ impl<'a> Stage<'a> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn segmented_sampling_never_masks_a_conflicting_output_or_missing_callback() {
+    let mut result = Observation::new(2);
+    result.ids = vec![17, 23];
+    result.callbacks = 2;
+    assert_eq!(sample_source(None, 0, None), "none");
+    assert_eq!(sample_source(None, 1, Some(23)), "mismatch");
+    assert_eq!(sample_source(Some(&result), 0, None), "callback");
+    assert_eq!(sample_source(Some(&result), 1, None), "mismatch");
+    assert_eq!(sample_source(Some(&result), 1, Some(22)), "mismatch");
+    assert_eq!(sample_source(Some(&result), 2, None), "mismatch");
+    result.callbacks = 1;
+    assert_eq!(sample_source(Some(&result), 0, None), "mismatch");
+    result.hidden = true;
+    assert_eq!(sample_source(Some(&result), 0, None), "mismatch");
+    assert_eq!(sample_source(Some(&result), 1, Some(23)), "sdk");
+  }
+
+  #[test]
+  fn only_an_empty_intermediate_eos_list_uses_a_placeholder() {
+    assert_eq!(session_stops(&[], true), &[0]);
+    assert!(session_stops(&[], false).is_empty());
+    for intermediate in [false, true] {
+      assert_eq!(session_stops(&[7, 9], intermediate), &[7, 9]);
+    }
+  }
 
   #[test]
   fn segmented_rows_keep_the_previous_buffer_live() {
@@ -583,7 +776,7 @@ mod tests {
             b.expected = rows * 2816;
             Ok(b)
           },
-          |input| {
+          |input, _, _| {
             assert!(input.tokens.is_null() && buffers[count - 1].try_lock().is_err());
             assert_eq!(input.n_tokens as usize, rows);
             assert_eq!(
@@ -603,7 +796,7 @@ mod tests {
       &mut [1],
       2816,
       |_, _| Ok(empty.lock().unwrap()),
-      |_| panic!()
+      |_, _, _| panic!()
     )
     .is_err());
   }

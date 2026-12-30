@@ -150,8 +150,8 @@ impl<'graph> AttentionStep<'graph> {
     current_row: bool,
   ) -> Result<Self, String> {
     validate_capacity(capacity)?;
-    if current_row && (mode != KvMode::Ranged || capacity != 512) {
-      return Err("A current-row KV graph requires the C512 ranged layout".into());
+    if current_row && (mode != KvMode::Ranged || !matches!(capacity, 512 | 2048)) {
+      return Err("A current-row KV graph requires ranged KV at C512 or C2048".into());
     }
     let capacity = capacity as u32;
     let present_words = (HEADS * capacity * HEAD_WIDTH) as usize;
@@ -512,16 +512,17 @@ impl<'graph> AttentionLayer<'graph> {
   }
 
   /// The graph returns just the new K and V for each head. Historical KV
-  /// stays in the existing C512 input buffers, with the normal cache layout.
+  /// stays in the existing input buffers, with the normal cache layout.
   pub fn with_current_row(
     pre: &'graph Graph,
     core: &'graph Graph,
     post: &'graph Graph,
+    capacity: usize,
   ) -> Result<Self, String> {
     Self::bind(
       pre,
       post,
-      AttentionStep::bind(core, KvMode::Ranged, 512, true)?,
+      AttentionStep::bind(core, KvMode::Ranged, capacity, true)?,
     )
   }
 

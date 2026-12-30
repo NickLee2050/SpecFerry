@@ -57,8 +57,8 @@ pub struct Generation {
 impl Generation {
   /// Replay predictions are diagnostics, never throughput samples.
   pub fn output_rate(&self) -> Option<f64> {
-    (self.stop_reason.is_generation() && !self.wall.is_zero())
-      .then(|| self.ids.len() as f64 / self.wall.as_secs_f64())
+    self.stop_reason.is_generation().then_some(())?;
+    super::metrics::output_rate(self.ids.len(), self.wall.as_secs_f64())
   }
 
   pub fn post_first_rate(&self) -> Option<f64> {

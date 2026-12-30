@@ -44,6 +44,14 @@ pub struct RoutedLayer<'a> {
   pub(super) relay_time: Duration,
 }
 
+fn supports_rows(rows: usize, attention_shapes: usize, ffn_shapes: usize) -> bool {
+  match rows {
+    1 | 16 | 128 => true,
+    64 => matches!((attention_shapes, ffn_shapes), (2, 2) | (3, 3)),
+    _ => false,
+  }
+}
+
 impl<'a> RoutedLayer<'a> {
   pub fn new(
     attention: &'a Graph,
@@ -51,7 +59,7 @@ impl<'a> RoutedLayer<'a> {
     rows: usize,
     scale: [f32; 64],
   ) -> Result<Self, String> {
-    if !matches!(rows, 1 | 16 | 128)
+    if !supports_rows(rows, attention.shape_count(), ffn.shape_count())
       || !attention.core_mask().is_power_of_two()
       || ffn.core_mask() != 255
       || !scale.iter().all(|s| s.is_finite())
@@ -139,6 +147,17 @@ impl<'a> RoutedLayer<'a> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn m64_requires_matching_shape_sets() {
+    for n in 1..=4 {
+      for m in 1..=4 {
+        assert_eq!(supports_rows(64, n, m), n == m && matches!(n, 2 | 3));
+      }
+    }
+    assert!(supports_rows(1, 1, 3));
+    assert!(!supports_rows(32, 3, 3));
+  }
+
   #[test]
   fn select_per_row_then_scale() {
     let mut scores = [from_float(0.0); 128];

@@ -1,5 +1,6 @@
 //! One worker owns each stage. The coordinator recycles a fixed number of
 //! messages. No SDK graph, port or mutable state moves between threads.
+use super::conversation::Checkpoint;
 use super::diagnostics::Event;
 use super::requests::{Batch, Engine};
 use super::stage::{KvCommit, Stage};
@@ -40,6 +41,7 @@ impl Block {
 
 enum Command {
   Reset,
+  Checkpoint(Checkpoint),
   Prepare(Batch),
   Committed(usize),
   Run(Block),
@@ -48,6 +50,9 @@ enum Command {
 
 pub(super) trait Processor {
   fn reset(&mut self) -> Result<()>;
+  fn checkpoint(&self, _: &mut Checkpoint) -> Result<()> {
+    Err("This stage cannot record its conversation state".into())
+  }
   fn prepare_attention(&mut self, position: usize) -> Result<()>;
   fn commit_position(&mut self, position: usize) -> Result<()>;
   fn process(
@@ -62,6 +67,10 @@ pub(super) trait Processor {
 }
 
 impl Processor for Stage<'_, '_, '_> {
+  fn checkpoint(&self, boundary: &mut Checkpoint) -> Result<()> {
+    self.checkpoint(boundary)
+  }
+
   fn reset(&mut self) -> Result<()> {
     self.reset()
   }
@@ -157,6 +166,12 @@ impl Worker<'_> {
           stage.reset()?;
           expected = Some(0);
           prepared = None;
+        }
+        Command::Checkpoint(boundary) => {
+          if expected != Some(boundary.committed()) || prepared.is_some() {
+            return Err("Unsynchronized conversation checkpoint".into());
+          }
+          stage.checkpoint(boundary)?;
         }
         Command::Prepare(batch) => {
           let position = batch.position;
@@ -274,6 +289,14 @@ impl Pipeline {
 }
 
 impl Engine for Pipeline {
+  fn checkpoint(&mut self, boundary: Checkpoint) -> Result<Checkpoint> {
+    self.send(Command::Checkpoint(boundary))?;
+    match self.receive()? {
+      Command::Checkpoint(complete) => Ok(complete),
+      _ => Err("Pipeline checkpoint was not acknowledged".into()),
+    }
+  }
+
   fn reset(&mut self) -> Result<()> {
     self.send(Command::Reset)?;
     match self.receive()? {

@@ -4,6 +4,7 @@
 pub mod gemma;
 mod pipeline;
 pub mod prefill;
+pub mod qwen;
 pub mod resident;
 pub use pipeline::{QwenPipeline, Schedule};
 
@@ -24,6 +25,7 @@ use std::path::Path;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TextModel {
   Qwen35,
+  Qwen35Small,
   Gemma4,
   Gemma4Moe,
   Gemma4Unified,
@@ -33,6 +35,7 @@ impl TextModel {
   fn dimensions(self) -> (usize, usize) {
     match self {
       Self::Qwen35 => (32, QWEN_WIDTH),
+      Self::Qwen35Small => (24, super::SMALL_WIDTH),
       Self::Gemma4 => (GEMMA_LAYERS, GEMMA_WIDTH),
       Self::Gemma4Moe => (30, MOE_WIDTH),
       Self::Gemma4Unified => (48, UNIFIED_WIDTH),
@@ -45,7 +48,7 @@ impl TextModel {
 
   pub fn stop_ids(self) -> &'static [u32] {
     match self {
-      Self::Qwen35 => &[248046, 248044],
+      Self::Qwen35 | Self::Qwen35Small => &[248046, 248044],
       Self::Gemma4 | Self::Gemma4Moe | Self::Gemma4Unified => &[1, 106, 50],
     }
   }
@@ -56,7 +59,7 @@ impl TextModel {
 
   pub const fn vocabulary(self) -> u32 {
     match self {
-      Self::Qwen35 => 248320,
+      Self::Qwen35 | Self::Qwen35Small => 248320,
       Self::Gemma4 | Self::Gemma4Moe | Self::Gemma4Unified => 262144,
     }
   }
@@ -73,7 +76,7 @@ impl TextModel {
   pub fn suppressed_tokens(self) -> &'static [u32] {
     match self {
       Self::Gemma4Unified => &[258882, 258883],
-      Self::Gemma4 | Self::Gemma4Moe | Self::Qwen35 => &[],
+      Self::Gemma4 | Self::Gemma4Moe | Self::Qwen35 | Self::Qwen35Small => &[],
     }
   }
 }
@@ -177,7 +180,7 @@ impl<'a> TextDecoder<'a> {
     let (count, width) = model.dimensions();
     let vocabulary = model.vocabulary();
     let scale = match model {
-      TextModel::Qwen35 => 1.,
+      TextModel::Qwen35 | TextModel::Qwen35Small => 1.,
       _ => (width as f32).sqrt(),
     };
     let tables = root.join("tables");
@@ -318,7 +321,11 @@ impl<'a> Decoder<'a> {
         layers.push(Layer::Delta {
           projection: graph(&format!("{path}/projection"))?,
           output: graph(&format!("{path}/output"))?,
-          state: DeltaM1::qwen35_9b(&weights)?,
+          state: if model == TextModel::Qwen35Small {
+            DeltaM1::qwen35_08b(&weights)?
+          } else {
+            DeltaM1::qwen35_9b(&weights)?
+          },
         });
         history.push(None);
       } else {
@@ -327,6 +334,7 @@ impl<'a> Decoder<'a> {
           TextModel::Gemma4Unified => (Attention::unified(i)?, i),
           TextModel::Gemma4 => Attention::gemma(i)?,
           TextModel::Qwen35 => (Attention::Qwen, i),
+          TextModel::Qwen35Small => (Attention::QwenSmall, i),
         };
         if owner < start {
           return Err("A shared history producer must belong to the same stage".into());

@@ -1,615 +1,497 @@
-//! Single-request runner for a verified, budgeted text deployment.
-use specferry_rk1828::qwen4_delta::DeltaTeam;
+//! Select the requested experiment before opening a verified text deployment.
 use specferry_rk1828::runtime::{
-  generation::{Generation, GenerationPolicy, Mode},
-  package::{numbers, open, requests, FOUR_CARD_ORDER},
-  requests::{RequestOptions, RequestPlan},
+  generation::{GenerationPolicy, Mode},
+  package::{numbers, requests},
+  requests::RequestPlan,
   Result,
 };
-use specferry_rk1828::text::gemma::{Gemma, Ports};
-use specferry_rk1828::text::profile::TextProfile;
-use specferry_rk1828::text::{QwenPipeline, Schedule, TextDecoder, TextModel};
-use std::collections::BTreeMap;
+use specferry_rk1828::text::{prefill, resident};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
 
-fn deployment(text: &str) -> Result<TextProfile> {
-  let header = text.lines().next().ok_or("Missing deployment header")?;
-  let packed = header.strip_suffix(" packed-m1");
-  let profile = TextProfile::parse(packed.unwrap_or(header))?;
-  if profile.requires_packed_bank() != packed.is_some() {
-    return Err(
-      "Only a standalone E4B bank at C512 or larger requires the packed-m1 layout".into(),
-    );
+#[path = "runner/dense.rs"]
+mod dense;
+#[path = "runner/deployment.rs"]
+mod deployment;
+#[path = "runner/dialogue.rs"]
+mod dialogue;
+#[path = "runner/replay.rs"]
+mod replay;
+#[path = "request_channel.rs"]
+mod request_channel;
+#[path = "runner/results.rs"]
+mod results;
+#[path = "runner/rows.rs"]
+mod rows;
+#[path = "runner/stages.rs"]
+mod stages;
+
+use results::report;
+
+fn moe_deployment<'a>(
+  bank: &'a OsString,
+  base: &'a OsString,
+  fixed: &'a OsString,
+  layout: &'a OsString,
+  depth: usize,
+) -> resident::stages::Deployment<'a> {
+  resident::stages::Deployment {
+    bank: Path::new(bank),
+    base: Path::new(base),
+    fixed: Path::new(fixed),
+    placement: Path::new(layout),
+    depth,
   }
-  Ok(profile)
 }
 
-fn ports(model: TextModel) -> BTreeMap<String, (u32, u32)> {
-  let mut expected = BTreeMap::new();
-  if model == TextModel::Gemma4 {
-    expected.insert("ple".into(), (2, 1));
-  }
-  for index in 0..model.layer_count() {
-    let name = format!("layer-{index:02}");
-    if model == TextModel::Gemma4 {
-      expected.insert(
-        format!("{name}/attention"),
-        (7, if index < 24 { 3 } else { 1 }),
-      );
-    } else if matches!(model, TextModel::Gemma4Moe | TextModel::Gemma4Unified) || index % 4 == 3 {
-      expected.insert(format!("{name}/attention"), (6, 3));
-    } else {
-      expected.insert(format!("{name}/projection"), (1, 1));
-      expected.insert(format!("{name}/output"), (2, 1));
-    }
-  }
-  for part in 0..4 {
-    expected.insert(format!("head{part}"), (1, 1));
-  }
-  expected
-}
-
-type Placement<'a> = (&'a str, usize, u32, u32, u32);
-
-fn placement(text: &str) -> Result<Vec<Placement<'_>>> {
-  let profile = deployment(text)?;
-  let mut expected = ports(profile.model);
-  if profile.requires_packed_bank() {
-    for (name, ports) in &mut expected {
-      if name.ends_with("/attention") {
-        *ports = (2, 1);
+fn moe_options(args: &[OsString]) -> Result<resident::stages::Options> {
+  use resident::stages::{CompactHistory, HistoryWindow, SharedWidth, TailPolicy};
+  let mut options = resident::stages::Options::default();
+  let mut window = None;
+  let mut width = None;
+  let mut args = args.iter();
+  while let Some(arg) = args.next() {
+    let flag = match arg.to_str() {
+      Some("--shared-prefill-width") if width.is_none() && options.shared_width.is_none() => {
+        options.shared_width = Some(match args.next().and_then(|v| v.to_str()) {
+          Some("64") => SharedWidth::Fixed64,
+          Some("128") => SharedWidth::Fixed128,
+          Some("auto") => SharedWidth::Auto,
+          _ => return Err("Expected --shared-prefill-width 64|128|auto".into()),
+        });
+        continue;
       }
-    }
-  }
-  let mut plan = Vec::new();
-  let mut lines = text.lines();
-  lines.next();
-  for line in lines {
-    let mut fields = line.split('\t');
-    let name = fields.next().ok_or("Missing graph")?;
-    let card: usize = fields.next().ok_or("Missing card")?.parse()?;
-    let core: u32 = fields.next().ok_or("Missing core")?.parse()?;
-    if fields.next().is_some() || card >= 4 || core >= 8 {
-      return Err("Invalid graph placement".into());
-    }
-    let (inputs, outputs) = expected
-      .remove(name)
-      .ok_or("Duplicate or unexpected graph")?;
-    plan.push((name, card, core, inputs, outputs));
-  }
-  if !expected.is_empty() {
-    return Err("Incomplete graph set".into());
-  }
-  Ok(plan)
-}
-
-fn package_plan<'a>(manifest: &'a str, layout: Option<&str>) -> Result<Vec<Placement<'a>>> {
-  let mut plan = placement(manifest)?;
-  if let Some(layout) = layout {
-    let profile = deployment(manifest)?;
-    if layout.trim() != "grouped-c512"
-      || profile.capacity != 512
-      || !matches!(profile.model, TextModel::Qwen35 | TextModel::Gemma4Moe)
-    {
-      return Err("Unsupported grouped attention deployment".into());
-    }
-    for (name, _, _, inputs, outputs) in &mut plan {
-      if name.ends_with("/attention") {
-        (*inputs, *outputs) = (2, 1);
+      Some("--tokens-per-pass") if width.is_none() && options.shared_width.is_none() => {
+        width = Some(match args.next().and_then(|v| v.to_str()) {
+          Some("64") => 64,
+          Some("128") => 128,
+          _ => return Err("Expected --tokens-per-pass 64|128".into()),
+        });
+        continue;
       }
-    }
-  }
-  Ok(plan)
-}
-
-fn report(i: usize, result: &Generation, reset_start: Instant, ranged: bool) -> Result<()> {
-  println!(
-    "reset_and_validate_s={:.6}",
-    result.started_at.duration_since(reset_start).as_secs_f64()
-  );
-  println!("kv_sync={}", if ranged { "ranged" } else { "full" });
-  println!(
-    "repeat={i} output_tokens={} ttft_s={:.6} wall_s={:.6} output_tok_s={:.6}",
-    result.ids.len(),
-    result.ttft.as_secs_f64(),
-    result.wall.as_secs_f64(),
-    result.output_rate().ok_or("Missing output rate")?
-  );
-  if let Some(rate) = result.post_first_rate() {
-    println!("post_first_tok_s={rate:.6}");
-  }
-  println!("stop_reason={}", result.stop_reason.label());
-  println!(
-    "ids {}",
-    result
-      .ids
-      .iter()
-      .map(u32::to_string)
-      .collect::<Vec<_>>()
-      .join(" ")
-  );
-  Ok(())
-}
-
-fn validate_stages(plan: &[Placement<'_>]) -> Result<()> {
-  for &(name, card, _, _, _) in plan {
-    let owner = if let Some(layer) = name.strip_prefix("layer-") {
-      layer
-        .split_once('/')
-        .ok_or("Invalid layer")?
-        .0
-        .parse::<usize>()?
-        / 8
-    } else {
-      name
-        .strip_prefix("head")
-        .ok_or("Unexpected pipeline graph")?
-        .parse::<usize>()?
-    };
-    if owner != card {
-      return Err(format!("Unexpected pipeline owner of {name}").into());
-    }
-  }
-  Ok(())
-}
-
-fn pipeline_requests(
-  model: &mut QwenPipeline<'_>,
-  ids: &[u32],
-  stop: &[u32],
-  limit: usize,
-  repeats: usize,
-  mode: &str,
-) -> Result<()> {
-  use Schedule::{Full, Pipeline, PipelineDelta, Ranged, Threaded};
-  let compare = mode == "--compare-pipeline";
-  let mut schedules = match mode {
-    "--compare-pipeline" => vec![Full, Ranged, Threaded, Pipeline, PipelineDelta],
-    "--pipeline" => vec![Pipeline],
-    "--pipeline-delta" => vec![PipelineDelta],
-    _ => return Err("Invalid pipeline mode".into()),
-  };
-  let baseline = if compare {
-    let result = model.generate(ids, stop, limit, Full)?;
-    model.save_state()?;
-    println!("warmup_full_s={:.6}", result.wall.as_secs_f64());
-    Some(result.ids)
-  } else {
-    None
-  };
-  for i in 1..=repeats {
-    for &schedule in &schedules {
-      let reset_start = Instant::now();
-      let result = model.generate(ids, stop, limit, schedule)?;
-      println!("schedule={schedule:?}");
-      report(i, &result, reset_start, schedule != Full)?;
-      if let Some(expected) = &baseline {
-        if expected != &result.ids {
-          return Err("Pipeline output differs from the full KV control".into());
+      Some("--prefill-window") if window.is_none() => {
+        window = Some(match args.next().and_then(|v| v.to_str()) {
+          Some("3") => 3,
+          Some("4") => 4,
+          _ => return Err("Expected --prefill-window 3|4".into()),
+        });
+        continue;
+      }
+      Some("--history-window") if options.history_window.is_none() => {
+        options.history_window = Some(match args.next().and_then(|v| v.to_str()) {
+          Some("long") => HistoryWindow::Long,
+          Some("short") => HistoryWindow::Short,
+          _ => return Err("Expected --history-window long|short".into()),
+        });
+        continue;
+      }
+      Some("--compact-history") if options.compact_history.is_none() => {
+        options.compact_history = Some(match args.next().and_then(|v| v.to_str()) {
+          Some("wide") => CompactHistory::Wide,
+          Some("both") => CompactHistory::Both,
+          _ => return Err("Expected --compact-history wide|both".into()),
+        });
+        continue;
+      }
+      Some("--tail-policy" | "--compare-tail-policies")
+        if options.tail_policy == TailPolicy::Exact && options.compare_tail_policies.is_none() =>
+      {
+        let value = args
+          .next()
+          .and_then(|v| v.to_str())
+          .ok_or("Missing MoE tail policy")?;
+        if arg == "--tail-policy" {
+          options.tail_policy = value.parse()?;
+        } else {
+          options.compare_tail_policies = Some(value.parse()?);
         }
-        model.check_state()?;
-        println!("final_state=exact");
+        continue;
       }
+      Some("--pipeline-only") => &mut options.pipeline_only,
+      Some("--overlap-tail") => &mut options.overlap_tail,
+      Some("--overlap-kv") => &mut options.overlap_kv,
+      Some("--trim-kv") => &mut options.trim_kv,
+      Some("--phase-times") => &mut options.phase_times,
+      _ => return Err(format!("Unknown or repeated MoE option {arg:?}").into()),
+    };
+    if std::mem::replace(flag, true) {
+      return Err(format!("Repeated MoE option {arg:?}").into());
     }
-    schedules.reverse();
   }
-  Ok(())
+  options.prefill_window = window.unwrap_or(options.prefill_window);
+  options.tokens_per_pass = width.unwrap_or(options.tokens_per_pass);
+  options.validate_width()?;
+  if options.compact_history.is_some() && options.history_window.is_none() {
+    return Err("--compact-history requires --history-window".into());
+  }
+  Ok(options)
 }
 
-fn serial_requests(
-  model: &mut TextDecoder<'_>,
-  ids: &[u32],
-  stop: &[u32],
-  limit: usize,
-  repeats: usize,
-  mode: &str,
-  team: Option<&DeltaTeam>,
-) -> Result<()> {
-  let compare = matches!(mode, "--compare-kv" | "--compare-delta");
-  let mut baseline = None;
-  for i in usize::from(!compare)..=repeats {
-    // Each comparison toggles one factor. Keep KV ranged in the DeltaNet control.
-    let ranged = mode != "full" && (i != 0 || team.is_some());
-    let workers = if i == 0 { None } else { team };
-    let reset_start = Instant::now();
-    let result = model.generate_with_team(ids, stop, limit, ranged, workers)?;
-    println!("delta_threads={}", workers.map_or(1, DeltaTeam::threads));
-    report(i, &result, reset_start, ranged)?;
-    if i == 0 {
-      baseline = Some(result.ids);
-    } else if baseline.as_ref().is_some_and(|ids| ids != &result.ids) {
-      return Err("Greedy output differs from the comparison control".into());
+fn moe_audit_options(
+  options: &[OsString],
+) -> Result<(Option<resident::FixedGraphs<'_>>, Option<&Path>)> {
+  let (graphs, options) = match options {
+    [flag, kind, dir, rest @ ..] if flag == "--static-m128" => {
+      let (attention, ffn) = match kind.to_str() {
+        Some("attention") => (true, false),
+        Some("ffn") => (false, true),
+        Some("both") => (true, true),
+        _ => return Err("Use --static-m128 attention|ffn|both DIR".into()),
+      };
+      let fixed = resident::FixedGraphs {
+        root: Path::new(dir),
+        attention,
+        ffn,
+      };
+      (Some(fixed), rest)
     }
-  }
-  Ok(())
+    _ => (None, options),
+  };
+  let reference = match options {
+    [] => None,
+    [fixed, path] if fixed == "--fixed-routes" => Some(Path::new(path)),
+    _ => return Err("Expected optional --fixed-routes DIR".into()),
+  };
+
+  Ok((graphs, reference))
 }
 
-fn run_prompts(
-  prompts: &[Vec<u32>],
-  multiple: bool,
-  limits: &RequestPlan,
-  maximum: usize,
-  mut run: impl FnMut(&[u32], usize) -> Result<()>,
-) -> Result<()> {
-  for (trial, ids, limit) in limits.scheduled(prompts, maximum) {
-    if multiple {
-      println!("trial={trial} n={}", ids.len());
-    }
-    run(ids, limit)?;
+fn routed_generate(root: &Path, base: &Path, ids: &Path, limit: &OsString) -> Result<()> {
+  let manifest = fs::read_to_string(base.join("placement.tsv"))?;
+  if manifest.lines().next() != Some("specferry-gemma4-14b-a4b-c512-w6a16-v1") {
+    return Err("Expected Gemma4 MoE W6 C512".into());
   }
-  Ok(())
+  let layout = fs::read_to_string(base.join("layout"))?;
+  let plan = deployment::Manifest::parse(&manifest)?.single(Some(&layout))?;
+  let prompt = numbers::<u32>(&fs::read_to_string(ids)?)?;
+  let count = limit.to_str().ok_or("Invalid output limit")?.parse()?;
+  let result = prefill::generate(root, base, &prompt, count, |heads| {
+    deployment::open_graphs(base, &plan, |item| item.name.starts_with("head") == heads)
+  })?;
+  report(1, &result, result.started_at, true)
 }
 
 pub(super) fn generate(args: &[OsString]) -> Result<()> {
-  let (args, trace) = match args {
-    [rest @ .., flag, dir]
-      if flag == "--trace-stages" && rest.len() == 7 && rest[0] == "--resident-diagnostic" =>
+  let (args, trace, phase_times) = match args {
+    [rest @ .., flag]
+      if rest.len() == 7 && rest[0] == "--resident-diagnostic" && flag == "--phase-times" =>
     {
-      (rest, Some(Path::new(dir)))
+      (rest, None, true)
     }
-    _ => (args, None),
+    [rest @ .., flag, dir]
+      if flag == "--trace-stages"
+        && ((rest.len() == 7 && rest[0] == "--resident-diagnostic")
+          || (rest.len() == 6 && rest[0] == "--routed-prefill")) =>
+    {
+      (rest, Some(Path::new(dir)), false)
+    }
+    _ => (args, None, false),
   };
-  if let [flag, root, base, cores, ids, limit, greedy] = args {
-    if flag == "--resident-diagnostic" && greedy == "--greedy" {
+
+  match args {
+    [flag, root, file, layers, action, value, options @ ..] if flag == "--qwen-stages" => {
+      let layers = layers
+        .to_str()
+        .ok_or("Invalid stage layer count")?
+        .parse()?;
+      let (attention, rest) = rows::attention_options(options);
+      stages::run(
+        Path::new(root),
+        Path::new(file),
+        layers,
+        action,
+        value,
+        attention,
+        rest,
+      )
+    }
+    [flag, root, first, last, input, count, output, options @ ..]
+      if flag == "--qwen-hidden-replay" =>
+    {
+      let number =
+        |n: &OsString| -> Result<usize> { Ok(n.to_str().ok_or("Invalid number")?.parse()?) };
+      replay::interval(
+        Path::new(root),
+        number(first)?,
+        number(last)?,
+        Path::new(input),
+        number(count)?,
+        Path::new(output),
+        options,
+      )
+    }
+    [flag, root, ids, value, policy, options @ ..]
+      if flag == "--qwen-rows" && policy == "--greedy" =>
+    {
+      let cap = value.to_str().ok_or("Invalid output limit")?.parse()?;
+      rows::run(Path::new(root), Path::new(ids), None, cap, options)
+    }
+    [flag, root, ids, dir, options @ ..] if flag == "--qwen-row-replay" => rows::run(
+      Path::new(root),
+      Path::new(ids),
+      Some(Path::new(dir)),
+      0,
+      options,
+    ),
+    [flag, bank, base, fixed, layout, layer, input, plan, output]
+      if flag == "--moe-history-probe" =>
+    {
+      let deployment = moe_deployment(bank, base, fixed, layout, 1);
+      resident::history::audit(
+        &deployment,
+        layer.to_str().ok_or("Invalid layer")?.parse()?,
+        Path::new(input),
+        Path::new(plan),
+        Path::new(output),
+      )
+    }
+    [flag, bank, base, fixed, layout, layer, features, output] if flag == "--moe-window-probe" => {
+      let deployment = moe_deployment(bank, base, fixed, layout, 1);
+      resident::audit_window(
+        &deployment,
+        layer.to_str().ok_or("Invalid layer")?.parse()?,
+        Path::new(features),
+        Path::new(output),
+      )
+    }
+    [flag, bank, base, fixed, layout, input, layers, action, value, options @ ..]
+      if flag == "--moe-stages" =>
+    {
+      let depth = layers.to_str().ok_or("Invalid MoE layer count")?.parse()?;
+      let deployment = moe_deployment(bank, base, fixed, layout, depth);
+      let (audit, limit) = match action.to_str() {
+        Some("--audit") => (Some(Path::new(value)), 0),
+        Some("--generate") => (None, value.to_str().ok_or("Invalid limit")?.parse()?),
+        _ => return Err("Expected --audit DIR or --generate MAX_NEW".into()),
+      };
+      let options = moe_options(options)?;
+      deployment.compare_with_options(
+        &requests(Path::new(input))?,
+        audit,
+        limit,
+        options,
+        |result, start| report(1, result, start, true),
+      )
+    }
+    [flag, root, base, ids, layers, output, options @ ..] if flag == "--moe-audit" => {
+      let (graphs, reference) = moe_audit_options(options)?;
+      resident::audit(
+        Path::new(root),
+        Path::new(base),
+        &numbers::<u32>(&fs::read_to_string(ids)?)?,
+        layers.to_str().ok_or("Invalid layer count")?.parse()?,
+        Path::new(output),
+        reference,
+        graphs,
+      )
+    }
+    [flag, root, base, cores, ids, limit, greedy]
+      if flag == "--resident-diagnostic" && greedy == "--greedy" =>
+    {
       let head_cores = numbers::<u32>(&fs::read_to_string(cores)?)?
         .try_into()
         .map_err(|_| "Expected four head cores")?;
       let prompt = numbers::<u32>(&fs::read_to_string(ids)?)?;
       let count = limit.to_str().ok_or("Invalid output limit")?.parse()?;
-      let result = specferry_rk1828::text::resident::generate(
+      let result = resident::generate(
         Path::new(root),
         Path::new(base),
         &prompt,
         count,
         head_cores,
         trace,
+        phase_times,
       )?;
-      return report(1, &result, result.started_at, true);
+      report(1, &result, result.started_at, true)
     }
-  }
-  if let [flag, root, base, prompts, output, greedy] = args {
-    if flag == "--routed-prefill" && greedy == "--greedy" {
-      return specferry_rk1828::text::prefill::run(
+    [flag, root, base, prompts, output, greedy]
+      if flag == "--routed-prefill" && greedy == "--greedy" =>
+    {
+      prefill::run(
         Path::new(root),
         Path::new(base),
         requests(Path::new(prompts))?,
         Path::new(output),
-      );
+        trace,
+      )
     }
-  }
-  if let [flag, root, base, ids, limit, greedy] = args {
-    if flag == "--routed-generate" && greedy == "--greedy" {
-      let base = Path::new(base);
-      let manifest = fs::read_to_string(base.join("placement.tsv"))?;
-      if manifest.lines().next() != Some("specferry-gemma4-14b-a4b-c512-w6a16-v1") {
-        return Err("Expected Gemma4 MoE W6 C512".into());
-      }
-      let layout = fs::read_to_string(base.join("layout"))?;
-      let plan = package_plan(&manifest, Some(&layout))?;
-      let prompt = numbers::<u32>(&fs::read_to_string(ids)?)?;
-      let count = limit.to_str().ok_or("Invalid output limit")?.parse()?;
-      let result = specferry_rk1828::text::prefill::generate(
-        Path::new(root),
-        base,
-        &prompt,
-        count,
-        |heads| {
-          let mut graphs = BTreeMap::new();
-          for &(name, card, core, inputs, outputs) in &plan {
-            if name.starts_with("head") == heads {
-              graphs.insert(
-                name.to_owned(),
-                open(base, name, FOUR_CARD_ORDER[card], inputs, outputs, core)?,
-              );
-            }
-          }
-          Ok(graphs)
-        },
-      )?;
-      return report(1, &result, result.started_at, true);
+    [flag, root, base, ids, limit, greedy]
+      if flag == "--routed-generate" && greedy == "--greedy" =>
+    {
+      routed_generate(Path::new(root), Path::new(base), Path::new(ids), limit)
     }
+    _ => dense::run(args),
   }
-  let (args, options) = RequestOptions::split(args)?;
-  let multiple = args.last().is_some_and(|arg| arg == "--requests");
-  let args = &args[..args.len() - usize::from(multiple)];
-  if !(5..=6).contains(&args.len()) || args[4] != "--greedy" {
-    return Err("Expected package, IDs, limit, repeats and --greedy".into());
-  }
-  let mode = match args.get(5) {
-    None => "full",
-    Some(value) => value.to_str().ok_or("Invalid mode")?,
-  };
-  let compare = matches!(mode, "--compare-kv" | "--compare-delta");
-  let pipeline = matches!(
-    mode,
-    "--pipeline" | "--pipeline-delta" | "--compare-pipeline"
-  );
-  let parallel = matches!(
-    mode,
-    "--compare-delta" | "--parallel-delta" | "--pipeline-delta" | "--compare-pipeline"
-  );
-  if !(compare || pipeline || parallel || matches!(mode, "full" | "--ranged-kv")) {
-    return Err("Unknown generation mode".into());
-  }
-  let root = Path::new(&args[0]);
-  let prompts = if multiple {
-    requests(Path::new(&args[1]))?
-  } else {
-    vec![numbers::<u32>(&fs::read_to_string(&args[1])?)?]
-  };
-  let limit = args[2].to_str().ok_or("Invalid limit")?.parse()?;
-  let repeats: usize = args[3].to_str().ok_or("Invalid repeat count")?.parse()?;
-  let manifest = fs::read_to_string(root.join("placement.tsv"))?;
-  let profile = deployment(&manifest)?;
-  let model_type = profile.model;
-  let capacity = profile.capacity;
-  let precision = profile.precision.label();
-  if profile.requires_packed_bank() && mode != "--ranged-kv" {
-    return Err("Packed M1 uses --ranged-kv".into());
-  }
-  if (parallel || pipeline) && !profile.supports_pipeline() {
-    return Err("Parallel execution requires the Qwen3.5-9B package".into());
-  }
-  let (vocabulary, stop) = profile.vocabulary();
-  let policy = GenerationPolicy::new(vocabulary, stop, capacity)?;
-  let limits = options.plan(&prompts, multiple, limit)?;
-  limits.validate_generation(&prompts, limit, policy)?;
-  if !(1..=4).contains(&repeats) {
-    return Err("Expected 1 to 4 requests".into());
-  }
-  let input = if multiple {
-    format!("requests={}", limits.count(prompts.len()))
-  } else {
-    format!("input_tokens={}", prompts[0].len())
-  };
-  let layout = match fs::read_to_string(root.join("layout")) {
-    Ok(text) => Some(text),
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-    Err(error) => return Err(error.into()),
-  };
-  let plan = package_plan(&manifest, layout.as_deref())?;
-  let start = Instant::now();
-  let report_setup = || {
-    println!(
-      "precision={precision} capacity={capacity} {input} prepare_s={:.6}",
-      start.elapsed().as_secs_f64()
-    );
-  };
-  let team = DeltaTeam::for_decode(if parallel { 4 } else { 1 })?;
-  if pipeline {
-    validate_stages(&plan)?;
-    let mut heads = BTreeMap::new();
-    for &(name, card, core, inputs, outputs) in &plan {
-      if name.starts_with("head") {
-        heads.insert(
-          name,
-          open(root, name, FOUR_CARD_ORDER[card], inputs, outputs, core)?,
-        );
-      }
-    }
-    let result = QwenPipeline::with_stages(
-      root,
-      capacity,
-      [
-        &heads["head0"],
-        &heads["head1"],
-        &heads["head2"],
-        &heads["head3"],
-      ],
-      |stage| {
-        let mut graphs = BTreeMap::new();
-        for &(name, card, core, inputs, outputs) in &plan {
-          if card == stage && name.starts_with("layer-") {
-            graphs.insert(
-              name.to_owned(),
-              open(root, name, FOUR_CARD_ORDER[card], inputs, outputs, core)?,
-            );
-          }
-        }
-        Ok(graphs)
-      },
-      team.as_ref(),
-      |model| {
-        report_setup();
-        println!(
-          "pipeline_stages=4 available_delta_threads={}",
-          team.as_ref().map_or(1, DeltaTeam::threads)
-        );
-        run_prompts(&prompts, multiple, &limits, limit, |ids, limit| {
-          pipeline_requests(model, ids, stop, limit, repeats, mode)
-        })
-      },
-    );
-    for graph in heads.into_values() {
-      graph.close()?;
-    }
-    return result;
-  }
-  let mut graphs = BTreeMap::new();
-  for (name, card, core, inputs, outputs) in plan {
-    graphs.insert(
-      name,
-      open(root, name, FOUR_CARD_ORDER[card], inputs, outputs, core)?,
-    );
-  }
-  if profile.requires_packed_bank() {
-    let mut model = Gemma::new(
-      root,
-      capacity,
-      Ports::Packed,
-      |name| {
-        graphs
-          .get(name)
-          .ok_or_else(|| format!("Missing graph {name}").into())
-      },
-      None,
-    )?;
-    report_setup();
-    let result = run_prompts(&prompts, multiple, &limits, limit, |ids, limit| {
-      let mut baseline = None;
-      for i in 1..=repeats {
-        let start = Instant::now();
-        let (generated, _) = model.generate(ids, Mode::Generate(limit), false, None)?;
-        report(i, &generated, start, true)?;
-        if baseline
-          .as_ref()
-          .is_some_and(|previous| previous != &generated.ids)
-        {
-          return Err("Packed M1 results changed after reset".into());
-        }
-        baseline = Some(generated.ids);
-      }
-      Ok(())
-    });
-    drop(model);
-    for graph in graphs.into_values() {
-      graph.close()?;
-    }
-    return result;
-  }
-  let mut model = TextDecoder::from_graphs(root, model_type, capacity, |name| {
-    graphs
-      .get(name)
-      .ok_or_else(|| format!("Missing graph {name}").into())
-  })?;
-  report_setup();
-  let result = run_prompts(&prompts, multiple, &limits, limit, |ids, limit| {
-    serial_requests(&mut model, ids, stop, limit, repeats, mode, team.as_ref())
-  });
-  drop(model);
-  for graph in graphs.into_values() {
-    graph.close()?;
-  }
-  result
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
   #[test]
-  fn grouped_layout_changes_only_supported_attention_ports() {
-    for name in ["qwen35-9b", "gemma4-14b-a4b"] {
-      let mut text = format!("specferry-{name}-c512-w4a16-v1\n");
-      let expected = ports(deployment(&text).unwrap().model);
-      for key in expected.keys() {
-        text.push_str(&format!("{key}\t0\t1\n"));
-      }
-      assert_eq!(
-        package_plan(&text, None).unwrap(),
-        placement(&text).unwrap()
-      );
-      for (key, _, _, inputs, outputs) in package_plan(&text, Some("grouped-c512\n")).unwrap() {
-        let counts = if key.ends_with("/attention") {
-          (2, 1)
-        } else {
-          expected[key]
-        };
-        assert_eq!((inputs, outputs), counts);
-      }
-      assert!(package_plan(&text, Some("unknown")).is_err());
-      assert!(package_plan(&text.replace("c512", "c1024"), Some("grouped-c512")).is_err());
+  fn moe_window_requires_one_optional_pair() {
+    let flag = OsString::from("--prefill-window");
+    assert_eq!(moe_options(&[]).unwrap().prefill_window, 3);
+    for value in [3, 4] {
+      let pair = [flag.clone(), value.to_string().into()];
+      assert_eq!(moe_options(&pair).unwrap().prefill_window, value);
+      assert!(moe_options(&[pair.clone(), pair].concat()).is_err());
+    }
+    assert!(moe_options(&["--window".into(), "4".into()]).is_err());
+    assert!(moe_options(&[flag.clone(), "5".into()]).is_err());
+    assert!(moe_options(&[flag]).is_err());
+  }
+
+  #[test]
+  fn moe_history_window_requires_an_explicit_package_mode() {
+    use resident::stages::HistoryWindow;
+    assert_eq!(moe_options(&[]).unwrap().history_window, None);
+    let flag = "--history-window";
+    for (arg, mode) in [
+      ("long", HistoryWindow::Long),
+      ("short", HistoryWindow::Short),
+    ] {
+      let pair = [flag, arg].map(OsString::from);
+      assert_eq!(moe_options(&pair).unwrap().history_window, Some(mode));
+      assert!(moe_options(&[pair.clone(), pair].concat()).is_err());
+    }
+    assert!(moe_options(&[flag.into(), "auto".into()]).is_err());
+    assert!(moe_options(&[flag.into()]).is_err());
+  }
+
+  #[test]
+  fn moe_compact_history_needs_a_dynamic_package() {
+    use resident::stages::CompactHistory;
+    let flag = "--compact-history";
+    for (arg, mode) in [
+      ("wide", CompactHistory::Wide),
+      ("both", CompactHistory::Both),
+    ] {
+      let args = [flag, arg, "--history-window", "short"].map(OsString::from);
+      assert_eq!(moe_options(&args).unwrap().compact_history, Some(mode));
+      assert!(moe_options(&args[..2]).is_err());
+      assert!(moe_options(&[&args[..], &args[..2]].concat()).is_err());
+    }
+    let bad = ["--history-window", "long", flag, "m1"].map(OsString::from);
+    assert!(moe_options(&bad).is_err());
+  }
+
+  #[test]
+  fn moe_m64_requires_its_own_history_and_unpadded_tail() {
+    let parse = |args: &str| {
+      moe_options(
+        &args
+          .split_whitespace()
+          .map(OsString::from)
+          .collect::<Vec<_>>(),
+      )
+    };
+    let shared = "--shared-prefill-width auto --history-window short --compact-history both";
+    assert!(parse(shared).is_err());
+    let selected = format!("{shared} --tail-policy m1");
+    assert!(parse(&selected).unwrap().shared_width.is_some());
+    assert!(parse(&format!("{selected} --tokens-per-pass 128")).is_err());
+    assert!(parse(&format!("--tokens-per-pass 64 {selected}")).is_err());
+    assert!(parse(&format!("{selected} --shared-prefill-width 64")).is_err());
+    assert_eq!(parse("").unwrap().tokens_per_pass, 128);
+    assert_eq!(parse("--tokens-per-pass 128").unwrap().tokens_per_pass, 128);
+    let valid = "--tokens-per-pass 64 --history-window short --compact-history both";
+    assert_eq!(parse(valid).unwrap().tokens_per_pass, 64);
+    let tail = "--tail-policy m1 --trim-kv --overlap-kv --overlap-tail";
+    assert_eq!(
+      parse(&format!("{tail} {valid}")).unwrap().tokens_per_pass,
+      64
+    );
+    for args in [
+      "--tokens-per-pass",
+      "--tokens-per-pass 64",
+      "--tokens-per-pass 64 --history-window short",
+      "--tokens-per-pass 64 --history-window long --compact-history both",
+      "--tokens-per-pass 64 --history-window short --compact-history wide",
+      "--tokens-per-pass 32",
+    ] {
+      assert!(parse(args).is_err());
+    }
+    for extra in [
+      "--tokens-per-pass 64",
+      "--tokens-per-pass 128",
+      "--tail-policy m128",
+      "--tail-policy auto",
+      "--compare-tail-policies m1,m128",
+    ] {
+      assert!(parse(&format!("{valid} {extra}")).is_err());
     }
   }
 
   #[test]
-  fn pipeline_checks_layer_and_head_ownership() {
-    let mut plan = [
-      ("layer-07/attention", 0, 0, 6, 3),
-      ("layer-08/output", 1, 0, 2, 1),
-      ("head3", 3, 0, 1, 1),
+  fn moe_controls_are_independent_and_opt_in() {
+    let defaults = moe_options(&[]).unwrap();
+    assert!(!defaults.pipeline_only && !defaults.overlap_tail && !defaults.trim_kv);
+    assert!(!defaults.phase_times && !defaults.overlap_kv);
+    let flags = [
+      "--pipeline-only",
+      "--overlap-tail",
+      "--overlap-kv",
+      "--trim-kv",
+      "--phase-times",
     ];
-    assert!(validate_stages(&plan).is_ok());
-    plan[1].1 = 0;
-    assert!(validate_stages(&plan).is_err());
+    for flag in flags {
+      assert!(moe_options(&[flag.into()]).is_ok());
+      assert!(moe_options(&[flag.into(), flag.into()]).is_err());
+    }
+    let mut all = flags.map(OsString::from).to_vec();
+    all.extend(["--prefill-window", "4"].map(OsString::from));
+    let options = moe_options(&all).unwrap();
+    assert!(options.pipeline_only && options.overlap_tail);
+    assert!(options.trim_kv && options.phase_times && options.overlap_kv);
+    assert_eq!(options.prefill_window, 4);
   }
 
   #[test]
-  fn qwen35_dense_plan() {
-    let graphs = ports(TextModel::Qwen35);
-    assert_eq!(graphs.len(), 60);
-    assert_eq!(graphs["layer-30/projection"], (1, 1));
-    assert_eq!(graphs["layer-30/output"], (2, 1));
-    assert_eq!(graphs["layer-31/attention"], (6, 3));
-    for capacity in [128, 512, 1024, 2048] {
-      let mut plan = format!("specferry-qwen35-9b-c{capacity}-w4a16-v1\n");
-      for name in graphs.keys() {
-        plan.push_str(&format!("{name}\t1\t2\n"));
-      }
-      assert_eq!(placement(&plan).unwrap().len(), 60);
-      let compiled = deployment(&plan).unwrap().capacity;
-      assert_eq!(compiled, capacity);
-      let policy = GenerationPolicy::new(248320, &[248046, 248044], compiled).unwrap();
-      let ids = vec![1; 496];
-      assert_eq!(
-        policy.validate(&ids, Mode::Generate(16)).is_ok(),
-        capacity >= 512
-      );
+  fn moe_tail_policy_rejects_invalid_or_repeated_values() {
+    use resident::stages::TailPolicy;
+    assert_eq!(moe_options(&[]).unwrap().tail_policy, TailPolicy::Exact);
+    for value in ["m1", "m128", "auto"] {
+      let args = ["--tail-policy", value].map(OsString::from);
+      assert!(moe_options(&args).is_ok());
+      assert!(moe_options(&[args.clone(), args].concat()).is_err());
     }
-    assert!(deployment("specferry-qwen35-9b-c4096-w4a16-v1").is_err());
-    assert!(deployment("specferry-unknown-c128-w4a16-v1").is_err());
+    assert!(moe_options(&["--tail-policy".into(), "m64".into()]).is_err());
+    assert!(moe_options(&["--tail-policy".into()]).is_err());
   }
 
   #[test]
-  fn packed_m1_requires_the_explicit_e4b_layout() {
-    let mut text = String::from("specferry-gemma4-e4b-c512-w6a16-v1 packed-m1\n");
-    for name in ports(TextModel::Gemma4).keys() {
-      text.push_str(&format!("{name}\t0\t1\n"));
+  fn moe_compare_tail_policies_keeps_order_and_excludes_single_policy() {
+    use resident::stages::TailPolicy::{Auto, M1, M128};
+    let flag = "--compare-tail-policies";
+    for (list, expected) in [
+      ("m1,m128,auto", vec![M1, M128, Auto]),
+      ("m128,m1,auto", vec![M128, M1, Auto]),
+      ("auto", vec![Auto]),
+    ] {
+      let args = [flag, list, "--pipeline-only"].map(OsString::from);
+      let options = moe_options(&args).unwrap();
+      assert!(options.pipeline_only);
+      assert_eq!(options.compare_tail_policies.unwrap().as_slice(), expected);
     }
-    for (name, _, _, inputs, outputs) in placement(&text).unwrap() {
-      if name.ends_with("/attention") {
-        assert_eq!((inputs, outputs), (2, 1));
-      }
+    for list in [
+      "",
+      "m1,",
+      ",m1",
+      "m1,m1",
+      "exact",
+      "m128,m64",
+      "m1,auto,m128,m1",
+    ] {
+      assert!(moe_options(&[flag.into(), list.into()]).is_err());
     }
-    assert!(deployment(&text.replace(" packed-m1", "")).is_err());
-    assert!(deployment(&text.replace("e4b", "12b")).is_err());
-  }
-
-  #[test]
-  fn gemma_precision_is_part_of_the_deployment() {
-    for precision in ["w4a16", "w6a16", "w8a16"] {
-      let header = format!("specferry-gemma4-14b-a4b-c512-{precision}-v1");
-      let profile = deployment(&header).unwrap();
-      assert!(matches!(profile.model, TextModel::Gemma4Moe));
-      assert_eq!(profile.capacity, 512);
-      assert_eq!(profile.precision.label(), precision.to_uppercase());
+    for args in [
+      [flag, "auto", flag, "m1"],
+      ["--tail-policy", "auto", flag, "m1"],
+      [flag, "m1", "--tail-policy", "auto"],
+    ] {
+      assert!(moe_options(&args.map(OsString::from)).is_err());
     }
-    assert!(deployment("specferry-gemma4-12b-c128-w8a16-v1").is_err());
-  }
-
-  #[test]
-  fn gemma_graph_sets() {
-    let e4b = ports(TextModel::Gemma4);
-    assert_eq!(e4b.len(), 47);
-    assert_eq!(e4b["layer-24/attention"], (7, 1));
-    let dense = ports(
-      deployment("specferry-gemma4-12b-c512-w4a16-v1")
-        .unwrap()
-        .model,
-    );
-    assert_eq!(dense.len(), 52);
-    assert_eq!(dense["layer-47/attention"], (6, 3));
-    let moe = ports(
-      deployment("specferry-gemma4-14b-a4b-c512-w4a16-v1")
-        .unwrap()
-        .model,
-    );
-    assert_eq!(moe.len(), 34);
-    assert_eq!(moe["layer-24/attention"], (6, 3));
-  }
-
-  #[test]
-  fn require_exact_plan_before_device_open() {
-    let mut text = String::from("specferry-qwen35-9b-c128-w4a16-v1\n");
-    assert!(placement(&text).is_err());
-    for name in ports(TextModel::Qwen35).keys() {
-      text.push_str(&format!("{name}\t0\t1\n"));
-    }
-    assert_eq!(placement(&text).unwrap().len(), 60);
-    assert!(placement(&text.replacen("\t1\n", "\t8\n", 1)).is_err());
-    text.push_str("head0\t0\t1\n");
-    assert!(placement(&text).is_err());
   }
 }

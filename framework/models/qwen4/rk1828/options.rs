@@ -19,6 +19,7 @@ pub(super) struct Options<'a> {
   pub check_inputs: bool,
   pub repeats: usize,
   pub conversation: Option<&'a str>,
+  pub verify_conversation: Option<&'a Path>,
   pub prefill: Option<&'a Path>,
   pub suffix: Option<&'a Path>,
   pub kv: KvMode,
@@ -67,6 +68,7 @@ impl<'a> Options<'a> {
       check_inputs: false,
       repeats: 1,
       conversation: None,
+      verify_conversation: None,
       prefill: None,
       suffix: None,
       kv: KvMode::Full,
@@ -113,6 +115,7 @@ impl<'a> Options<'a> {
       match flag.to_str() {
         Some("--independent-prompts") => config.independent = true,
         Some("--check-inputs") => config.check_inputs = true,
+        Some("--verify-conversation") => config.verify_conversation = Some(Path::new(value()?)),
         Some("--conversation") => match value()?.to_str() {
           Some(mode @ ("replay" | "retain" | "compare")) => config.conversation = Some(mode),
           _ => return Err(USAGE.into()),
@@ -197,7 +200,37 @@ impl<'a> Options<'a> {
   }
 
   pub fn validate_package(&self, package: &Package<'_>) -> Result<()> {
-    self.validate_precision(package.precision)?;
+    self.validate_variant(package.precision, package.policy.capacity())?;
+    if self.verify_conversation.is_some() {
+      let capacity = package.policy.capacity();
+      let budget = self.turns.iter().try_fold(0usize, |used, prompt| {
+        used.checked_add(prompt.len())?.checked_add(self.count)
+      });
+      if package.precision != "W8A16"
+        || capacity != 128
+        || self.turns.len() != 2
+        || budget.is_none_or(|total| total > capacity)
+      {
+        return Err("Conversation verification requires two in-budget W8A16 C128 turns".into());
+      }
+    }
+    if self.paired_rows
+      && package.policy.capacity() == 2048
+      && matches!(package.precision, "W6A16" | "W8A16")
+      && (self.prefix
+        || self.capture.is_some()
+        || self.replay.is_some()
+        || !self.device_rows
+        || self.pipeline != Some(1)
+        || !self.ranged_hidden
+        || !self.overlap_kv
+        || !self.overlap_ple
+        || !self.prepare_attention
+        || !self.device_ple_history
+        || self.kv != KvMode::Ranged)
+    {
+      return Err("C2048 paired W6/W8 requires the full ranged device-row schedule".into());
+    }
     if self.verify_restore && (package.precision != "W8A16" || package.policy.capacity() != 128) {
       return Err("State restoration is limited to W8A16 C128".into());
     }
@@ -206,10 +239,6 @@ impl<'a> Options<'a> {
     }
     if self.experimental_w4_pairs && package.policy.capacity() != 128 {
       return Err("The experimental W4 paired schedule requires C128".into());
-    }
-    if (self.compact_kv.is_some() || self.delta_pairs.is_some()) && package.policy.capacity() != 512
-    {
-      return Err("Paired graph replacements require a C512 package".into());
     }
     if self.replay_window.is_some() && package.policy.capacity() != 512 {
       return Err("Paired window replay requires a C512 package".into());
@@ -259,24 +288,27 @@ impl<'a> Options<'a> {
 
   // W8 predates replacement manifests. Never accept an unlabelled W8 bank
   // in the quantized schedule, even when its port dimensions match.
-  fn check_replacement(&self, precision: &str) -> Result<()> {
+  fn check_replacement(&self, precision: &str, capacity: usize) -> Result<()> {
     for (root, kind) in [(self.compact_kv, "kv"), (self.delta_pairs, "join")] {
       if let Some(dir) = root {
         let marker = dir.join("replacement.tsv");
-        if !self.quantized_pairs && !marker.try_exists()? {
+        if !matches!(capacity, 512 | 2048) {
+          return Err("Paired graph replacements require C512 or C2048".into());
+        }
+        if capacity == 512 && precision == "W8A16" && !marker.try_exists()? {
           continue;
         }
-        let expected = format!("qwen4-c512-v1\t{precision}\t{kind}\n");
+        let expected = format!("qwen4-c{capacity}-v1\t{precision}\t{kind}\n");
         if fs::read_to_string(marker)? != expected {
-          return Err("Replacement precision or graph kind mismatch".into());
+          return Err("Replacement capacity, precision or graph kind mismatch".into());
         }
       }
     }
     Ok(())
   }
 
-  pub(super) fn validate_precision(&self, precision: &str) -> Result<()> {
-    self.check_replacement(precision)?;
+  fn validate_variant(&self, precision: &str, capacity: usize) -> Result<()> {
+    self.check_replacement(precision, capacity)?;
     // Allow only the complete placement compared with serial W4 snapshots.
     // The reusable W8 flags alone must never select this experimental arm.
     if self.experimental_w4_pairs || self.quantized_pairs {
@@ -337,6 +369,26 @@ impl<'a> Options<'a> {
   }
 
   fn validate(&self) -> Result<()> {
+    if self.verify_conversation.is_some()
+      && (self.conversation != Some("compare")
+        || self.repeats != 1
+        || self.workers_per_card != 5
+        || self.paired_rows
+        || !self.adjacent_rows
+        || !self.ranged_hidden
+        || !self.prepare_attention
+        || !self.overlap_kv
+        || !self.overlap_ple
+        || !self.device_ple_history
+        || !self
+          .delta_team
+          .as_ref()
+          .is_some_and(|team| team.threads() == 4)
+        || self.diagnostics.trace.is_some()
+        || self.diagnostics.snapshot.is_some())
+    {
+      return Err("Use --verify-conversation with one five-worker native M1 compare".into());
+    }
     if self.verify_restore
       && (self.pipeline.is_some()
         || self.prefill.is_some()
@@ -491,6 +543,54 @@ mod tests {
   use super::{Options, OsString};
 
   #[test]
+  fn conversation_verification_keeps_the_native_c128_schedule_and_two_turn_budget() {
+    use super::super::package::{tests::test_manifest, Package};
+    let args = "manifest ids 8 --conversation compare --verify-conversation states \
+      --attention-kv ranged --prefill-pipeline 1 --device-rows --workers-per-card 5 \
+      --ranged-hidden --prepare-attention --overlap-kv --overlap-ple --device-ple-history \
+      --adjacent-rows --delta-threads 4";
+    let arguments = |text: &str| {
+      text
+        .split_whitespace()
+        .map(OsString::from)
+        .collect::<Vec<_>>()
+    };
+    let flags = arguments(args);
+    let (mut opts, _) = Options::parse_flags(&flags).unwrap();
+    let manifest = test_manifest();
+    let package = Package::parse(&manifest).unwrap();
+    opts.turns = vec![vec![1; 39], vec![2; 22]];
+    opts.validate_package(&package).unwrap();
+    let extended = manifest.replacen(
+      "specferry-qwen4-c128-v1\tW8A16",
+      "specferry-qwen4-v2\tW8A16\t512",
+      1,
+    );
+    assert!(opts
+      .validate_package(&Package::parse(&extended).unwrap())
+      .is_err());
+    opts.turns[1].resize(74, 2);
+    assert!(opts.validate_package(&package).is_err());
+    opts.turns.pop();
+    assert!(opts.validate_package(&package).is_err());
+    for other in [
+      args.replace("compare", "retain"),
+      args.replace("--adjacent-rows", "--paired-rows"),
+      args.replace("--device-ple-history", ""),
+      format!("{args} --trace-request 1 trace"),
+      format!("{args} --snapshot diagnostic"),
+    ] {
+      assert!(Options::parse_flags(&arguments(&other)).is_err(), "{other}");
+    }
+    let original = arguments(&args.replace("--verify-conversation states", ""));
+    assert!(Options::parse_flags(&original)
+      .unwrap()
+      .0
+      .verify_conversation
+      .is_none());
+  }
+
+  #[test]
   fn window_replacements_are_explicitly_limited_to_block_replay() {
     let base = "manifest ids 16 --attention-kv ranged --prefill-pipeline 1 \
       --workers-per-card 4 --device-rows --ranged-hidden --prepare-attention \
@@ -584,8 +684,8 @@ mod tests {
             .unwrap_or(1),
           threads
         );
-        assert!(options.validate_precision("W8A16").is_ok());
-        assert!(options.validate_precision("W4A16").is_err());
+        assert!(options.validate_variant("W8A16", 512).is_ok());
+        assert!(options.validate_variant("W4A16", 512).is_err());
       }
     }
     let serial: Vec<_> = "manifest tokens 2 --delta-threads 2"
@@ -615,11 +715,11 @@ mod tests {
         .collect();
       let (options, _) = Options::parse_flags(&args).unwrap();
       assert_eq!(
-        options.validate_precision("W4A16").is_ok(),
+        options.validate_variant("W4A16", 512).is_ok(),
         removed.is_empty()
       );
       assert_eq!(
-        options.validate_precision("W8A16").is_ok(),
+        options.validate_variant("W8A16", 512).is_ok(),
         removed == "--experimental-w4-pairs"
       );
     }
@@ -644,11 +744,11 @@ mod tests {
       let (options, _) = Options::parse_flags(&args).unwrap();
       for precision in ["W4A16", "W6A16"] {
         assert_eq!(
-          options.validate_precision(precision).is_ok(),
+          options.validate_variant(precision, 512).is_ok(),
           extra.is_empty()
         );
       }
-      assert!(options.validate_precision("W8A16").is_err());
+      assert!(options.validate_variant("W8A16", 512).is_err());
     }
   }
 
@@ -680,8 +780,8 @@ mod tests {
       assert_eq!(parsed.is_ok(), valid);
       if let Ok((options, _)) = parsed {
         assert!(options.paired_rows && options.adjacent_rows);
-        assert!(options.validate_precision("W8A16").is_ok());
-        assert!(options.validate_precision("W4A16").is_err());
+        assert!(options.validate_variant("W8A16", 512).is_ok());
+        assert!(options.validate_variant("W4A16", 512).is_err());
       }
     }
   }
@@ -718,8 +818,8 @@ mod tests {
       assert_eq!(parsed.is_ok(), valid);
       if let Ok((options, _)) = parsed {
         assert!(options.adjacent_rows);
-        assert!(options.validate_precision("W8A16").is_ok());
-        assert!(options.validate_precision("W4A16").is_err());
+        assert!(options.validate_variant("W8A16", 512).is_ok());
+        assert!(options.validate_variant("W4A16", 512).is_err());
       }
     }
   }
@@ -743,8 +843,8 @@ mod tests {
       let parsed = Options::parse_flags(&args);
       assert_eq!(parsed.is_ok(), valid);
       if let Ok((options, _)) = parsed {
-        assert!(options.validate_precision("W8A16").is_ok());
-        assert!(options.validate_precision("W4A16").is_err());
+        assert!(options.validate_variant("W8A16", 512).is_ok());
+        assert!(options.validate_variant("W4A16", 512).is_err());
       }
     }
   }
@@ -774,8 +874,8 @@ mod tests {
         let parsed = Options::parse_flags(&args);
         assert_eq!(parsed.is_ok(), valid);
         if let Ok((options, _)) = parsed {
-          assert!(options.validate_precision("W4A16").is_err());
-          assert!(options.validate_precision("W8A16").is_ok());
+          assert!(options.validate_variant("W4A16", 512).is_err());
+          assert!(options.validate_variant("W8A16", 512).is_ok());
         }
       }
     }
@@ -801,8 +901,8 @@ mod tests {
       assert_eq!(parsed.is_ok(), valid);
       if let Ok((options, _)) = parsed {
         assert!(options.device_ple_history);
-        assert!(options.validate_precision("W8A16").is_ok());
-        assert!(options.validate_precision("W4A16").is_err());
+        assert!(options.validate_variant("W8A16", 512).is_ok());
+        assert!(options.validate_variant("W4A16", 512).is_err());
       }
     }
   }
@@ -826,8 +926,8 @@ mod tests {
       let parsed = Options::parse_flags(&args);
       assert_eq!(parsed.is_ok(), valid);
       if let Ok((options, _)) = parsed {
-        assert!(options.validate_precision("W8A16").is_ok());
-        assert!(options.validate_precision("W4A16").is_err());
+        assert!(options.validate_variant("W8A16", 512).is_ok());
+        assert!(options.validate_variant("W4A16", 512).is_err());
       }
     }
   }
@@ -850,9 +950,9 @@ mod tests {
         .map(OsString::from)
         .collect();
       let (options, _) = Options::parse_flags(&args).unwrap();
-      assert_eq!(options.validate_precision("W4A16").is_ok(), valid);
-      assert_eq!(options.validate_precision("W6A16").is_ok(), valid);
-      assert!(options.validate_precision("W8A16").is_ok());
+      assert_eq!(options.validate_variant("W4A16", 512).is_ok(), valid);
+      assert_eq!(options.validate_variant("W6A16", 512).is_ok(), valid);
+      assert!(options.validate_variant("W8A16", 512).is_ok());
     }
   }
 

@@ -3,7 +3,8 @@ use std::ffi::OsString;
 
 pub const USAGE: &str = concat!(
   "Usage: specferry_rk1828_qwen_session [--c2048] DEVICE MODEL ",
-  "WEIGHT EMBEDDING (PROMPT_IDS MAX_NEW [REQUEST_INDEX] | --inspect-config)"
+  "WEIGHT EMBEDDING (PROMPT_IDS MAX_NEW [REQUEST_INDEX | --requests ",
+  "[--request-caps N,N,...]] | --inspect-config)"
 );
 
 pub(super) fn model(embedding: PathBuf, width: u32, capacity: usize) -> Model {
@@ -37,6 +38,22 @@ pub fn run(args: &[OsString]) -> Result<()> {
     };
   };
   let mut requests = spec.requests(ids)?;
+  if let [flag, extra @ ..] = index {
+    if flag == "--requests" {
+      let (rest, options) = RequestOptions::split(extra)?;
+      if !rest.is_empty() {
+        return Err(USAGE.into());
+      }
+      return spec.run(
+        &[package],
+        &mut requests,
+        positive(limit)?,
+        options,
+        1,
+        None,
+      );
+    }
+  }
   let n = match index {
     [] if requests.len() == 1 => 1,
     [i] => positive(i)?,
@@ -47,6 +64,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     &[package],
     std::slice::from_mut(request),
     positive(limit)?,
+    RequestOptions::default(),
     n,
     None,
   )

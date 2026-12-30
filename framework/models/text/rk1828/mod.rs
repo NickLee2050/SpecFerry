@@ -1,12 +1,13 @@
-//! One-token graph adapters for Qwen3.5-9B and Gemma4 text decoders.
+//! One-token graph adapters for Qwen3.5 and Gemma4 text decoders.
 //! The caller owns placement and the supervised graph lifetime.
 
+mod delta_transfer;
 mod model;
 pub mod profile;
 pub mod routing;
 pub mod rows;
 pub use model::gemma;
-pub use model::{prefill, resident};
+pub use model::{prefill, qwen, resident};
 pub use model::{QwenPipeline, Schedule, TextDecoder, TextModel};
 // Existing users can migrate without changing their deployment command.
 pub use model::TextDecoder as DenseModel;
@@ -15,13 +16,47 @@ use crate::fp16::{from_float, to_float};
 use crate::graph::{Graph, TensorLayout};
 use crate::qwen4_delta::{DeltaM1, DeltaTeam};
 use crate::runtime::kv::AttentionCache;
+use crate::runtime::tensor::write_words;
 use crate::runtime::Result;
+use std::path::Path;
 
 const LANES: usize = 16;
 const QWEN_WIDTH: usize = 4096;
+const QWEN_PROJECTION: usize = 12352;
+const SMALL_WIDTH: usize = 1024;
 const GEMMA_WIDTH: usize = 2560;
 const UNIFIED_WIDTH: usize = 3840;
 const MOE_WIDTH: usize = 2816;
+
+/// Transfer order for complete Qwen3.5-9B M64 blocks. Partial blocks and
+/// other widths always use the ordinary path, including optional tail reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeltaTransfer {
+  #[default]
+  Whole,
+  Serial,
+  Overlap,
+}
+
+impl DeltaTransfer {
+  fn split(self, width: usize, count: usize, valid: usize) -> bool {
+    self != Self::Whole && width == QWEN_WIDTH && count == 64 && valid == 64
+  }
+}
+
+thread_local! {
+  // Sum per-owner file I/O on audited calls only. Concurrent owners may overlap.
+  static SNAPSHOT_WRITES: std::cell::Cell<std::time::Duration> =
+    const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+fn write_audit(path: &Path, words: &[u16]) -> Result<()> {
+  let start = std::time::Instant::now();
+  write_words(path, words, u16::to_le_bytes)?;
+  SNAPSHOT_WRITES.with(|total| total.set(total.get() + start.elapsed()));
+  Ok(())
+}
+
 const PLE_WIDTH: usize = 256;
 const GEMMA_LAYERS: usize = 42;
 
@@ -77,28 +112,235 @@ fn qwen_delta_with_team(
   hidden: &[u16],
   team: Option<&DeltaTeam>,
 ) -> Result<Vec<u16>> {
-  if hidden.len() != QWEN_WIDTH {
-    return Err("Unexpected Qwen3.5-9B hidden width".into());
+  if !matches!(hidden.len(), QWEN_WIDTH | SMALL_WIDTH) {
+    return Err("Unexpected Qwen3.5 hidden width".into());
   }
-  row(projection, "hidden", hidden)?;
-  projection.run()?;
-  let features = read(
+  qwen_delta_rows(projection, output, state, hidden, (1, 1), team, None)
+}
+
+/// Both linear maps accept padded rows. Only valid rows may update the
+/// convolution taps and the recurrent state, in their original token order.
+fn qwen_delta_rows(
+  projection: &Graph,
+  output: &Graph,
+  state: &mut DeltaM1,
+  hidden: &[u16],
+  (count, valid): (usize, usize),
+  team: Option<&DeltaTeam>,
+  audit: Option<(&Path, usize)>,
+) -> Result<Vec<u16>> {
+  let block = project_delta(
     projection,
-    "projection",
-    TensorLayout::Undefined,
-    &[1, 1, 12352],
+    hidden,
+    count,
+    valid,
+    DeltaInput::Separate,
+    false,
+    DeltaTransfer::Whole,
   )?;
-  let projected: Vec<_> = features.into_iter().map(to_float).collect();
-  let mut mixed = vec![0.; QWEN_WIDTH];
-  match team {
-    Some(team) => team.advance(state, &projected, &mut mixed)?,
-    None => state.advance(&projected, &mut mixed)?,
+  finish_delta_rows(block, output, state, hidden, team, audit)
+}
+
+fn finish_delta_rows(
+  block: DeltaBlock<'_>,
+  output: &Graph,
+  state: &mut DeltaM1,
+  hidden: &[u16],
+  team: Option<&DeltaTeam>,
+  audit: Option<(&Path, usize)>,
+) -> Result<Vec<u16>> {
+  let valid = block.valid;
+  let count = block.features.len() / block.features_per_row;
+  let mut block = block;
+  let mixed = match block.split {
+    None => block.advance(state, team)?,
+    Some((projection, mode)) => delta_transfer::advance(
+      projection,
+      output,
+      mode,
+      state,
+      team.ok_or("Missing shared DeltaNet workers")?,
+      &mut block.features,
+    )?,
+  };
+  if let Some((dir, position)) = audit {
+    // Capture both sides of the recurrence, excluding padded rows.
+    for (label, data) in [("projection", &block.features), ("mixed", &mixed)] {
+      write_audit(
+        &dir.join(format!("l0-{label}-p{position}.f16")),
+        &data[..valid * (data.len() / count)],
+      )?;
+    }
   }
-  let mixed: Vec<_> = mixed.into_iter().map(from_float).collect();
-  row(output, "mixed", &mixed)?;
-  row(output, "hidden", hidden)?;
-  output.run()?;
-  result(output, QWEN_WIDTH)
+  if block.split.is_none() {
+    rows::write_rows(output, "mixed", count, &mixed)?;
+  }
+  output_delta(output, hidden, count, valid, block.input, block.trim_rows)
+}
+
+/// A shared residual stays in its own output graph's input allocation. A
+/// previous result can feed both consumers only while that producer is idle.
+#[derive(Clone, Copy)]
+enum DeltaInput<'a> {
+  Separate,
+  Shared(&'a Graph),
+  Previous(&'a Graph),
+}
+
+struct DeltaBlock<'a> {
+  input: DeltaInput<'a>,
+  split: Option<(&'a Graph, DeltaTransfer)>,
+  features: Vec<u16>,
+  features_per_row: usize,
+  values_per_row: usize,
+  valid: usize,
+  trim_rows: bool,
+}
+
+fn project_delta<'a>(
+  projection: &'a Graph,
+  hidden: &[u16],
+  count: usize,
+  valid: usize,
+  input: DeltaInput<'a>,
+  trim_rows: bool,
+  transfer: DeltaTransfer,
+) -> Result<DeltaBlock<'a>> {
+  if !matches!(count, 1 | 8 | 16 | 32 | 64 | 128) || !(1..=count).contains(&valid) {
+    return Err("Unexpected Qwen3.5 projection rows".into());
+  }
+  let width = hidden.len() / count;
+  let (features_per_row, values_per_row) = match width {
+    QWEN_WIDTH => (QWEN_PROJECTION, QWEN_WIDTH),
+    SMALL_WIDTH => (8224, 2048),
+    _ => return Err("Unexpected Qwen3.5 projection width".into()),
+  };
+  if hidden.len() != count * width {
+    return Err("Incomplete Qwen3.5 projection input".into());
+  }
+  let shape = &[1, count as u32, width as u32];
+  crate::timing::projection_graph(|| -> Result<()> {
+    match input {
+      DeltaInput::Separate => {
+        rows::write_rows(projection, "hidden", count, hidden)?;
+        projection.run()?;
+      }
+      DeltaInput::Shared(output) => {
+        if hidden.iter().any(|v| v & 0x7c00 == 0x7c00) {
+          return Err("Non-finite shared DeltaNet input".into());
+        }
+        let src = output.bind_fp16_tensor("hidden", false, TensorLayout::Undefined, shape)?;
+        let dst = projection.bind_fp16_tensor("hidden", false, TensorLayout::Undefined, shape)?;
+        projection.run_with_shared_tensor(&src, &dst, hidden)?;
+      }
+      DeltaInput::Previous(source) => {
+        let src = source.bind_fp16_tensor("result", true, TensorLayout::Undefined, shape)?;
+        let dst = projection.bind_fp16_tensor("hidden", false, TensorLayout::Undefined, shape)?;
+        projection.run_with_tensor(&src, &dst)?;
+      }
+    }
+    Ok(())
+  })?;
+  let split = transfer
+    .split(width, count, valid)
+    .then_some((projection, transfer));
+  let features = if split.is_some() {
+    // The owner will read the first half immediately before dispatch and
+    // the second half while processing the first. Keep both for auditing.
+    vec![0; count * features_per_row]
+  } else {
+    rows::read_rows(
+      projection,
+      "projection",
+      count,
+      features_per_row,
+      valid,
+      trim_rows,
+    )?
+  };
+  Ok(DeltaBlock {
+    input,
+    split,
+    features,
+    features_per_row,
+    values_per_row,
+    valid,
+    trim_rows,
+  })
+}
+
+impl DeltaBlock<'_> {
+  fn advance(&self, state: &mut DeltaM1, team: Option<&DeltaTeam>) -> Result<Vec<u16>> {
+    let _conversion_and_state = crate::timing::Activity::Delta.start();
+    let Self {
+      ref features,
+      features_per_row,
+      values_per_row,
+      valid,
+      ..
+    } = *self;
+    let count = features.len() / features_per_row;
+    let mut mixed = vec![0; count * values_per_row];
+    if let Some(workers) = team.filter(|t| t.block_prefill && valid > 1) {
+      workers.advance_rows(
+        state,
+        &features[..valid * features_per_row],
+        &mut mixed[..valid * values_per_row],
+      )?;
+      return Ok(mixed);
+    }
+    let mut projected = vec![0.; features_per_row];
+    let mut values = vec![0.; values_per_row];
+    for (src, dst) in features
+      .chunks_exact(features_per_row)
+      .zip(mixed.chunks_exact_mut(values_per_row))
+      .take(valid)
+    {
+      for (x, &y) in projected.iter_mut().zip(src) {
+        *x = to_float(y);
+      }
+      match team {
+        Some(team) => team.advance(state, &projected, &mut values)?,
+        None => state.advance(&projected, &mut values)?,
+      }
+      for (x, &y) in dst.iter_mut().zip(&values) {
+        *x = from_float(y);
+      }
+    }
+    Ok(mixed)
+  }
+}
+
+fn output_delta(
+  output: &Graph,
+  hidden: &[u16],
+  count: usize,
+  valid: usize,
+  input: DeltaInput<'_>,
+  trim_rows: bool,
+) -> Result<Vec<u16>> {
+  let width = hidden.len() / count;
+  match input {
+    DeltaInput::Separate => {
+      rows::write_rows(output, "hidden", count, hidden)?;
+      output.run()?;
+    }
+    DeltaInput::Shared(owner) => {
+      if !std::ptr::eq(owner, output) {
+        return Err("Shared DeltaNet input changed owners".into());
+      }
+      output.run()?;
+    }
+    DeltaInput::Previous(source) => {
+      let shape = &[1, count as u32, width as u32];
+      let src = source.bind_fp16_tensor("result", true, TensorLayout::Undefined, shape)?;
+      let dst = output.bind_fp16_tensor("hidden", false, TensorLayout::Undefined, shape)?;
+      output.run_with_tensor(&src, &dst)?;
+    }
+  }
+  let mut result = rows::read_rows(output, "result", count, width, valid, trim_rows)?;
+  result[valid * width..].fill(0);
+  Ok(result)
 }
 
 /// Scaled main embedding and unscaled per-layer table row for the current token.
@@ -117,6 +359,7 @@ pub fn gemma_inputs(graph: &Graph, hidden: &[u16], table: &[u16]) -> Result<Vec<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attention {
   Qwen,
+  QwenSmall,
   GemmaLocal,
   GemmaGlobal,
   MoeLocal,
@@ -139,7 +382,7 @@ impl Attention {
   fn dimensions(self) -> (usize, usize) {
     match self {
       Self::Qwen => (4, 256),
-      Self::GemmaLocal => (2, 256),
+      Self::QwenSmall | Self::GemmaLocal => (2, 256),
       Self::GemmaGlobal | Self::MoeGlobal => (2, 512),
       Self::MoeLocal | Self::UnifiedLocal => (8, 256),
       Self::UnifiedGlobal => (1, 512),
@@ -193,6 +436,7 @@ impl History {
   pub fn new(kind: Attention, owner: usize, capacity: usize) -> Result<Self> {
     let valid = match kind {
       Attention::Qwen => owner < 32 && owner % 4 == 3,
+      Attention::QwenSmall => owner < 24 && owner % 4 == 3,
       Attention::MoeLocal | Attention::MoeGlobal => Attention::moe(owner)? == kind,
       Attention::UnifiedLocal | Attention::UnifiedGlobal => Attention::unified(owner)? == kind,
       _ => Attention::gemma(owner)? == (kind, owner),
@@ -213,12 +457,32 @@ impl History {
     self.cache.reset();
   }
 
+  /// Return committed keys, then values, with no blocked-layout padding.
+  pub fn snapshot_kv(&self, expected: usize) -> Result<Vec<u16>> {
+    if self.cache.occupied() != expected {
+      return Err("KV length differs from committed rows".into());
+    }
+    let (k, v, _) = self.cache.inputs()?;
+    let (heads, width) = self.kind.dimensions();
+    let mut kv = Vec::with_capacity(2 * expected * width * heads);
+    for words in [k, v] {
+      for stripe in words[..expected * width * LANES].chunks_exact(LANES) {
+        if stripe[..heads].iter().any(|word| word & 0x7c00 == 0x7c00) {
+          return Err("Non-finite Qwen KV state".into());
+        }
+        kv.extend_from_slice(&stripe[..heads]);
+      }
+    }
+    Ok(kv)
+  }
+
   fn shared(&self, layer: usize, position: usize) -> Result<bool> {
     let shared = layer != self.owner;
     if position >= self.capacity
       || self.cache.occupied() != position + usize::from(shared)
       || (shared
-        && (self.kind == Attention::Qwen || Attention::gemma(layer)? != (self.kind, self.owner)))
+        && (matches!(self.kind, Attention::Qwen | Attention::QwenSmall)
+          || Attention::gemma(layer)? != (self.kind, self.owner)))
     {
       return Err("Missing, stale or incompatible attention history".into());
     }
@@ -287,6 +551,7 @@ impl History {
     row(graph, "sin", token.sin)?;
     let hidden_width = match (self.kind, token.ple) {
       (Attention::Qwen, None) => QWEN_WIDTH,
+      (Attention::QwenSmall, None) => SMALL_WIDTH,
       (Attention::MoeLocal | Attention::MoeGlobal, None) => MOE_WIDTH,
       (Attention::UnifiedLocal | Attention::UnifiedGlobal, None) => UNIFIED_WIDTH,
       (Attention::GemmaGlobal | Attention::GemmaLocal, Some(ple)) => {

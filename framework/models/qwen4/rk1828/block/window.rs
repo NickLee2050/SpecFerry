@@ -322,7 +322,7 @@ pub(super) fn replay(
     let ([layer4, layer5], attention7) = match first {
       [pre4, middle, post5] => (
         DeltaLayer::joined_pair(pre4, middle, post5, [&weights[0], &weights[1]])?,
-        AttentionLayer::with_current_row(pre7, core7, post7)?,
+        AttentionLayer::with_current_row(pre7, core7, post7, CAPACITY)?,
       ),
       [pre4, post4, pre5, post5] => {
         let mut layer4 = DeltaLayer::new(pre4, post4, &weights[0])?.with_device_rows(true);

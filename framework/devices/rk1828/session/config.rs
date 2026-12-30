@@ -21,6 +21,7 @@ pub(super) fn inspect(stage: &Stage, index: usize, spec: &Model) -> Result<()> {
     "stage={index} cores={cores} width={} context={} shapes={} attention_configs={count}",
     llm.embedding_dim, llm.max_ctx_len, shapes.n_shapes
   );
+  println!("vocabulary={}", llm.vocab_size);
   // Older packages can expose a single LLM-level cache policy only.
   println!(
     "global dtype={} store={} group={} residual={} host_rope={}",

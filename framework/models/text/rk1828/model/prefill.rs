@@ -45,13 +45,53 @@ pub(super) fn bundle_row_for(
   j: usize,
   rows: usize,
 ) {
-  let (features, mask) = row.split_at_mut(row.len() - C);
-  features[..H].copy_from_slice(hidden);
-  features[H..H + cos.len()].copy_from_slice(cos);
-  features[H + cos.len()..].copy_from_slice(sin);
+  let mask = bundle_features(row, hidden, cos, sin);
   mask.fill(from_float(-10000.));
   mask[..pos].fill(0);
   mask[C - rows..=C - rows + j].fill(0);
+}
+
+pub(super) fn bundle_features<'a>(
+  row: &'a mut [u16],
+  hidden: &[u16],
+  cos: &[u16],
+  sin: &[u16],
+) -> &'a mut [u16] {
+  let (features, mask) = row.split_at_mut(H + cos.len() + sin.len());
+  features[..H].copy_from_slice(hidden);
+  features[H..H + cos.len()].copy_from_slice(cos);
+  features[H + cos.len()..].copy_from_slice(sin);
+  mask
+}
+
+/// Only diagnostic replays write these files. Each block uses the same input positions
+/// in both implementations, independently of the attention history layout.
+pub(super) struct BlockTrace<'a> {
+  pub directory: &'a Path,
+  pub layer: usize,
+}
+
+impl BlockTrace<'_> {
+  pub fn save(
+    &self,
+    position: usize,
+    pair: &RoutedLayer<'_>,
+    kv: &[u16],
+    hidden: &[u16],
+  ) -> Result<()> {
+    for (name, words) in [
+      ("kv", kv),
+      ("scores", pair.scores.as_slice()),
+      ("routes", pair.weights.as_slice()),
+      ("hidden", hidden),
+    ] {
+      let path = self
+        .directory
+        .join(format!("l{}-p{position}-{name}.f16", self.layer));
+      write_words(&path, words, u16::to_le_bytes)?;
+    }
+    Ok(())
+  }
 }
 
 fn save_chunk(bank: &mut History, data: &[u16]) -> Result<()> {
@@ -100,6 +140,7 @@ impl Layer {
     rope: &Rotary,
     stats: &mut [Duration; 8],
     mut saved: Option<&mut History>,
+    trace: Option<BlockTrace<'_>>,
   ) -> Result<()> {
     let dim = rope.width;
     let heads = if dim == 256 { 8 } else { 2 };
@@ -151,11 +192,14 @@ impl Layer {
         return Err("Nonfinite hidden state".into());
       }
       stats[6] += read.elapsed();
-      if k + 1 < blocks || saved.is_some() {
+      if k + 1 < blocks || saved.is_some() || trace.is_some() {
         let start = Instant::now();
         update.read(&mut kv)?;
         if kv.iter().any(|v| v & 0x7c00 == 0x7c00) {
           return Err("Nonfinite KV".into());
+        }
+        if let Some(ref capture) = trace {
+          capture.save(k * M, &pair, &kv, x)?;
         }
         if let Some(h) = saved.as_deref_mut() {
           save_chunk(h, &kv)?;
@@ -214,7 +258,13 @@ pub fn generate(
       for (i, layer) in wide.iter().enumerate() {
         let rope = if i % 6 == 5 { &global } else { &local };
         let mut bank = History::new(super::Attention::moe(i)?, i, C)?;
-        layer.forward(&mut hidden, rope, &mut [Duration::ZERO; 8], Some(&mut bank))?;
+        layer.forward(
+          &mut hidden,
+          rope,
+          &mut [Duration::ZERO; 8],
+          Some(&mut bank),
+          None,
+        )?;
         if bank.cache.occupied() != ids.len() {
           return Err("Incomplete KV handoff".into());
         }
@@ -282,7 +332,19 @@ pub fn generate(
   Ok(result)
 }
 
-pub fn run(root: &Path, base: &Path, prompts: Vec<Vec<u32>>, out: &Path) -> Result<()> {
+pub fn run(
+  root: &Path,
+  base: &Path,
+  prompts: Vec<Vec<u32>>,
+  out: &Path,
+  trace: Option<&Path>,
+) -> Result<()> {
+  if let Some(dir) = trace {
+    if prompts.len() != 1 {
+      return Err("Tracing needs one prompt".into());
+    }
+    fs::create_dir(dir)?;
+  }
   if prompts.is_empty()
     || prompts.len() > 12
     || prompts.iter().any(|p| {
@@ -320,7 +382,16 @@ pub fn run(root: &Path, base: &Path, prompts: Vec<Vec<u32>>, out: &Path) -> Resu
     for (i, layer) in layers.iter().enumerate() {
       let rope = if i % 6 == 5 { &global } else { &local };
       layer
-        .forward(&mut hidden, rope, &mut stats, None)
+        .forward(
+          &mut hidden,
+          rope,
+          &mut stats,
+          None,
+          trace.map(|directory| BlockTrace {
+            directory,
+            layer: i,
+          }),
+        )
         .map_err(|e| format!("Layer {i}: {e}"))?;
     }
     let seconds = start.elapsed().as_secs_f64();

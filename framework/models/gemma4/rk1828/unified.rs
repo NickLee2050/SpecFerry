@@ -147,7 +147,35 @@ impl Placement {
     })
   }
 
-  fn open(&self, root: &Path) -> Result<Graphs> {
+  fn host_requirement(&self, measured_mib: Option<u64>) -> Result<u64> {
+    // For the same paired deployment, a previous supervised maximum is
+    // usable with two extra file buffers for peaks between observations.
+    // Graphs load serially from paths. Keep the full weight size as a floor.
+    if let Some(peak) = measured_mib {
+      if !self.shape_pair || peak == 0 {
+        return Err("A measured host peak requires the matching shape pair".into());
+      }
+      let largest = self
+        .graphs
+        .values()
+        .map(|g| g.2)
+        .max()
+        .ok_or("Empty plan")?;
+      let required = peak
+        .checked_add(3072)
+        .and_then(|n| n.checked_mul(MIB))
+        .and_then(|n| n.checked_add(2 * largest))
+        .ok_or("Host peak overflow")?;
+      return Ok(self.weight_bytes.max(required));
+    }
+    Ok(if self.resident {
+      (12 * 1024 * MIB).max(self.weight_bytes)
+    } else {
+      self.weight_bytes + 3072 * MIB
+    })
+  }
+
+  fn open(&self, root: &Path, measured_mib: Option<u64>) -> Result<Graphs> {
     let mem = fs::read_to_string("/proc/meminfo")?;
     let available: u64 = mem
       .lines()
@@ -155,13 +183,7 @@ impl Placement {
       .and_then(|s| s.split_whitespace().next())
       .ok_or("Missing available memory")?
       .parse()?;
-    // Sequential file loads release their temporary weight buffers. The
-    // supervised resident profiles check host peaks independently of DDR.
-    let required = if self.resident {
-      (12 * 1024 * MIB).max(self.weight_bytes)
-    } else {
-      self.weight_bytes + 3072 * MIB
-    };
+    let required = self.host_requirement(measured_mib)?;
     if available * 1024 <= required {
       return Err("Insufficient host memory for Gemma weights and staging".into());
     }
@@ -206,6 +228,13 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     [marker, id, dir, rest @ ..] if marker == "--audit" => (Some((id, dir)), rest),
     _ => (None, extra),
   };
+  let (measured_mib, rest) = match rest {
+    [marker, mib, rest @ ..] if marker == "--measured-host-mib" => (
+      Some(mib.to_str().ok_or("Expected host peak in MiB")?.parse()?),
+      rest,
+    ),
+    _ => (None, rest),
+  };
   let options = Options::parse(rest)?;
   let root = Path::new(&args[1]);
   let plan = Placement::parse(&fs::read_to_string(root.join("placement.tsv"))?)?;
@@ -236,7 +265,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     None
   };
   let start = Instant::now();
-  let graphs = plan.open(root)?;
+  let graphs = plan.open(root, measured_mib)?;
   let mut model = Gemma::unified(
     root,
     plan.capacity,
@@ -358,6 +387,11 @@ mod tests {
     assert_eq!(plan.precision, "W6A16");
     assert_eq!(plan.graphs.len(), 52);
     assert!(plan.shape_pair);
+    assert_eq!(plan.host_requirement(None).unwrap(), 12 * 1024 * MIB);
+    let bound = plan.host_requirement(Some(3072)).unwrap();
+    assert!(bound > 6144 * MIB && bound >= plan.weight_bytes);
+    assert!(plan.host_requirement(Some(0)).is_err());
+    assert!(plan.host_requirement(Some(u64::MAX)).is_err());
     let w8 = Placement::parse(&text.replace("w6a16", "w8a16")).unwrap();
     assert_eq!(w8.precision, "W8A16");
     for invalid in [
@@ -384,6 +418,7 @@ mod tests {
       text.push_str(&format!("wide/{entry}"));
     }
     let full = Placement::parse(&text).unwrap();
+    assert!(full.host_requirement(Some(3072)).is_err());
     assert_eq!(full.head_count, 8);
     assert_eq!(full.graphs.len(), 104);
     for invalid in [

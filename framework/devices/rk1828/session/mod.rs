@@ -14,7 +14,7 @@ pub mod qwen_segmented;
 use crate::runtime::{package::requests, Result};
 use callbacks::{Embedding, Observation};
 use engine::Stage;
-use specferry_inference::metrics::decode_rate;
+use specferry_inference::requests::RequestOptions;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
@@ -122,14 +122,16 @@ impl Model {
     &self,
     packages: &[Package],
     prompts: &mut [Vec<u32>],
-    limit: usize,
+    maximum: usize,
+    options: RequestOptions,
     index: usize,
     host: Option<(Option<&OsStr>, Instant)>,
   ) -> Result<()> {
     let segmented = packages.len() > 1;
     let gemma = self.bos.is_some();
     self.validate_packages(packages)?;
-    for prompt in prompts.iter() {
+    let limits = options.plan(prompts, true, maximum)?;
+    for (_, prompt, limit) in limits.scheduled(prompts, maximum) {
       if limit > self.capacity - prompt.len()
         || self
           .bos
@@ -163,6 +165,9 @@ impl Model {
     let setup = start.elapsed().as_secs_f64();
     let mut records = String::new();
     for (i, prompt) in prompts.iter_mut().enumerate() {
+      let Some(limit) = limits.limit(i, maximum) else {
+        continue;
+      };
       let tail = stages.last().unwrap();
       tail.prepare(limit);
       let reset = if i > 0 {
@@ -200,42 +205,24 @@ impl Model {
           (result.last - start).as_secs_f64()
         )?;
       }
-      let first = (result.first - start).as_secs_f64();
-      let count = result.ids.len();
-      if count == 0 || first <= 0. || wall < first || (count > 1 && wall == first) {
-        return Err("Invalid completed generation".into());
-      }
+      let (_, timing, reason) = result.completion(start, wall, self.stops, limit)?;
       writeln!(
         record,
         "\nrequest={} input_tokens={}",
         index + i,
         prompt.len()
       )?;
-      writeln!(
-        record,
-        "repeat=1 output_tokens={count} ttft_s={first:.9} wall_s={wall:.9} output_tok_s={:.9}",
-        count as f64 / wall
-      )?;
-      if let Some(rate) = decode_rate(count, first, wall) {
-        writeln!(record, "post_first_tok_s={:.9}", rate)?;
-      }
+      record.push_str(&timing);
       write!(record, "reset_s={reset:.9}\nids")?;
       for id in &result.ids {
         write!(record, " {id}")?;
       }
-      let reason = if self.stops.contains(result.ids.last().unwrap()) {
-        "eos"
-      } else if count == limit {
-        "max_new_tokens"
-      } else {
-        "unreported"
-      };
       writeln!(record, "\nstop_reason={reason}")?;
       if let Some(output) = &mut file {
         if i == 0 {
           writeln!(
             output,
-            "host_setup_s={} session_setup_s={setup} max_new_tokens={limit}",
+            "host_setup_s={} session_setup_s={setup} max_new_tokens={maximum}",
             host_setup
           )?;
         }
@@ -260,9 +247,7 @@ impl Model {
     if gemma {
       print!("host_setup_s={host_setup} ");
     }
-    if gemma || segmented {
-      println!("session_setup_s={setup}");
-    }
+    println!("session_setup_s={setup}");
     print!("{records}");
     Ok(())
   }

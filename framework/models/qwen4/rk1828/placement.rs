@@ -44,6 +44,21 @@ const PAIRED: [u32; LAYERS] = [
   3, 3, 6, 6, 1, 1, 4, 4, 7, 7, // card 3
 ];
 
+// C2048 attention can exhaust a core shared with a decoder and a head shard.
+// The final card gives each attention layer a separate core and splits L32/L33.
+const LONG_W6: [u32; LAYERS] = [
+  2, 1, 0, 0, 3, 3, 7, 7, 4, 4, // card 0
+  4, 4, 2, 2, 5, 5, 0, 0, 3, 3, // card 1
+  6, 6, 4, 4, 7, 7, 2, 2, 5, 5, // card 2
+  3, 1, 3, 6, 6, 7, 4, 4, 5, 2, // card 3
+];
+const LONG_W8: [u32; LAYERS] = [
+  2, 1, 0, 3, 5, 5, 6, 7, 4, 4, // card 0
+  4, 7, 2, 2, 5, 6, 0, 0, 3, 1, // card 1
+  6, 6, 4, 1, 7, 7, 2, 3, 5, 5, // card 2
+  3, 1, 3, 6, 6, 7, 4, 4, 5, 2, // card 3
+];
+
 type CoreMap = &'static [u32; LAYERS];
 
 pub(super) fn core_map(workers: usize, groups: usize) -> Result<Option<CoreMap>> {
@@ -79,7 +94,7 @@ impl StagePlan {
 
   pub(super) fn output_capacity(&self, index: usize) -> usize {
     // The deployed W8 residual binds 256 KiB, even for a 16 KiB row.
-    // The bridge still checks the actual consumer capacity at each link.
+    // The graph still checks the actual consumer capacity at each link.
     if self.delta_pair && index == self.range.start {
       256 * 1024
     } else {
@@ -90,10 +105,27 @@ impl StagePlan {
 
 pub(super) fn paired_plan(package: &Package<'_>) -> Result<Vec<StagePlan>> {
   let mut stages = plan(package, 5, 5)?;
+  let cores = match (package.precision, package.policy.capacity()) {
+    ("W6A16", 2048) => &LONG_W6,
+    ("W8A16", 2048) => &LONG_W8,
+    _ => &PAIRED,
+  };
+  if cores != &PAIRED {
+    let final_card = stages
+      .last_chunk_mut::<5>()
+      .ok_or("Missing final card workers")?;
+    for (stage, range) in final_card
+      .iter_mut()
+      .zip([30..33, 33..35, 35..36, 36..38, 38..40])
+    {
+      stage.range = range;
+    }
+  }
   for stage in &mut stages {
-    stage.cores = Some(&PAIRED);
+    stage.cores = Some(cores);
     let first = stage.range.start;
-    stage.delta_pair = first != 0 && first % 4 == 0;
+    stage.delta_pair =
+      first != 0 && first % 4 == 0 && stage.range.len() == 2 && cores[first] == cores[first + 1];
   }
   Ok(stages)
 }
@@ -169,6 +201,38 @@ mod tests {
         }
         assert_eq!(used & mask, 0);
         used |= mask;
+      }
+    }
+  }
+
+  #[test]
+  fn long_context_workers_have_disjoint_cores_and_complete_layer_coverage() {
+    let original = super::super::package::tests::test_manifest();
+    for (bits, joins) in [(4, 9), (6, 8), (8, 8)] {
+      let manifest = original.replacen(
+        "specferry-qwen4-c128-v1\tW8A16",
+        &format!("specferry-qwen4-v2\tW{bits}A16\t2048"),
+        1,
+      );
+      let package = Package::parse(&manifest).unwrap();
+      let stages = paired_plan(&package).unwrap();
+      assert_eq!(stages.iter().filter(|p| p.delta_pair).count(), joins);
+      for (index, card) in stages.chunks_exact(5).enumerate() {
+        let mut used = 0;
+        let mut next = index * 10;
+        for stage in card {
+          assert_eq!(stage.range.start, next);
+          let map = stage.cores.unwrap();
+          let mut mask = 0;
+          for layer in stage.range.clone() {
+            assert!(map[layer] < CORES_PER_CARD as u32);
+            mask |= 1u32 << map[layer];
+          }
+          assert_eq!(mask & used, 0);
+          used |= mask;
+          next = stage.range.end;
+        }
+        assert_eq!(next, (index + 1) * 10);
       }
     }
   }

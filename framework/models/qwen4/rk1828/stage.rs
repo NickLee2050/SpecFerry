@@ -1,5 +1,6 @@
 //! Shared single-position execution for the serial control and each pipeline worker.
 use super::assets::RotaryTables;
+use super::conversation::Checkpoint;
 use super::diagnostics::Snapshot;
 use super::early::{EarlyProjection, Rows};
 use super::layers::Decoder;
@@ -111,6 +112,20 @@ pub(super) struct Stage<'a, 'weights, 'graph> {
 }
 
 impl Stage<'_, '_, '_> {
+  pub fn checkpoint(&self, boundary: &mut Checkpoint) -> Result<()> {
+    if let Some(front) = &self.front {
+      let ple = {
+        let _active = active_row(self.card)?;
+        front.ple.snapshot()?
+      };
+      boundary.front(front.encoder.previous_tokens()?, &ple)?;
+    }
+    for (index, layer) in (self.first..).zip(self.layers.iter()) {
+      boundary.layer(index, layer)?;
+    }
+    Ok(())
+  }
+
   pub fn commit_position(&mut self, position: usize) -> Result<()> {
     let _active = active_row(self.card)?;
     let row = self.snapshots.map(|root| Snapshot { root, position });

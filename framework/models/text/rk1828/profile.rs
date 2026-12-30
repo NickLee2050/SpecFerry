@@ -37,6 +37,7 @@ impl TextProfile {
     let (model, capacity) = name.rsplit_once("-c").ok_or("Missing text capacity")?;
     let model = match model {
       "qwen35-9b" => TextModel::Qwen35,
+      "qwen35-0.8b" => TextModel::Qwen35Small,
       "gemma4-e4b" => TextModel::Gemma4,
       "gemma4-12b" => TextModel::Gemma4Unified,
       "gemma4-14b-a4b" => TextModel::Gemma4Moe,

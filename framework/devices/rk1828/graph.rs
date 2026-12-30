@@ -1,6 +1,6 @@
-#[cfg_attr(feature = "native-sdk", path = "graph/native.rs")]
-#[cfg_attr(not(feature = "native-sdk"), path = "graph/legacy.rs")]
+#[path = "graph/native.rs"]
 mod backend;
+pub(crate) use backend::fixed::{FixedPort, FixedState, Scalar, TransferOrder};
 
 use crate::timing::Activity;
 use backend::{Binding, Handle};
@@ -14,13 +14,27 @@ pub enum TensorLayout {
   Undefined,
 }
 
+#[derive(Clone, Copy)]
+enum Layout {
+  Fixed(usize),
+  Dynamic(usize),
+}
+
 pub struct Graph {
   handle: Handle,
   port_counts: (u32, u32),
+  shape_count: usize,
   output_ready: Cell<bool>,
 }
 
 impl Graph {
+  /// Native SDK snapshot of free bytes on this card, indexed by physical core.
+  /// Check whole-card and host budgets separately. This is neither a reservation
+  /// nor a release check. Query only outside timed work on a supervised device.
+  pub fn free_bytes(&self) -> Result<[u64; 8], String> {
+    self.handle.free_bytes()
+  }
+
   pub fn open(
     device: &OsStr,
     directory: &Path,
@@ -47,7 +61,7 @@ impl Graph {
       inputs,
       outputs,
       first_core,
-      Some(output_capacity),
+      Layout::Fixed(output_capacity),
     )
   }
 
@@ -58,7 +72,25 @@ impl Graph {
     outputs: u32,
     first_core: u32,
   ) -> Result<Self, String> {
-    Self::open_layout(device, directory, inputs, outputs, first_core, None)
+    Self::open_multi(device, directory, inputs, outputs, first_core, 2)
+  }
+
+  pub fn open_multi(
+    device: &OsStr,
+    directory: &Path,
+    inputs: u32,
+    outputs: u32,
+    first_core: u32,
+    shape_count: usize,
+  ) -> Result<Self, String> {
+    Self::open_layout(
+      device,
+      directory,
+      inputs,
+      outputs,
+      first_core,
+      Layout::Dynamic(shape_count),
+    )
   }
 
   fn open_layout(
@@ -67,21 +99,33 @@ impl Graph {
     inputs: u32,
     outputs: u32,
     first_core: u32,
-    fixed_capacity: Option<usize>,
+    layout: Layout,
   ) -> Result<Self, String> {
-    let handle = Handle::open(
-      device,
-      directory,
-      inputs,
-      outputs,
-      first_core,
-      fixed_capacity,
-    )?;
+    let handle = Handle::open(device, directory, inputs, outputs, first_core, layout)?;
     Ok(Self {
       handle,
       port_counts: (inputs, outputs),
+      shape_count: match layout {
+        Layout::Fixed(_) => 1,
+        Layout::Dynamic(n) => n,
+      },
       output_ready: Cell::new(false),
     })
+  }
+
+  pub fn shape_count(&self) -> usize {
+    self.shape_count
+  }
+
+  /// Look up one unambiguous compiled shape, without switching the graph.
+  pub fn find_shape(
+    &self,
+    name: &str,
+    output: bool,
+    layout: TensorLayout,
+    shape: &[u32],
+  ) -> Result<u32, String> {
+    self.handle.find_shape(name, output, layout, shape)
   }
 
   /// Counts checked by the backend when opening this graph.
@@ -89,8 +133,16 @@ impl Graph {
     self.port_counts
   }
 
+  /// Change a dynamic shape between executions. Rebind all ports afterwards.
+  pub fn switch_shape(&mut self, id: u32) -> Result<(), String> {
+    self.select_shape(id)
+  }
+
   /// Called between synchronous executions, before binding any row ports.
   pub(crate) fn select_shape(&self, id: u32) -> Result<(), String> {
+    if self.handle.current_shape() == Some(id as usize) {
+      return Ok(());
+    }
     self.output_ready.set(false);
     self.handle.select_shape(id)
   }
@@ -158,7 +210,23 @@ impl Graph {
     self.execute([(owner, target)])
   }
 
-  pub(crate) fn run_with_tensor(
+  /// Upload an FP16 batch to the residual owner, then lend it to a synchronous
+  /// projection. This does not change the projection's permanent input binding.
+  pub(crate) fn run_with_shared_tensor(
+    &self,
+    owner: &Fp16Tensor<'_>,
+    target: &Fp16Tensor<'_>,
+    values: &[u16],
+  ) -> Result<(), String> {
+    if owner.0.output || target.0.output || !ptr::eq(self, target.0.graph) {
+      return Err("Expected two graph inputs for a shared tensor".into());
+    }
+    owner.write(values)?;
+    self.execute([(&owner.0, &target.0)])
+  }
+
+  /// Borrow one completed producer tensor for this synchronous call only.
+  pub fn run_with_tensor(
     &self,
     source: &Fp16Tensor<'_>,
     target: &Fp16Tensor<'_>,

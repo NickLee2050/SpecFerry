@@ -1,25 +1,6 @@
 use std::env;
 
 fn main() {
-  if env::var_os("CARGO_FEATURE_NATIVE_SDK").is_some() {
-    generate_sdk();
-  }
-  if cfg!(all(
-    feature = "native-sdk",
-    feature = "native-delta",
-    not(feature = "delta-reference-test")
-  )) {
-    return;
-  }
-  println!("cargo:rerun-if-env-changed=SPECFERRY_RK1828_BRIDGE_DIR");
-  let directory = env::var("SPECFERRY_RK1828_BRIDGE_DIR")
-    .expect("build the Rust runner through the RK1828 CMake target");
-  println!("cargo:rustc-link-search=native={directory}");
-  println!("cargo:rustc-link-lib=dylib=specferry_rk1828_bridge");
-  println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-}
-
-fn generate_sdk() {
   use std::{path::PathBuf, process::Command};
   for key in [
     "BINDGEN",
@@ -36,7 +17,11 @@ fn generate_sdk() {
     .arg(headers.join("rknn3_api.h"))
     .args([
       "--allowlist-function",
-      "rknn3_.*",
+      concat!(
+        "rknn3_(init|destroy|query|model_init|load_model_from_path|load_weight_chunk|",
+        "create_mem|destroy_mem|mem_sync(_range)?|set_shape|run|",
+        "session_(init|destroy|run|query_state|set_callback|clear_kvcache|set_kvcache_policy))"
+      ),
       "--allowlist-var",
       "(RKNN3|RKLLM|LLM).*",
       "--allowlist-type",

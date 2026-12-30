@@ -171,7 +171,8 @@ impl LayerGraphs {
       }
       Self::Attention { pre, core, post } if options.compact_kv.is_some() => {
         Ok(Decoder::Attention(
-          AttentionLayer::with_current_row(pre, core, post)?.with_device_rows(device_rows),
+          AttentionLayer::with_current_row(pre, core, post, capacity)?
+            .with_device_rows(device_rows),
         ))
       }
       Self::Attention { pre, core, post } => Ok(Decoder::Attention(
