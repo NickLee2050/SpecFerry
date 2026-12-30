@@ -32,7 +32,8 @@ pub(crate) fn check_sdk(root: &Path, env: &Environment, target: Target) -> Query
 fn probe(root: &Path, env: &Environment, target: Target, dir: &Path) -> Query<()> {
   let mut cmd = configure(env, target, dir, "Release");
   if target == Target::Rk1828 {
-    cmd.arg("-DSPECFERRY_CHECK_SDK=ON");
+    // Probe the real C ABI without requiring a Rust toolchain or generating bindings.
+    cmd.args(["-DSPECFERRY_CHECK_SDK=ON", "-DSPECFERRY_RK1828_SDK_ONLY=ON"]);
   }
   env.configure(&mut cmd);
   let output = cmd

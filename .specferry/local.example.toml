@@ -11,6 +11,7 @@
 # ruff = ".cache/specferry/toolchain/ruff"
 
 [rk1828]
+# compile_host = "fpga03"  # RK board after cross setup. Default without setup: local.
 # sdk_include = "/opt/rknn3/include"
 # sdk_lib = "/usr/lib/librknn3_api.so"
 # bindgen = "/usr/bin/bindgen"
@@ -29,14 +30,6 @@
 # openssl_include = "/opt/snapshot/usr/include"
 # openssl_crypto = "/opt/snapshot/usr/lib/libcrypto.so.1.1"
 
-# Only configure trusted supervisors after reading docs/specferry.md.
-[benchmark]
-# fixtures = ".specferry/parity/fixtures"
-# gemma-control = ".specferry/parity/adapter-cpp"
-# gemma-rk = ".specferry/parity/adapter-rust"
-# qwen-control = ".specferry/parity/adapter-cpp"
-# qwen-rk = ".specferry/parity/adapter-rust"
-
 # Optional workflow settings. See docs/cli/workflows.md before enabling a supervisor.
 # [scheduler]
 # compile_slots = 2
@@ -47,6 +40,11 @@
 # [supervisors]
 # qwen4-9b-a3b-w6 = ".specferry/adapters/qwen4-w6"
 # [export]
+# workspace = "/path/on/compiler/to/SpecFerry"
+# interpreter = "/path/on/compiler/to/python3"
+# dependencies = "/path/on/compiler/to/sdk-dependencies"
+# compiler_bin = "/path/on/compiler/to/gcc/bin"
+# qwen4_source = "/path/on/compiler/to/pinned/transformers/src"
 # libraries = "/path/on/compiler/to/libraries"
 # toolkit = "/path/on/compiler/to/toolkit"
 # verified_home = "/path/on/compiler/to/verified-worker-home"

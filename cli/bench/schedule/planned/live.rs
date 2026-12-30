@@ -103,7 +103,7 @@ impl Plan {
           skip(row, "prior-turn-unavailable");
           continue;
         }
-        match self.scripts[&slot.conversation].prompt(self.tokenizer.as_ref().unwrap(), &answers) {
+        match self.scripts[&slot.conversation].prompt(self.codec.as_deref().unwrap(), &answers) {
           Ok(tokens) => tokens,
           Err(e) => {
             skip(row, &format!("Cannot render prior answer: {e}"));

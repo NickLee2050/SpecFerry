@@ -123,7 +123,11 @@ fn reference_and_homepage() {
   use clap::Parser;
   let page = super::page(80);
   let narrow = super::page(46);
-  assert!(narrow.contains("Runs on hardware") && !narrow.contains("Browse commands"));
+  assert!(
+    narrow.contains("bench model")
+      && narrow.contains("--dry-run")
+      && !narrow.contains("Browse commands")
+  );
   assert!(page.lines().count() <= 24 && page.lines().all(|s| s.len() <= 80));
   for line in page.lines().filter(|s| s.starts_with("  specferry ")) {
     let command = line.trim().split("  ").next().unwrap();

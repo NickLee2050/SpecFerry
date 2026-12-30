@@ -223,7 +223,7 @@ fn layout_reports_loose_files_without_scanning_evidence() {
     .unwrap()
     .iter()
     .any(|r| r["path"] == "build/specferry"));
-  query(&tree.0, &["manage", "workspace", "--publish-cli"], 1);
+  query(&tree.0, &["manage", "workspace", "--publish-cli"], 2);
   assert_eq!(
     fs::read_link(entry).unwrap(),
     Path::new("intermediate/cargo/debug/specferry")
@@ -1093,10 +1093,10 @@ fn discover_offline_without_checkout() {
   };
   let page = invoke(&[]);
   assert!(page.contains("np101-ep") && page.contains("np101-soc"));
-  assert!(page.contains("rust-parity --dry-run") && page.contains("Run on hardware"));
+  assert!(page.contains("bench model") && page.contains("--dry-run"));
   assert!(!page.contains('\x1b'));
   assert!(invoke(&["help", "--compact"]).contains("omitted=0 "));
-  assert!(invoke(&["help", "--format", "man"]).contains(".SH \"specferry bench parity\""));
+  assert!(invoke(&["help", "--format", "man"]).contains(".SH \"specferry analyze parity\""));
   let profiles = invoke(&["help", "profiles", "--target", "rk1828", "--json"]);
   let report: Value = serde_json::from_str(&profiles).unwrap();
   assert!(report["rows"]

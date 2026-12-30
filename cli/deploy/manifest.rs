@@ -1,11 +1,11 @@
+use crate::common::sha256_file;
 use serde_json::Value;
 use specferry_inference::Result;
 use std::{
-  collections::BTreeSet,
+  collections::{BTreeMap, BTreeSet},
   fs::{self, File},
   io::Write,
   path::Path,
-  process::Command,
 };
 
 const SUMS: &str = "SHA256SUMS";
@@ -51,22 +51,79 @@ pub(crate) fn transfer_identity(dir: &Path) -> Result<String> {
 }
 
 fn digest(path: &Path) -> Result<String> {
-  let output = Command::new("sha256sum")
-    .stdin(File::open(path)?)
-    .output()?;
-  let text = std::str::from_utf8(&output.stdout)?;
-  let hex = text.split_whitespace().next().unwrap_or_default();
-  if !output.status.success() || hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-    return Err(format!("Could not hash {}", path.display()).into());
+  sha256_file(path).map_err(|e| format!("Could not hash {}: {e}", path.display()).into())
+}
+
+pub(super) type Checksums = BTreeMap<String, String>;
+
+fn checksums(dir: &Path) -> Result<Checksums> {
+  let path = dir.join(SUMS);
+  if !path.symlink_metadata()?.is_file() {
+    return Err("Expected a regular SHA256SUMS".into());
   }
-  Ok(hex.into())
+  let mut sums = Checksums::new();
+  for line in fs::read_to_string(path)?.lines() {
+    let (sha, name) = line.split_once("  ").ok_or("Malformed SHA256SUMS")?;
+    let name = name.strip_prefix("./").unwrap_or(name);
+    if sha.len() != 64
+      || !sha
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+      || name.contains(['\r', '\\'])
+      || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+      || sums.insert(name.into(), sha.into()).is_some()
+    {
+      return Err(format!("Invalid or repeated SHA256SUMS entry: {name}").into());
+    }
+  }
+  Ok(sums)
+}
+
+/// Authenticate metadata before it can affect placement. Only access caller-selected
+/// paths here, never an arbitrary path supplied by a manifest.
+pub(super) fn verified(dir: &Path, names: &[&str]) -> Result<Checksums> {
+  let sums = checksums(dir)?;
+  for &name in names {
+    let path = dir.join(name);
+    if !path.symlink_metadata()?.is_file() || sums.get(name) != Some(&digest(&path)?) {
+      return Err(format!("Unverified package entry: {}", path.display()).into());
+    }
+  }
+  Ok(sums)
 }
 
 pub(super) fn write(dir: &Path) -> Result<usize> {
+  write_checked(dir, &Checksums::new())
+}
+
+pub(super) fn write_checked(dir: &Path, expected: &Checksums) -> Result<usize> {
+  write_overlay(dir, expected, Checksums::new())
+}
+
+/// A compact context patch carries only replacement files. Its manifest describes
+/// the complete destination, so the patch alone cannot pass full verification.
+pub(super) fn write_overlay(
+  dir: &Path,
+  expected: &Checksums,
+  mut base: Checksums,
+) -> Result<usize> {
   let names = files(dir)?;
-  let mut sums = File::create_new(dir.join(SUMS))?;
+  if expected.keys().any(|name| !names.contains(name)) {
+    return Err("Missing inherited package entry".into());
+  }
+  if !base.is_empty() && names.iter().any(|name| !base.contains_key(name)) {
+    return Err("Missing base package entry for patch".into());
+  }
   for name in &names {
-    writeln!(sums, "{}  {name}", digest(&dir.join(name))?)?;
+    let sha = digest(&dir.join(name))?;
+    if expected.get(name).is_some_and(|old| old != &sha) {
+      return Err(format!("Digest mismatch: {name}").into());
+    }
+    base.insert(name.clone(), sha);
+  }
+  let mut sums = File::create_new(dir.join(SUMS))?;
+  for (name, sha) in base {
+    writeln!(sums, "{sha}  {name}")?;
   }
   sums.sync_all()?;
   Ok(names.len())
@@ -97,9 +154,8 @@ pub(super) fn verify(dir: &Path) -> Result<usize> {
     Ok(())
   };
   if sums {
-    for line in fs::read_to_string(dir.join(SUMS))?.lines() {
-      let (sha, name) = line.split_once("  ").ok_or("Malformed SHA256SUMS")?;
-      check(name.strip_prefix("./").unwrap_or(name), sha, None)?;
+    for (name, sha) in checksums(dir)? {
+      check(&name, &sha, None)?;
     }
   } else {
     let doc: Value = serde_json::from_reader(File::open(dir.join(BUNDLE))?)?;

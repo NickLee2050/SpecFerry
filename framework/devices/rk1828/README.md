@@ -62,12 +62,10 @@ the stage's blocking wait for the per-layer embedding projection. Worker
 counters exclude the helper's concurrent graph calls. Do not add those
 calls a second time. Compare the outputs and wall times of all three runs.
 
-With a configured RK1828 build and `SPECFERRY_BUILD_RK1828_RUST=ON`, use
-`cmake --build "$build" --target specferry_rk1828_qwen4_generate`. Check a W8A16
-package without opening any graphs or loading the large embedding tables.
+用 `specferry compile program --name runtime --target rk1828` 构建。以下命令仅检查输入，不加载图或嵌入表。
 
 ```sh
-"$build/bin/specferry_rk1828_qwen4_generate" "$package/package.tsv" requests.ids 256 \
+build/runtime/rk1828/rust/release/specferry_rk1828_qwen4_generate "$package/package.tsv" requests.ids 256 \
     --attention-kv ranged --prefill-pipeline 1 --workers-per-card 5 \
     --device-rows --paired-rows --independent-prompts --check-inputs
 ```

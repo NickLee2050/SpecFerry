@@ -15,19 +15,17 @@ NP101 用 Python 备权重、分词、部署和检查 CPU 参考。设备通过�
 
 ### 快速开始
 
-离线查询需要 Rust ≥1.85。从仓库根目录构建并查看命令。
+在仓库根目录用 GNU Make、Bash 和 Rust ≥1.85 构建。首次安装和更新使用同一条命令。
 
 ```sh
-cargo build --locked --release -p specferry
-./build/intermediate/cargo/release/specferry manage workspace --publish-cli
+make cli
 ./build/specferry help commands
 ```
 
-CLI、本地执行器、监护程序和日常测试默认 Release。需要调试时使用
-`specferry compile program --name cli --target native --debug` 或
-`specferry manage workspace --test --debug`。首次构建和[旧入口迁移](docs/workspace.md#构建目录)前先确认相关任务已结束或已固定所需版本。
+CLI 默认 Release。调试用 `make cli-debug`，离线测试用 `make test-cli`。
+[构建及旧入口迁移](docs/workspace.md#构建目录)前确认相关任务已结束或固定所需版本。
 
-VS Code 可用 `SpecFerry: first build`，新终端自动加载项目 PATH。Codex [按需配置](docs/specferry.md#终端编辑器与-codex)。此后可直接用 `specferry`。非标准工具链或 SDK 见[配置样例](.specferry/local.example.toml)。NP101 先看[EP 与 SoC 构建、部署及监护](docs/getting-started.md)。
+VS Code 使用 `SpecFerry: build CLI`，新终端自动加载项目 PATH。Codex [按需配置](docs/specferry.md#终端编辑器与-codex)。此后可直接用 `specferry`。非标准工具链或 SDK 见[配置样例](.specferry/local.example.toml)。NP101 先看[EP 与 SoC 构建、部署及监护](docs/getting-started.md)。
 
 <a id="repository-layout"></a>
 
@@ -38,7 +36,7 @@ VS Code 可用 `SpecFerry: first build`，新终端自动加载项目 PATH。Cod
 | `cli/` | 查询、调度、部署与张量校验 |
 | `framework/` | `cli/` 执行入口及长度报告，`inference/` 共享请求、生成循环与报告，`supervision/` 独立监护与超时终止，`io/` 二进制输出，`models/` 模型组装与检查点策略 |
 | `framework/devices/np101/api/` | 图、张量与 SDK，`ep/` 和 `soc/` 分管主机与板端执行策略 |
-| `framework/devices/rk1828/` | RKNN3 图和旧 C++ 桥接。`runtime/` 模型包和共享推理导出，`graph/` 直连 SDK 及桥接，`session/` 生命周期与回调，`probes/` 可选图与层诊断 |
+| `framework/devices/rk1828/` | RKNN3 图与 Rust 绑定。`runtime/` 模型包和共享推理导出，`graph/` 直连 SDK，`session/` 生命周期与回调，`probes/` 可选图与层诊断 |
 | `tools/` | `deploy/` 导出、打包、执行，`reference/` 独立 CPU 参考，`validate/` 数值及执行检查，`benchmark/` 性能测量，`format/` 格式化 |
 | `cmake/`、`tests/`、`docs/` | 构建与交叉编译、单元/集成/显式上板测试、使用设计与验证记录（含 `rk1828/` 和 `archive/`） |
 

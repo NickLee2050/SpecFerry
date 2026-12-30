@@ -1,3 +1,5 @@
+mod codebase;
+
 use super::{
   error,
   history::{self, supervised},
@@ -18,6 +20,8 @@ use std::{
 
 #[derive(Subcommand)]
 pub enum Analyze {
+  /// Count source files and physical lines, optionally comparing Git revisions.
+  Codebase(codebase::Codebase),
   /// Inspect model structure and lifecycle.
   Model(Selection),
   /// Inspect registered operators.
@@ -40,7 +44,8 @@ pub enum Analyze {
     /// Breakdown prefers measurements, then one released diagnostic trace (--tag to select).
     /// Compare two observed queues in baseline,candidate order with --in-queue.
     /// Timeline measures controller work and overlap on one monotonic clock.
-    #[arg(long,value_parser=["summary","breakdown","compare","timeline"],default_value="summary")]
+    #[arg(long, value_parser=["summary","breakdown","compare","timeline"],
+      default_value="summary")]
     view: String,
     #[command(flatten)]
     run: Observed,
@@ -203,11 +208,13 @@ pub struct Output {
   /// Floating-point comparison kernel. Auto detects available CPU features.
   #[arg(long)]
   kernel: Option<validate::Kernel>,
+  /// Reference tensor or snapshots.
   #[arg(long, requires = "actual")]
   reference: Option<PathBuf>,
   /// Compare flat directories of matching tensors. Infer each dtype from its file extension.
   #[arg(long,requires="reference",conflicts_with_all=["dtype","elements","row_elements"])]
   snapshots: bool,
+  /// Measured tensor or snapshot directory.
   #[arg(long, requires = "reference")]
   actual: Option<PathBuf>,
   #[arg(long, requires = "reference")]
@@ -347,6 +354,7 @@ impl Analyze {
   }
   pub fn run(&self, root: &Path) -> Query<Report> {
     match self {
+      Self::Codebase(c) => c.run(root),
       Self::Runs(a) => crate::catalog::experiments(root, a),
       Self::Context => crate::catalog::context(root),
       Self::Study(s) => s.run(root),
@@ -488,6 +496,116 @@ impl Metrics {
       candidate: self.candidate.clone(),
     }
   }
+
+  fn label(row: &Value) -> Option<&str> {
+    row["tag"].as_str().or_else(|| row["job"].as_str())
+  }
+
+  fn includes(
+    &self,
+    row: &Value,
+    targets: &[String],
+    model: Option<&str>,
+    label: Option<&str>,
+  ) -> bool {
+    (targets.is_empty() || targets.iter().any(|id| row["target"] == *id))
+      && self.tag.as_deref().is_none_or(|s| label == Some(s))
+      && accept(row, "model", model)
+      && accept(row, "backend", self.backend.as_deref())
+      && accept(row, "decoder", self.precision.as_deref())
+      && self.input.is_none_or(|n| row["input"] == n)
+  }
+
+  // Only a single observed queue can point to a raw stage trace. Prefer its measured rows.
+  fn trace_if_unmatched(
+    &self,
+    location: &Path,
+    queue: &str,
+    view: &str,
+    coverage: bool,
+    report: &mut Report,
+  ) -> Query<Option<Report>> {
+    let tag = self.tag.as_deref();
+    if report
+      .rows
+      .iter()
+      .any(|row| row["scope"] != "unparsed" && tag.is_none_or(|s| Self::label(row) == Some(s)))
+    {
+      return Ok(None);
+    }
+    if location.join("evidence/plan").is_file() {
+      if view == "breakdown" && (tag.is_some() || report.errors.is_empty()) {
+        if let Some(trace) =
+          history::stage_trace::observed(location, queue, tag, self.input, report)?
+        {
+          return Ok(Some(trace));
+        }
+      } else if !coverage && view == "summary" {
+        history::stage_trace::suggest(location, queue, tag, report)?;
+      }
+    }
+    if tag.is_some() {
+      let labels = report
+        .rows
+        .iter()
+        .filter_map(Self::label)
+        .collect::<std::collections::BTreeSet<_>>();
+      return Err(format!(
+        "Unknown --tag in {queue}. Available labels: {labels:?}"
+      ));
+    }
+    Ok(None)
+  }
+
+  fn summarize_history(
+    &self,
+    mut r: Report,
+    run: &Observed,
+    view: &str,
+    coverage: bool,
+  ) -> Query<Report> {
+    if view == "compare" {
+      return history::compare_queues(r, &run.queue, &self.vary);
+    } else if view == "validation" {
+      r = validation::summarize(r, self.features);
+    } else if coverage {
+      r.rows.retain(|row| {
+        row["source_type"] != "experiment"
+          && matches!(row["scope"].as_str(), Some("generation" | "turn"))
+      });
+      let mut groups = history::generation_coverage(&r.rows, self.input, self.features);
+      groups.errors = r.errors;
+      groups.warnings = r.warnings;
+      groups.summary["source_type"] = r.summary["source_type"].clone();
+      r = groups;
+    } else {
+      timing::summarize(&mut r);
+      if view == "breakdown" {
+        r.extend_columns(&[
+          "conversation",
+          "turn",
+          "reused_tokens",
+          "new_prefill_tokens",
+          "second_token_wait_s",
+          "width",
+          "schedule",
+          "wide_rows",
+          "single_rows",
+          "prime_s",
+          "state_write_s",
+          "history_status",
+          "setup_s",
+          "reset_s",
+        ]);
+      }
+      // A single tag may select only dialogue rows from a queue of several experiment types.
+      if !r.rows.is_empty() {
+        r.omit_absent_columns();
+      }
+    }
+    Ok(r)
+  }
+
   fn run(&self, root: &Path, run: &Observed, coverage: bool, view: &str) -> Query<Report> {
     let (path, attempt) = self.source.bench(root)?;
     if run.queue.is_empty() && path.is_file() && path.to_string_lossy().ends_with(record::SUFFIX) {
@@ -496,12 +614,12 @@ impl Metrics {
       }
       let mut report = record::inspect(&path)?;
       report.rows.retain(|row| {
-        (self.targets.is_empty() || self.targets.iter().any(|id| row["target"] == *id))
-          && self.tag.as_ref().is_none_or(|tag| row["job"] == *tag)
-          && accept(row, "model", self.model.as_deref())
-          && accept(row, "backend", self.backend.as_deref())
-          && accept(row, "decoder", self.precision.as_deref())
-          && self.input.is_none_or(|n| row["input"] == n)
+        self.includes(
+          row,
+          &self.targets,
+          self.model.as_deref(),
+          row["job"].as_str(),
+        )
       });
       return Ok(report);
     }
@@ -568,36 +686,10 @@ impl Metrics {
         };
         let mut report = history::observations(&locations, &run.queue, view)?;
         if let ([queue], [location]) = (run.queue.as_slice(), locations.as_slice()) {
-          let tag = self.tag.as_deref();
-          let matched = report
-            .rows
-            .iter()
-            .filter(|row| row["scope"] != "unparsed")
-            .any(|row| tag.is_none_or(|s| row["tag"].as_str().or(row["job"].as_str()) == Some(s)));
-          if !matched
-            && view == "breakdown"
-            && location.join("evidence/plan").is_file()
-            && (tag.is_some() || report.errors.is_empty())
+          if let Some(trace) =
+            self.trace_if_unmatched(location, queue, view, coverage, &mut report)?
           {
-            if let Some(trace) =
-              history::stage_trace::observed(location, queue, tag, self.input, &report)?
-            {
-              return self.stage_trace(trace, &targets, true);
-            }
-          }
-          if !matched && !coverage && view == "summary" && location.join("evidence/plan").is_file()
-          {
-            history::stage_trace::suggest(location, queue, tag, &mut report)?;
-          }
-          if !matched && tag.is_some() {
-            let labels = report
-              .rows
-              .iter()
-              .filter_map(|row| row["tag"].as_str().or(row["job"].as_str()))
-              .collect::<std::collections::BTreeSet<_>>();
-            return Err(format!(
-              "Unknown --tag in {queue}. Available labels: {labels:?}"
-            ));
+            return self.stage_trace(trace, &targets, true);
           }
         }
         report
@@ -608,17 +700,8 @@ impl Metrics {
       if !indexed {
         history::identify_trace(&mut r);
       }
-      r.rows.retain(|row| {
-        (targets.is_empty() || targets.iter().any(|s| row["target"] == *s))
-          && self
-            .tag
-            .as_ref()
-            .is_none_or(|tag| row[if row["tag"].is_string() { "tag" } else { "job" }] == *tag)
-          && accept(row, "model", model.as_deref())
-          && accept(row, "backend", self.backend.as_deref())
-          && accept(row, "decoder", self.precision.as_deref())
-          && self.input.is_none_or(|n| row["input"] == n)
-      });
+      r.rows
+        .retain(|row| self.includes(row, &targets, model.as_deref(), Self::label(row)));
       if count != r.rows.len() {
         if let Some(obj) = r.summary.as_object_mut() {
           obj.remove("turnaround_ratio");
@@ -626,48 +709,26 @@ impl Metrics {
         }
         r.summary["filtered"] = json!(true);
       }
-      if compare {
-        return history::compare_queues(r, &run.queue, &self.vary);
-      } else if validate {
-        r = validation::summarize(r, self.features);
-      } else if coverage {
-        r.rows.retain(|row| {
-          row["source_type"] != "experiment"
-            && matches!(row["scope"].as_str(), Some("generation" | "turn"))
-        });
-        let mut groups = history::generation_coverage(&r.rows, self.input, self.features);
-        groups.errors = r.errors;
-        groups.warnings = r.warnings;
-        groups.summary["source_type"] = r.summary["source_type"].clone();
-        r = groups;
-      } else {
-        timing::summarize(&mut r);
-        if view == "breakdown" {
-          r.extend_columns(&[
-            "conversation",
-            "turn",
-            "reused_tokens",
-            "new_prefill_tokens",
-            "second_token_wait_s",
-            "width",
-            "schedule",
-            "wide_rows",
-            "single_rows",
-            "prime_s",
-            "state_write_s",
-            "history_status",
-            "setup_s",
-            "reset_s",
-          ]);
-        }
-        // A single tag may select only dialogue rows from a queue of several experiment types.
-        if !r.rows.is_empty() {
-          r.omit_absent_columns();
-        }
-      }
+      r = self.summarize_history(r, run, view, coverage)?;
       self.source.identify(&mut r, attempt);
       return Ok(r);
     }
+    let mut report = self.ledger(&path, model, &targets, view, coverage, native)?;
+    self.source.identify(&mut report, attempt);
+    Ok(report)
+  }
+
+  fn ledger(
+    &self,
+    path: &Path,
+    model: Option<String>,
+    targets: &[String],
+    view: &str,
+    coverage: bool,
+    native: bool,
+  ) -> Query<Report> {
+    let compare = view == "compare";
+    let validate = view == "validation";
     if native
       && (model.is_some()
         || self.backend.is_some()
@@ -687,16 +748,16 @@ impl Metrics {
       let c = self.comparison(model);
       if coverage && !validate {
         crate::experiments::coverage(
-          &path,
+          path,
           &crate::experiments::Coverage {
             filters: c.filters,
             features: self.features,
           },
         )?
       } else if compare {
-        crate::experiments::compare(&path, &c)?
+        crate::experiments::compare(path, &c)?
       } else {
-        crate::experiments::results(&path, &c.filters)?
+        crate::experiments::results(path, &c.filters)?
       }
     };
     if !targets.is_empty() {
@@ -716,7 +777,7 @@ impl Metrics {
       if r.rows.is_empty() && !native {
         r.summary = json!({"matched":0})
       }
-      for t in &targets {
+      for t in targets {
         if !native && !r.rows.iter().any(|v| fields.iter().any(|k| v[*k] == *t)) {
           r.warnings
             .push(format!("No matching records for {t} at this location"))
@@ -755,7 +816,6 @@ impl Metrics {
       phases.errors = r.errors;
       return Ok(phases);
     }
-    self.source.identify(&mut r, attempt);
     Ok(r)
   }
 

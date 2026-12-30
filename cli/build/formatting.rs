@@ -1,5 +1,6 @@
 use super::{json, Command, Path, Plan, Query, Report, TargetArgs};
-use std::{collections::BTreeSet, path::PathBuf};
+use crate::common::source::{files, language};
+use std::{collections::BTreeSet, env, os::unix::fs::PermissionsExt, path::PathBuf};
 
 fn sources(root: &Path, paths: &[PathBuf]) -> Query<BTreeSet<PathBuf>> {
   let mut selectors = Vec::new();
@@ -16,38 +17,9 @@ fn sources(root: &Path, paths: &[PathBuf]) -> Query<BTreeSet<PathBuf>> {
     }
     selectors.push(absolute.strip_prefix(root).unwrap().to_owned());
   }
-  let output = Command::new("git")
-    .current_dir(root)
-    .args([
-      "--literal-pathspecs",
-      "ls-files",
-      "-z",
-      "--cached",
-      "--others",
-    ])
-    .args(["--exclude-standard", "--"])
-    .args(selectors.iter().map(|path| {
-      if path.as_os_str().is_empty() {
-        Path::new(".")
-      } else {
-        path.as_path()
-      }
-    }))
-    .output()
-    .map_err(|e| format!("git ls-files: {e}"))?;
-  if !output.status.success() {
-    return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-  }
-  let files = std::str::from_utf8(&output.stdout)
-    .map_err(|e| format!("Non-UTF-8 source path: {e}"))?
-    .split_terminator('\0')
-    .map(PathBuf::from)
-    .filter(|path| !path.starts_with(".cache") && !path.starts_with("build"))
-    .filter(|path| language(path).is_some())
-    .filter(|path| {
-      let full = root.join(path);
-      full.is_file() && full.canonicalize().is_ok_and(|p| p == full)
-    })
+  let files = files(root, &selectors)?
+    .into_iter()
+    .filter(|p| matches!(language(p), Some("rust" | "cpp" | "python")))
     .collect::<BTreeSet<_>>();
   for selector in selectors {
     if !files.iter().any(|p| p.starts_with(&selector)) {
@@ -60,12 +32,64 @@ fn sources(root: &Path, paths: &[PathBuf]) -> Query<BTreeSet<PathBuf>> {
   Ok(files)
 }
 
-fn language(path: &Path) -> Option<&'static str> {
-  match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-    "rs" => Some("rust"),
-    "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "ipp" | "tpp" => Some("cpp"),
-    "py" => Some("python"),
-    _ => None,
+fn executable(path: &Path) -> bool {
+  path
+    .metadata()
+    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn formatter(path: &Path, name: &str) -> Option<PathBuf> {
+  env::split_paths(path)
+    .filter(|p| p.is_absolute())
+    .map(|dir| dir.join(name))
+    .find(|file| executable(file))
+}
+
+fn clang_format(path: &Path) -> PathBuf {
+  if let Some(bin) = formatter(path, "clang-format") {
+    return bin;
+  }
+  // Some distributions provide only a versioned executable. Preserve PATH tie order.
+  let mut best = (0u32, PathBuf::from("clang-format"));
+  for dir in env::split_paths(path).filter(|p| p.is_absolute()) {
+    let Ok(entries) = dir.read_dir() else {
+      continue;
+    };
+    for file in entries.flatten() {
+      let name = file.file_name();
+      let Some(n) = name
+        .to_str()
+        .and_then(|s| s.strip_prefix("clang-format-"))
+        .and_then(|v| v.parse::<u32>().ok())
+      else {
+        continue;
+      };
+      if n > best.0 && executable(&file.path()) {
+        best = (n, file.path());
+      }
+    }
+  }
+  best.1
+}
+
+fn ruff(root: &Path, path: &Path) -> Query<Command> {
+  let settings = crate::config::settings(root)?;
+  if let Some(setting) = settings.get("format").and_then(|v| v.get("ruff")) {
+    let file = root.join(
+      setting
+        .as_str()
+        .ok_or("Expected a format.ruff executable path")?,
+    );
+    if !executable(&file) {
+      return Err("Expected format.ruff to point to an executable file".into());
+    }
+    Ok(Command::new(file))
+  } else if let Some(file) = formatter(path, "ruff") {
+    Ok(Command::new(file))
+  } else {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-m", "ruff"]);
+    Ok(cmd)
   }
 }
 
@@ -74,71 +98,116 @@ pub fn format(root: &Path, paths: &[PathBuf], check: bool, dry_run: bool) -> Que
   let mut plan = Plan::new(&config, root, true, false)?;
   plan.preview = dry_run;
   let all = paths.is_empty();
-  let files = if all {
-    if !check {
-      return Err("Specify paths to format".into());
-    }
-    plan.report.extend_columns(&["status"]);
+  if all && !check {
+    return Err("Specify paths to format".into());
+  }
+  // A checkout preview (including a source tarball) needs no Git checkout or built tools.
+  let files = if all && dry_run && !root.join(".git").exists() {
     BTreeSet::new()
   } else {
-    plan.report = Report::new(&["step", "files", "status"]);
-    let files = sources(root, paths)?;
-    plan.report.summary = json!({"files": files.len(), "selected": paths});
-    files
+    sources(root, paths)?
   };
-  plan.report.summary["preview"] = json!(dry_run);
-  plan.report.summary["check"] = json!(check);
-  for (step, program, args) in [
-    (
-      "rust",
-      "rustfmt",
-      &["--edition", "2021", "--config", "skip_children=true"][..],
-    ),
-    ("cpp", "python3", &["tools/format/cpp.py"]),
-    ("python", "python3", &["tools/format/python.py"]),
-    ("width", "bash", &["tools/format/check-width.sh"]),
-  ] {
+  plan.report = Report::new(&["step", "files", "status"]);
+  plan.report.summary = json!({"preview":dry_run, "check":check});
+  if !all {
+    plan.report.summary["selected"] = json!(paths);
+    plan.report.summary["files"] = json!(files.len());
+  }
+  let path = plan.env.vars.get("PATH").cloned().unwrap_or_default();
+  for step in ["rust", "cpp", "python", "width"] {
     let selected = files
       .iter()
       .filter(|p| step == "width" || language(p) == Some(step))
       .collect::<Vec<_>>();
-    if !all && selected.is_empty() {
+    if selected.is_empty() && (!all || (step == "cpp" && !dry_run)) {
       continue;
     }
-    let mut command = if all && step == "rust" {
-      let mut cargo = Command::new("cargo");
-      cargo.args(["fmt", "--all"]);
-      cargo
+    let start = plan.report.rows.len();
+    let mut failed = false;
+    let mut execute = |cmd: &mut Command| {
+      if let Err(err) = plan.step(cmd) {
+        plan.report.errors.push(err);
+        failed = true;
+        return false;
+      }
+      true
+    };
+    match step {
+      "rust" if all => {
+        execute(Command::new("cargo").args(["fmt", "--all", "--check"]));
+      }
+      "rust" => {
+        let mut cmd = Command::new("rustfmt");
+        cmd.args(["--edition", "2021", "--config", "skip_children=true"]);
+        if check {
+          cmd.arg("--check");
+        }
+        execute(cmd.arg("--").args(&selected));
+      }
+      "cpp" => {
+        let mut cmd = Command::new(clang_format(&path));
+        cmd.arg("--style=file");
+        if check {
+          cmd.args(["--dry-run", "--Werror"]);
+        } else {
+          cmd.arg("-i");
+        }
+        execute(cmd.arg("--").args(&selected));
+      }
+      "python" => match ruff(root, &path) {
+        Err(err) => {
+          plan.report.errors.push(err);
+          failed = true;
+        }
+        Ok(ruff) => {
+          let mut run = |args: &[&str]| {
+            let mut cmd = Command::new(ruff.get_program());
+            cmd.args(ruff.get_args()).args(args).arg("--");
+            if all {
+              cmd.arg(".");
+            } else {
+              cmd.args(&selected);
+            }
+            execute(&mut cmd)
+          };
+          if check {
+            run(&["format", "--check"]);
+            run(&["check"]);
+          } else if run(&["check", "--fix-only"]) {
+            run(&["format"]);
+            run(&["check"]);
+          }
+        }
+      },
+      _ => {
+        let mut cmd = Command::new("bash");
+        cmd.arg("tools/format/check-width.sh");
+        if !all {
+          cmd.args(&selected);
+        }
+        execute(&mut cmd);
+      }
+    }
+    // Preserve the four public steps and keep the exact commands available in JSON.
+    let status = if failed {
+      "failed"
+    } else if dry_run {
+      "preview"
     } else {
-      let mut command = Command::new(program);
-      command.args(args);
-      command
+      "passed"
     };
-    if check && step != "width" {
-      command.arg("--check");
-    }
-    if !all {
-      if step != "width" {
-        command.arg("--");
+    let commands = plan.report.rows.split_off(start);
+    let mut row = json!({"status":status, "step":step});
+    if let Some(first) = commands.first() {
+      row["command"] = first["command"].clone();
+      if commands.len() > 1 {
+        row["commands"] = json!(commands.iter().map(|c| &c["command"]).collect::<Vec<_>>());
       }
-      command.args(&selected);
     }
-    let index = plan.report.rows.len();
-    let status = match plan.step(&mut command) {
-      Err(e) if index == plan.report.rows.len() => return Err(e),
-      Err(e) => {
-        plan.report.errors.push(e);
-        "failed"
-      }
-      Ok(()) if dry_run => "preview",
-      Ok(()) => "passed",
-    };
-    let row = &mut plan.report.rows[index];
-    row["status"] = json!(status);
-    row["step"] = json!(step);
-    if !all {
+    if !all || step == "cpp" && !selected.is_empty() {
       row["files"] = json!(selected.len());
     }
+    plan.report.rows.push(row);
   }
   Ok(plan.report)
 }
@@ -189,5 +258,17 @@ fn scoped_format_preview_limits_paths_and_stops_module_recursion() {
   assert!(command.contains("skip_children=true") && command.contains("--check"));
   assert!(!command.contains("child.rs"));
   assert_eq!(report.rows[2]["files"], 2);
+  let clang = report.rows[1]["command"].as_str().unwrap();
+  assert!(clang.contains("clang-format") && clang.contains("--dry-run --Werror"));
+  assert!(!clang.contains("cpp.py"));
+  let python = format(&root, &["script.py".into()], false, true).unwrap();
+  let tools = python.rows[0]["commands"].as_array().unwrap();
+  assert_eq!(tools.len(), 3);
+  assert!(tools[0].as_str().unwrap().contains("ruff check --fix-only"));
+  assert!(tools[1]
+    .as_str()
+    .unwrap()
+    .contains("ruff format -- script.py"));
+  assert!(!tools[2].as_str().unwrap().contains("--fix-only"));
   fs::remove_dir_all(root).unwrap();
 }

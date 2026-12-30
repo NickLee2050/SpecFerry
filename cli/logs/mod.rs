@@ -25,6 +25,16 @@ impl Logs {
 
 fn error_like(line: &str) -> bool {
   let line = line.to_ascii_lowercase();
+  // A zero counter is normal, but a separate error on the same line still matters.
+  let line = if line.contains("=0") {
+    line
+      .split_whitespace()
+      .filter(|word| !matches!(*word, "failed=0" | "errors=0"))
+      .collect::<Vec<_>>()
+      .join(" ")
+  } else {
+    line
+  };
   [
     "error",
     "fail",

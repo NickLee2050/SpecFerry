@@ -36,15 +36,12 @@ pub enum Manage {
   Reports(super::reports::Reports),
   /// Inspect workspace layout, run tests or format sources.
   #[command(group(
-    clap::ArgGroup::new("workspace_action").args(["test", "check_format", "format", "publish_cli"])
+    clap::ArgGroup::new("workspace_action").args(["test", "check_format", "format"])
   ))]
   Workspace {
     #[arg(long = "of-job", visible_alias = "job")]
     job: Option<String>,
-    /// Publish this checkout's freshly linked Release CLI as build/specferry.
-    #[arg(long, conflicts_with = "job")]
-    publish_cli: bool,
-    /// Run offline workspace tests. Defaults to Release on the local CPU.
+    /// Test runtimes offline. Use make test-cli for the CLI.
     #[arg(long, conflicts_with = "job")]
     test: bool,
     /// Run tests in Debug mode.
@@ -113,14 +110,9 @@ impl Manage {
   pub fn run(&self, root: &Path, opts: &crate::common::Options) -> Query<Report> {
     match self {
       Self::Env(e) => e.run(root),
-      Self::Queues(q) => q.run(root),
+      Self::Queues(q) => q.run(root, opts),
       Self::Jobs(j) => j.run(root, opts),
       Self::Reports(reports) => reports.run(),
-      Self::Workspace {
-        publish_cli: true,
-        dry_run,
-        ..
-      } => crate::build::publish_cli(root, *dry_run),
       Self::Workspace {
         check_format,
         format,
@@ -202,7 +194,7 @@ impl Artifacts {
         if self.output.is_some() || self.verify.is_some() {
           return Err("Choose one package action".into());
         }
-        return p.run().map_err(error);
+        return p.run(root).map_err(error);
       }
       if let Some(p) = &self.verify {
         return crate::deploy::verify(p).map_err(error);

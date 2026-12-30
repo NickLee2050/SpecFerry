@@ -46,6 +46,15 @@ pub(crate) fn read(dir: &Path, file: &str) -> Query<String> {
   }
   fs::read_to_string(path).map_err(error)
 }
+pub(crate) fn job_log(root: &Path, key: &str) -> Query<std::path::PathBuf> {
+  let file = format!("qualify/results/{key}/stdout.log");
+  if root.join(&file).is_file() {
+    child(root, &file)
+  } else {
+    child(root, &format!("evidence/{key}.log"))
+  }
+}
+
 pub fn jobs(root: &Path, name: Option<&str>, log: Option<&crate::logs::Logs>) -> Query<Report> {
   if let Some(key) = name {
     identifier(key)?;
@@ -64,12 +73,7 @@ pub fn jobs(root: &Path, name: Option<&str>, log: Option<&crate::logs::Logs>) ->
   let results = root.join("qualify/results");
   if let Some(log) = log {
     let key = name.ok_or("Missing name")?;
-    let file = if results.join(key).join("stdout.log").is_file() {
-      format!("qualify/results/{key}/stdout.log")
-    } else {
-      format!("evidence/{key}.log")
-    };
-    return log.read(&child(root, &file)?);
+    return log.read(&job_log(root, key)?);
   }
   let mut report = Report::new(&[
     "job",
@@ -334,7 +338,12 @@ pub fn observations(paths: &[std::path::PathBuf], queues: &[String], view: &str)
   if view == "compare" {
     report.summary["incomplete_run"] = json!(incomplete);
   }
-  report.summary["generation"] = json!(report.rows.iter().any(|v| v["scope"] == "generation"));
+  report.summary["generation"] = json!(report.rows.iter().any(|v| {
+    matches!(
+      v["scope"].as_str(),
+      Some("generation" | "paired generation")
+    )
+  }));
   if !queues.is_empty() {
     report.summary["queues"] = json!(queues);
     report.summary["runs"] = json!(seen.len());

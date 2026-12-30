@@ -21,19 +21,21 @@ pub enum Compile {
   Model(Request),
   /// Compile an isolated operator with a trusted exporter.
   Operator(Request),
-  /// Build the runtime, CLI or a compiler smoke test.
+  /// Build a runtime or compiler smoke test.
   #[command(mut_args = program_help)]
   Program(Request),
 }
 
+const BUILD_PROGRAMS: [&str; 2] = ["runtime", "compiler-smoke"];
+
 fn program_help(arg: clap::Arg) -> clap::Arg {
   match arg.get_id().as_str() {
-    "name" => arg.help("Program name from the catalog"),
+    "name" => arg.help("Program to build").value_parser(BUILD_PROGRAMS),
     "debug" => arg.hide(false),
     "devices" | "backend" | "precision" | "layers" | "component" | "tokens_per_pass"
     | "shape_mode" | "context_capacity" | "cores" | "workload" | "mode" | "enable_profiling"
-    | "artifact" | "build_tag" | "from_job" | "output_name" | "script" | "memory_mib"
-    | "scratch_mib" | "package_mib" => arg.hide(true),
+    | "artifact" | "build_tag" | "from_job" | "output_name" | "script" | "export_request"
+    | "memory_mib" | "scratch_mib" | "package_mib" => arg.hide(true),
     _ => arg,
   }
 }
@@ -76,7 +78,7 @@ pub struct Settings {
   /// Core counts to compare. Independent of compiler parallelism.
   #[arg(long, value_delimiter = ',')]
   pub cores: Vec<u32>,
-  #[arg(long,value_parser=["rust","cpp","all"])]
+  #[arg(long,value_parser=["rust"])]
   pub implementation: Option<String>,
   #[arg(long = "with-workload", visible_alias = "workload")]
   pub workload: Option<String>,
@@ -93,7 +95,7 @@ pub struct Request {
   name: Option<String>,
   #[command(flatten)]
   options: Settings,
-  /// Build a local CLI or runtime in Debug mode. Defaults to Release.
+  /// Build a runtime in Debug mode. Defaults to Release.
   #[arg(long, hide = true)]
   debug: bool,
   /// TOML defaults with optional [target-options.<target>] overrides.
@@ -119,13 +121,16 @@ pub struct Request {
   #[arg(long)]
   position: Option<std::num::NonZeroUsize>,
   /// Trusted exporter that creates package/SHA256SUMS on the compiler.
-  #[arg(long,requires_all=["scratch_mib","package_mib","memory_mib"])]
+  #[arg(long,group="exporter",requires_all=["scratch_mib","package_mib","memory_mib"])]
   pub(super) script: Option<PathBuf>,
-  #[arg(long, requires = "script")]
+  /// Built-in RK1828 export request JSON. Output is relative to the new package.
+  #[arg(long,group="exporter",requires_all=["scratch_mib","package_mib","memory_mib"])]
+  pub(super) export_request: Option<PathBuf>,
+  #[arg(long, requires = "exporter")]
   pub(super) memory_mib: Option<std::num::NonZeroU64>,
-  #[arg(long, requires = "script")]
+  #[arg(long, requires = "exporter")]
   pub(super) scratch_mib: Option<std::num::NonZeroU64>,
-  #[arg(long, requires = "script")]
+  #[arg(long, requires = "exporter")]
   pub(super) package_mib: Option<std::num::NonZeroU64>,
   /// Submit without starting a worker.
   #[arg(long,conflicts_with_all=["dry_run","background"])]
@@ -161,10 +166,7 @@ pub(crate) struct Task {
 
 impl Task {
   pub(crate) fn local_build_mode(&self) -> Mode {
-    // Stored tasks from before explicit profiles built the CLI in Debug and runtimes in Release.
-    self
-      .build_mode
-      .unwrap_or_else(|| Mode::from_debug(self.name == "cli"))
+    self.build_mode.unwrap_or(Mode::Release)
   }
 }
 
@@ -175,6 +177,8 @@ pub(crate) enum Executor {
   Build,
   Remote {
     script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export: Option<Value>,
     memory: u64,
     scratch: u64,
     package: u64,
@@ -236,7 +240,7 @@ fn validate(settings: &Settings, definition: &Value) -> Query<()> {
     (&s.backend, &["specferry", "llm-session"][..]),
     (&s.mode, &["grouped", "independent", "compare"]),
     (&s.shape_mode, &["static", "dynamic"]),
-    (&s.implementation, &["rust", "cpp", "all"]),
+    (&s.implementation, &["rust"]),
   ] {
     if v.as_ref().is_some_and(|x| !choices.contains(&x.as_str())) {
       return Err(format!("Expected one of {choices:?}"));
@@ -350,6 +354,9 @@ impl Request {
     {
       identifier(s)?;
     }
+    if self.export_request.is_some() && (action != "compile" || kind != "models") {
+      return Err("--export-request requires compile model".into());
+    }
     if self.script.is_some() && action != "compile" {
       return Err("Exporters require compile".into());
     }
@@ -369,6 +376,7 @@ impl Request {
       .unwrap_or(json!({}));
     let cli = serde_json::to_value(&self.options).map_err(error)?;
     let local = crate::config::settings(root)?;
+    let rk_host = crate::build::rk1828::host(&local);
     let local = serde_json::to_value(local.get("workflow")).map_err(error)?;
     for table in [&per_target, &local["target-options"]] {
       if table.is_null() {
@@ -423,6 +431,9 @@ impl Request {
         db.resolve(kind, names[0])?
       }
     };
+    if action == "compile" && kind == "programs" && !BUILD_PROGRAMS.contains(&name.as_str()) {
+      return Err("Unsupported build target".into());
+    }
     if targets.is_empty() {
       let set = inputs
         .iter()
@@ -513,20 +524,21 @@ impl Request {
       s.targets = vec![target.clone()];
       sources.remove("targets");
       if action == "compile" && s.compile_host.is_none() {
-        let host = if kind == "programs" && name != "compiler-smoke" {
-          "local"
+        let host = if kind == "programs" && name == "runtime" {
+          if adapter == "rk1828" {
+            rk_host.clone()?
+          } else {
+            "local"
+          }
         } else {
           crate::remote::HOST
         };
         s.compile_host = Some(host.into());
         sources.insert("compile-host".into(), "default".into());
       }
-      let local_program = action == "compile"
-        && kind == "programs"
-        && matches!(name.as_str(), "cli" | "runtime")
-        && s.compile_host.as_deref() == Some("local");
-      if self.debug && !local_program {
-        return Err("--debug requires a local CLI or runtime build".into());
+      let runtime = action == "compile" && kind == "programs" && name == "runtime";
+      if self.debug && !runtime {
+        return Err("--debug requires a runtime build".into());
       }
       if let Some(load) = &mut s.workload {
         *load = db.resolve("workloads", load)?;
@@ -581,7 +593,7 @@ impl Request {
             target: target.clone(),
             adapter: adapter.into(),
             settings: variant,
-            build_mode: local_program.then(|| Mode::from_debug(self.debug)),
+            build_mode: runtime.then(|| Mode::from_debug(self.debug)),
             sources: origins.clone(),
             tags: tags.clone(),
             dependencies: self.depends_on.clone(),

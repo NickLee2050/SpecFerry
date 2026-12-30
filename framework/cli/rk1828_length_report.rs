@@ -1,4 +1,4 @@
-//! Pool independent generation records from the Rust and C++ board runners.
+//! Pool independent generation records from current and archived board runners.
 //! Keep this executable std-only so an analysis host does not need the device SDK.
 use std::collections::BTreeMap;
 use std::ffi::OsString;

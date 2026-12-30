@@ -1,30 +1,20 @@
 //! Offline C512 check. Compare a four-row packed prefix with the actual M1 host cache.
 //! The next key/value pair is recorded, not computed. No RKNN3 device is opened.
-#[path = "../../../framework/inference/kv.rs"]
-mod kv;
+mod qwen4_snapshot;
 
-use kv::AttentionCache;
+use qwen4_snapshot::{check_mask, words, HEADS, LANES, WIDTH};
+use specferry_inference::kv::AttentionCache;
 use std::env;
 use std::fs;
 use std::path::Path;
 
 const CAPACITY: usize = 512;
-const HEADS: usize = 2;
-const WIDTH: usize = 256;
-const LANES: usize = 16;
 const BLOCK: usize = 4;
 const STRIDE: usize = (CAPACITY - 1) * WIDTH;
 
 fn read(dir: &Path, n: usize, port: &str) -> Result<Vec<u16>, String> {
   let path = dir.join(format!("{n}-{port}.f16"));
-  let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-  if bytes.len() != 2 * HEADS * STRIDE {
-    return Err(format!("Invalid tensor length in {}", path.display()));
-  }
-  let data: Vec<_> = bytes
-    .chunks_exact(2)
-    .map(|x| u16::from_le_bytes([x[0], x[1]]))
-    .collect();
+  let data = words(&path, HEADS * STRIDE)?;
   if data.iter().any(|v| v & 0x7c00 == 0x7c00) {
     return Err(format!("Nonfinite tensor in {}", path.display()));
   }
@@ -59,12 +49,7 @@ fn check(dir: &Path, prompt: usize, width: usize) -> Result<(), String> {
       return Err("Packed prefix or unused history differs".into());
     }
   }
-  for (i, row) in mask.chunks_exact(LANES).enumerate() {
-    let hidden = (n..CAPACITY - 1).contains(&i);
-    if row[0] != if hidden { 0xf0e2 } else { 0 } || row[1..].iter().any(|&x| x != 0) {
-      return Err(format!("Incorrect visibility at position {i}"));
-    }
-  }
+  check_mask(mask, CAPACITY, n)?;
   // Carry any M1 remainder and the first continuation through the real append path.
   let mut scratch: [Vec<u16>; 2] =
     std::array::from_fn(|_| vec![0; HEADS * cache.capacity() * WIDTH]);

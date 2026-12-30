@@ -6,3 +6,21 @@ publish = false
 
 [lib]
 path = "lib.rs"
+
+# Offline tools consume the CPU contracts without linking a board SDK.
+[[bin]]
+name = "specferry_rk1828_qwen4_state"
+path = "../../tools/validate/rk1828/qwen4_state.rs"
+
+[[bin]]
+name = "specferry_rk1828_qwen4_kv_handoff"
+path = "../../tools/validate/rk1828/qwen4_kv_handoff.rs"
+
+[[bin]]
+name = "specferry_rk1828_length_report"
+path = "../cli/rk1828_length_report.rs"
+
+[[bin]]
+name = "specferry_rk1828_dense_reference"
+path = "../../tools/reference/rk1828_dense.rs"
+test = false

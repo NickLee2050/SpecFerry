@@ -6,9 +6,10 @@
 
 ### 开发期间
 
-- CLI、本地执行器、监护程序及日常测试默认 Release。首次自举用 `cargo build --locked --release -p specferry`，成功后用 `./build/intermediate/cargo/release/specferry manage workspace --publish-cli` 发布。先确认旧入口已闲置，未知文件保留。调试用 `compile program --debug` 或 `manage workspace --test --debug`，调试和隔离构建不得替换默认入口。
-- 项目支持的构建、部署、队列、测试和分析都先用 `specferry`。只保留 `compile`、`bench`、`analyze`、`manage`、`help` 五个入口，不恢复旧语法。写或复用脚本前查 `specferry help commands --compact`、相关 `--help` 和 `specferry help profiles`。新组合先用 `--dry-run` 预览（若支持）。离线测试用 `specferry manage workspace --test`。
-- 命令直接写程序名，不加例行环境变量前缀。目标环境用 `specferry manage env --target TARGET --exec -- ...`。不为本地初始化常开交互式 Shell。无需每次检查 PATH。命令缺失或指向其他仓库时，获准开发后按[环境说明](docs/specferry.md#终端编辑器与-codex)处理，必要时才用 Cargo 构建。Codex 按需在本仓库忽略的 `.codex/config.toml` 中配置 PATH，保留原设置。当前会话 PATH 尚未更新时直接调用本仓库程序。只读任务不初始化，不改用户或系统配置。
+- CLI 本身由仓库外层构建，首次安装和更新都用 `make cli`。调试用 `make cli-debug`，测试用 `make test-cli`，可加 `FILTER=名称子串`。不通过旧 CLI、`manage env` 或队列编译、发布或测试 CLI 自身。先确认相关任务已结束或固定所需版本，未知入口保留，调试和隔离构建不得替换默认入口。
+- CLI、本地执行器、监护程序及日常测试默认 Release。执行器和模型构建、部署、队列、测试和分析优先用 `specferry`。只保留 `compile`、`bench`、`analyze`、`manage`、`help` 五个入口。写或复用脚本前查 `specferry help commands --compact`、相关 `--help` 和 `specferry help profiles`。新组合先用 `--dry-run` 预览（若支持）。执行器离线测试用 `specferry manage workspace --test`，需要调试再加 `--debug`。
+- 命令以实际程序名开头，优先用执行工具的 `workdir` 指定工作目录，参数用相对路径。禁止给每条命令批量添加路径变量、环境初始化或无关文件读取等前缀。确需变量时只在用到它的命令或脚本内定义。按队列名查目录和报告用 `specferry manage queues --name NAME --paths`，看控制器日志用 `--log`，看任务日志用 `specferry manage jobs --in-queue NAME --name JOB --log`。
+- 目标环境用 `specferry manage env --target TARGET --exec -- ...`。不为本地初始化常开交互式 Shell。无需每次检查 PATH。命令缺失或指向其他仓库时，获准开发后按[环境说明](docs/specferry.md#终端编辑器与-codex)处理，缺少入口时用 `make cli` 构建。Codex 按需在本仓库忽略的 `.codex/config.toml` 中配置 PATH，保留原设置。当前会话 PATH 尚未更新时直接调用本仓库程序。只读任务不初始化，不改用户或系统配置。
 - 队列用 `manage queues` 和 `manage jobs`。先确认控制器、执行配置、合组能力和固定时限。区分提交、观察、实际执行。外部队列由原控制器管理，登记观察不会调度任务或复用已加载模型。预览、产物、历史释放标记都不能证明当前允许上板。参见[工作流](docs/cli/workflows.md)及[命令参考](docs/cli/reference.md)。
 - 遇到 CLI 不支持的步骤，先确认已有命令能否组合完成。获准改进 CLI 时可直接实现、验证并用于当前任务，否则采用安全替代方式，说明缺口和外部控制器的用途。基本 Shell 操作、单次检查、CLI 自举修复及紧急恢复可直接用常规工具。不得削弱权限、错误处理、正确性、设备检查、监护或恢复要求。
 - 新实验优先复用已有结果格式。缺少合适格式时按[实验报告约定](docs/cli/reports.md)记录公共信息，常规操作优先用 CLI，研究专用字段放扩展，保留原始附件。一次性探索可独立保存；不为每种临时格式开发解析器。
@@ -30,17 +31,20 @@
 
 ## 实现
 
+- 优先维护当前实现。旧实验保留结果和必要记录，不为向后兼容保留重复入口、旧实现或专用解析器。保护在用任务及故障证据。
+
 - **构建与清理。** `build/` 顶层只留 `specferry`、`runtime/`、`intermediate/`。同一配置复用 Cargo 和 CMake/Ninja 增量构建，不按实验、日期或重试次数另开目录。实验用 `.cache/build/`，队列先固定所需版本再允许覆盖。成功验收且无运行、排队、传输或复现依赖时，只清本任务登记的临时副本。常规构建不执行 clean，不自动清空共享缓存。详见[构建目录](docs/workspace.md#构建目录)。
 
 - 推理代码放 `framework/`，统一命令放 `cli/`。按[目录约定](docs/workspace.md)分离源码和产物。源码、测试和工具目录禁放 `bin` 和生成物。树外构建用 `build/`。`.cache/` 下的 `reports/<用途>-<编号>/` 存离线日志，`rk1828/`、`runs/` 分存 RK1828、NP101 记录，`work/{plans,handoffs,archive}/` 存方案、交接、过期说明。调整输出路径、整理本地文件后及 PR 前运行 `specferry manage workspace`，逐项调查，不自动删除。保留活动路径、CMake 树、恢复标记和证据。规范与检查器同步修改。
 - 新建、改名、改导入路径时，检查与标准库、依赖及厂商 SDK 重名的情况，覆盖临时工具、远端脚本及子进程。辅助目录不进继承的搜索路径。批量执行前在实际工作进程的解释器、目录和环境中核对导入来源。
 - Ninja 用默认并行度。仅有具体资源限制时设置 `--parallel`、`-j` 或环境覆盖。命名清楚，函数职责单一，明确所有权和错误，按逻辑分段，非显然决策写注释。按改动做必要验证，复用可信证据，避免反复哈希、递归盘点、重复对照与无目的遍测。出现差异、实质疑点或明确验收要求再扩大范围。保留部署完整性、正确性、安全和恢复检查。
 - 源码每行最多 100 字符。先格式化，再用 `bash tools/format/check-width.sh` 查字符串、宏和构建脚本等。C++ 用仓库 LLVM 风格，缩进两空格，控制语句加大括号。头文件自含声明和定义依赖。`.cpp` 包含对应头和实现所需依赖，不重复其直接包含项。调用 SDK 须引相应头，除非配套头已引。移除无用头，带引号的项目、SDK、第三方和平台头统一按大小写敏感排序，不特排同名头，再空行列标准库。
-- Rust 按根目录 `rustfmt.toml` 缩进两空格，根目录运行 `cargo fmt --all`，独立工具用 `rustfmt --edition 2021`。Python 用 Conda `SpecFerry` 3.12、Ruff 和四空格缩进。依赖写入 `environment.yml` 和 requirements 文件，不用 venv。`tools/format/python.py` 安全修复并整理导入，交付前加 `--check`。
+- Rust 按根目录 `rustfmt.toml` 缩进两空格，根目录运行 `cargo fmt --all`，独立工具用 `rustfmt --edition 2021`。Python 用 Conda `SpecFerry` 3.12、Ruff 和四空格缩进。依赖写入 `environment.yml` 和 requirements 文件，不用 venv。`specferry manage workspace --format 路径` 安全修复并整理导入，交付前加 `--check`。
 
 <a id="rk3588-disk-space"></a>
 
 ## 离线编译与存储
+- 本机 RK 的 `make cli` 与 `specferry compile program --name runtime --target rk1828` 默认在 fpga03 [交叉编译](docs/specferry.md#rk-交叉编译)，使用全部可用核（当前 96 核），复用同一工作区的增量缓存。工作区单独配置 `[rk1828].compile_host`，新工作区先配置。仅在明确需要本机对照或排错时切换本机构建。测试、离线工具和其他平台沿用各自环境。
 
 - RK1828 例行编译只用 fpga03，fpga02 仅灾备。工作进程设好最终 HOME 和库路径后、导入 RKNN3 前执行[工具链检查](docs/rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)，环境改变后重查。新 HOME 可能解出不兼容的 Clang，须实际通过 RISC-V 编译和链接。保留原解包，不改系统库。
 - 每轮编码或实验先用 `df` 查实际输出文件系统，共用盘只计一次。大规模传输或构建先算暂存、解包和副本写入峰值，板测保留 4 GiB，按需查具体大小。尽量一次暂存一个模型，大中间文件放板外。权重、断点下载及元数据、保留部署均持久化。编译临时区与正式包分开，部署前保证持久包完整、板端副本已核验。传输不计正式用时。

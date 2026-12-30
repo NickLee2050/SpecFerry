@@ -133,18 +133,6 @@ impl<'a> Queue<'a> {
   // enforce the process deadline and attest delayed resource release.
   fn launch(&mut self, job: &Launch, dir: &Path) -> Result<()> {
     self.check_holds(dir)?;
-    if self.config.parity {
-      let parent = self
-        .root
-        .ancestors()
-        .nth(2)
-        .ok_or(Error::other("Missing experiment"))?;
-      for flag in ["control/halt", "control/pause"] {
-        if parent.join(flag).try_exists()? {
-          return Err(Error::other(flag));
-        }
-      }
-    }
     let mut resolved;
     let job = if let Some(p) = self.plan.filter(|p| !p.needs_channel()) {
       let caps = p.fixed_caps();
@@ -287,7 +275,7 @@ impl<'a> Queue<'a> {
         "Supervisor failed, exceeded budget or did not release",
       ));
     }
-    if self.config.parity || self.config.expected_deployment.is_some() {
+    if self.config.expected_deployment.is_some() {
       crate::platform::rk1828::release::monitor(dir)?;
     }
     let identity = fs::read_to_string(dir.join("deployment"))?;

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["cli", "framework/inference", "framework/devices/rk1828", "framework/supervision"]
+members = [
+  "cli", "framework/inference", "framework/devices/rk1828", "framework/supervision", "tools/build",
+]
 default-members = ["cli", "framework/inference", "framework/supervision"]
 
 [workspace.dependencies]

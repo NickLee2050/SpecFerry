@@ -1,3 +1,4 @@
+mod paths;
 mod query;
 
 use super::{observed, start, store, State};
@@ -7,21 +8,48 @@ use serde_json::json;
 use std::path::Path;
 
 #[derive(Args)]
+struct LogOptions {
+  /// Retain only error messages in the log tail.
+  #[arg(long, requires = "log")]
+  errors: bool,
+  /// Read the last N lines (at most 64 KiB).
+  #[arg(long, requires = "log")]
+  tail: Option<std::num::NonZeroUsize>,
+}
+
+impl LogOptions {
+  fn reader(&self, opts: &crate::common::Options, job: Option<String>) -> crate::logs::Logs {
+    crate::logs::Logs {
+      job,
+      include_ranges: opts.json || opts.verbose,
+      errors: self.errors,
+      tail: self.tail.unwrap_or(100.try_into().unwrap()),
+    }
+  }
+}
+
+#[derive(Args)]
 #[command(group(ArgGroup::new("action").args(["pause","resume","run","observe","recover"])))]
+#[command(group(ArgGroup::new("inspect").args(["paths","log"]).requires("name")
+  .conflicts_with_all(["action","next","states"])))]
 pub struct Queues {
   /// Select the next eligible request of a live supervisor at --location.
-  #[arg(long,requires="location",conflicts_with_all=["action","name","kind","stop_after"])]
+  #[arg(long,requires="location",conflicts_with_all=["action","name","kind"])]
   next: Option<String>,
-  /// End a live parity run after the Gemma pair.
-  #[arg(long,requires="location",value_parser=["gemma-rk"],
-    conflicts_with_all=["action","name","kind"])]
-  stop_after: Option<String>,
   #[arg(long)]
   name: Option<String>,
+  /// Locate run directories, logs and reports for one queue without opening devices.
+  #[arg(long)]
+  paths: bool,
+  /// Read an observed queue's controller log. Use manage jobs --log for a single job.
+  #[arg(long)]
+  log: bool,
+  #[command(flatten)]
+  log_options: LogOptions,
   #[arg(long="type",value_parser=["compile","bench"])]
   kind: Option<String>,
   /// Filter by exact queue states, e.g. running,in-progress. Read-only.
-  #[arg(long = "state", value_delimiter = ',', conflicts_with_all = ["action","next","stop_after"],
+  #[arg(long = "state", value_delimiter = ',', conflicts_with_all = ["action","next"],
     value_parser = ["idle","paused","pending","running","blocked","safety-stop","planned",
       "in-progress","done","partial","unverified","released-unverified","unknown"])]
   states: Vec<String>,
@@ -110,11 +138,8 @@ pub struct Jobs {
   /// Inspect durable attempt evidence.
   #[arg(long)]
   log: bool,
-  /// Retain only error messages in each log tail.
-  #[arg(long, requires = "log")]
-  errors: bool,
-  #[arg(long, requires = "log")]
-  tail: Option<std::num::NonZeroUsize>,
+  #[command(flatten)]
+  log_options: LogOptions,
   /// Inspect a recorded controller or device recovery state at --location.
   #[arg(long,requires="location",conflicts_with_all=["mutation","log","check_remote"])]
   status: bool,
@@ -153,12 +178,16 @@ impl Queues {
       && !self.run
       && self.observe.is_none()
       && self.next.is_none()
-      && self.stop_after.is_none()
   }
 
-  pub fn run(&self, root: &Path) -> Query<Report> {
-    if self.next.is_some() || self.stop_after.is_some() {
-      return crate::bench::edit(root, self.next.as_deref()).map_err(|e| e.to_string());
+  pub fn run(&self, root: &Path, opts: &crate::common::Options) -> Query<Report> {
+    if self.paths || self.log {
+      let name = self.name.as_deref().ok_or("Choose a queue with --name")?;
+      let log = self.log.then(|| self.log_options.reader(opts, None));
+      return paths::inspect(root, name, self.kind.as_deref(), log, opts.json);
+    }
+    if let Some(next) = self.next.as_deref() {
+      return crate::bench::edit(root, next).map_err(|e| e.to_string());
     }
     if self.run {
       if self.if_version.is_some() {
@@ -435,12 +464,7 @@ impl Jobs {
       r.rows.push(row);
       return Ok(r);
     }
-    let mut logs = crate::logs::Logs {
-      job: self.name.clone(),
-      include_ranges: opts.json || opts.verbose,
-      errors: self.errors,
-      tail: self.tail.unwrap_or(100.try_into().unwrap()),
-    };
+    let mut logs = self.log_options.reader(opts, self.name.clone());
     let write = self.change_requested();
     if write {
       if filtered || self.log {

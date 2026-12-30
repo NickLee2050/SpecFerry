@@ -93,10 +93,10 @@ and M1 graphs inside one deployment is a separate optimization.
 
 | Adapter | Existing entry point | First experiment |
 |---|---|---|
-| Gemma4-12B W4 Session | [Gemma CLI](../../../framework/cli/rk1828_gemma_session.cpp) accepts one prompt per line with a common cap. [Two-stage execution](../../../framework/devices/rk1828/session/session.cpp) initializes both stages once and clears both KV caches before each subsequent request. | Compare fresh and grouped 64/16, 513/16, 64/16 at C2048. Confirm callback counters, prompt lengths, suppression policy and both resets. |
+| Gemma4-12B W4 Session | [Gemma CLI](../../../framework/models/gemma4/rk1828/session.rs) accepts one prompt per line with a common cap. [Two-stage execution](../../../framework/devices/rk1828/session/engine.rs) initializes both stages once and clears both KV caches before each subsequent request. | Compare fresh and grouped 64/16, 513/16, 64/16 at C2048. Confirm callback counters, prompt lengths, suppression policy and both resets. |
 | Qwen4 Rust | [Independent prompts](../../../framework/models/qwen4/rk1828/requests.rs) and per-request caps. | Keep the C512 combined placement fixed. Run 64/16, 384/6, 64/16. Verify EOS, cap termination and the final EOS. Check the short answer against a fresh run with the same cap. |
 | Dense Rust | `--requests` and [shared planner](../../../framework/inference/requests.rs). The two families tested in G use this same adapter. | Keep the grouped C512 layout. Retain G as a cap-selection screen. Its final 64/6 prefix cannot replace a second 64/16 isolation check. |
-| Qwen3.5-0.8B Session | [Single-line selection](../../../framework/cli/rk1828_qwen_session.cpp) even with an input file containing many prompts. | Add an explicit independent mode only after the first Session control passes. Keep legacy line selection intact and measure setup separately. |
+| Qwen3.5-0.8B Session | [Single-line selection](../../../framework/models/qwen3_5/rk1828/session.rs) even with an input file containing many prompts. | Add an explicit independent mode only after the first Session control passes. Keep legacy line selection intact and measure setup separately. |
 
 Group on the verified package, runner and libraries, card/core map, capacity,
 precision, execution and timing flags, effective generation policy and
