@@ -1,9 +1,11 @@
 //! Check concrete requests using the same prompt planner as the row runners.
+mod checkpoint;
 mod dialogue;
 mod samples;
 
 use super::{error, manage::Selection, registry::Catalog};
 use crate::common::{Query, Report};
+pub(crate) use checkpoint::TextTokenizer;
 use clap::Args;
 pub(crate) use dialogue::Dialogue;
 use serde_json::json;
