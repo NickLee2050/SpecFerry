@@ -1,15 +1,13 @@
 """Export the Gemma per-layer inputs and vocabulary slices for dense RK1828 decoders."""
 
-import argparse
-import json
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from torch import nn
 from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
 
+from .common.planner import plan
 from .dense import Checkpoint, PerLayerInputs, export_step
 
 
@@ -19,21 +17,20 @@ def export_tables(source, target, capacity):
         raise ValueError("Input tables require a full checkpoint")
     cfg = source.config
     target.mkdir()
-    tables = {"embed_tokens": cfg.hidden_size}
-    if source.gemma and cfg.hidden_size_per_layer_input:
-        tables["embed_tokens_per_layer"] = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input
+    tables = source.profile["tables"]
     for name, width in tables.items():
         key, path = source.table(name)
-        with safe_open(path, framework="pt") as reader:
-            table = reader.get_tensor(key)
-            if table.shape != (cfg.vocab_size, width) or table.dtype != torch.bfloat16:
-                raise ValueError(f"Unexpected BF16 table {key}")
-            table.view(torch.int16).numpy().tofile(target / f"{name}.bf16")
+        plan(
+            "export",
+            action="table",
+            source=str(path.resolve()),
+            key=key,
+            shape=[cfg.vocab_size, width],
+            output=str((target / f"{name}.bf16").absolute()),
+        )
     positions = torch.arange(capacity)[None]
-    for kind in sorted(set(cfg.layer_types) - {"linear_attention"}):
-        if kind not in ("full_attention", "sliding_attention"):
-            raise ValueError(f"Unexpected attention type {kind}")
-        cos, sin = source.rotary(cfg.layer_types.index(kind), positions)
+    for kind, index in source.profile["rotary"].items():
+        cos, sin = source.rotary(index, positions)
         torch.stack((cos, sin), dim=2).half().numpy().tofile(target / f"{kind}.f16")
     return dict(capacity=capacity, tables=tables, vocabulary=cfg.vocab_size)
 
@@ -44,14 +41,12 @@ class VocabularySlice(nn.Module):
     def __init__(self, source, index, slices=4):
         super().__init__()
         cfg = source.config
-        if slices not in (4, 8) or cfg.vocab_size % slices or not 0 <= index < slices:
+        ranges = source.profile["slices"].get(str(slices), [])
+        if not 0 <= index < len(ranges):
             raise ValueError("Invalid vocabulary split")
-        width = cfg.vocab_size // slices
-        self.start = index * width
-        self.stop = self.start + width
-        name = "embed_tokens.weight" if source.gemma else "lm_head.weight"
-        weights = source.tensor(name, slice(self.start, self.stop))
-        if weights.shape != (width, cfg.hidden_size):
+        self.start, self.stop = ranges[index]
+        weights = source.tensor(source.profile["head"], slice(self.start, self.stop))
+        if weights.shape != (self.stop - self.start, cfg.hidden_size):
             raise ValueError("Incomplete vocabulary rows")
         self.register_buffer("weights", weights)
         norm = Gemma4RMSNorm if source.gemma else Qwen3_5RMSNorm
@@ -80,26 +75,12 @@ class PerLayerRows(PerLayerInputs):
 
 
 @torch.no_grad()
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("part", choices=("tables", "ple", *(f"head{i}" for i in range(8))))
-    parser.add_argument("--head-slices", type=int, choices=(4, 8), default=4)
-    parser.add_argument("--capacity", type=int, choices=(128, 512, 1024, 2048), default=128)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--fixture", type=Path, help="Offline test only")
-    parser.add_argument("--precision", choices=("w4a16", "w6a16", "w8a16"))
-    parser.add_argument("--cores", type=int, choices=(1, 2, 4, 8), default=1)
-    parser.add_argument("--rows", type=int, choices=(1, 16, 48, 64, 128), default=1)
-    args = parser.parse_args()
-    if args.rows != 1 and args.part != "ple":
-        parser.error("Multiple rows require the Gemma4-E4B per-layer input graph")
-    source = Checkpoint(args.checkpoint, args.fixture)
+def execute(args):
+    args.output = Path(args.output)
+    source = Checkpoint(Path(args.checkpoint), Path(args.fixture) if args.fixture else None)
     cfg = source.config
     if args.part == "tables":
-        info = export_tables(source, args.output, args.capacity)
-        (args.output / "tables.json").write_text(json.dumps(info, indent=2) + "\n")
-        return
+        return export_tables(source, args.output, args.capacity)
     info = dict(
         model=cfg.model_type,
         part=args.part,
@@ -111,11 +92,10 @@ def main():
     )
     inputs = dict(hidden=torch.zeros(1, args.rows, cfg.hidden_size))
     if args.part == "ple":
-        if not source.gemma or not cfg.hidden_size_per_layer_input:
-            parser.error("Only Gemma4-E4B uses the per-layer input graph")
-        inputs["table"] = torch.zeros(
-            1, args.rows, cfg.num_hidden_layers * cfg.hidden_size_per_layer_input
-        )
+        width = source.profile["tables"].get("embed_tokens_per_layer")
+        if not width:
+            raise ValueError("Only Gemma4-E4B uses the per-layer input graph")
+        inputs["table"] = torch.zeros(1, args.rows, width)
         info["rows"] = args.rows
         module = PerLayerInputs(source) if args.rows == 1 else PerLayerRows(source)
         outputs = ("ple",)
@@ -124,8 +104,4 @@ def main():
         info.update(start=module.start, stop=module.stop)
         outputs = ("logits",)
     export_step(args.output, module, inputs, outputs, args.cores, args.precision)
-    (args.output / "part.json").write_text(json.dumps(info, indent=2) + "\n")
-
-
-if __name__ == "__main__":
-    main()
+    return info

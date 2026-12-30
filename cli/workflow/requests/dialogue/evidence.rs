@@ -233,7 +233,6 @@ mod tests {
   fn inspect(sample: Value) -> Query<Value> {
     let (answers, records) = parse(&sample.to_string())?;
     let sample = Dialogue {
-      checkout: None,
       task: "chat".into(),
       split: "heldout".into(),
       source: "authored".into(),
@@ -296,7 +295,6 @@ mod tests {
       let text = format!("{}\n{}", samples[0], samples[1]);
       let (answers, records) = parse(&text)?;
       let script = Dialogue {
-        checkout: None,
         task: "chat".into(),
         split: "heldout".into(),
         source: "authored".into(),

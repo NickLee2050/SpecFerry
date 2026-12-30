@@ -13,21 +13,18 @@
 | `runtime/<配置>/` | 正式执行程序和配套动态库 |
 | `intermediate/` | Cargo 工作区用 `cargo/`，Ninja 构建树与 `build.json` 用 `cmake/<配置>/`，clangd 用 `compile_commands.json` |
 
-配置固定为 `<目标>/<实现>/<模式>`。`native` 映射为 `host`，其余用 `rk1828`、`np101-ep`、`np101-soc`。RK1828 实现选 `cpp` 或 `rust`，其余 `default`。模式默认 `release`，显式 `--debug` 改用 `debug`。手动配置 CMake 时保持目标、实现和模式一致，勿在已有树内再建树。独立实验用 `.cache/build/` 下的独立树，程序留在该树的 `bin/`。
+配置固定为 `<目标>/<实现>/<模式>`。`native` 映射为 `host`，其余用 `rk1828`、`np101-ep`、`np101-soc`。RK1828 仅用 `rust`，其余 `default`。模式默认 `release`，显式 `--debug` 改用 `debug`。手动配置 CMake 时保持目标、实现和模式一致，勿在已有树内再建树。独立实验用 `.cache/build/` 下的独立树，程序留在该树的 `bin/`。
 
 ### 首次发布和旧入口迁移
 
-先确认活动和待执行任务都已固定程序。默认 Cargo 构建将 CLI 放在
-`build/intermediate/cargo/release/specferry`，原有 Release 链接会随该文件更新。
-Cargo 构建脚本不创建或修改入口。首次发布以及从旧版升级都在链接成功后执行
-`./build/intermediate/cargo/release/specferry manage workspace --publish-cli`。
-重复发布保留正确链接。唯一可迁移的旧入口是指向 `intermediate/cargo/debug/specferry`
-的相对链接。待旧程序退出后，发布命令用原子重命名切换，保留 Debug 文件。
-旧程序正在执行、无法确认闲置、入口是普通文件或其他链接时，命令拒绝替换。
+相关任务结束或固定所需程序后运行 `make cli`。构建工具在 `tools/build/`，无需现有 CLI。
+它检查目录、加锁并核对 Cargo 生成的可执行文件、路径和优化级别，成功后创建相对链接。
+重复构建保留正确链接。旧入口只允许从 `intermediate/cargo/debug/specferry` 迁移。
+旧程序退出后原子切换，保留 Debug 文件。旧程序忙、无法确认闲置、普通文件或其他链接均拒绝替换。
 
-后续 `specferry compile program --name cli --target native` 在构建成功后自动发布。
-Debug 程序直接用 `./build/intermediate/cargo/debug/specferry`。
-旧入口还指向 Debug 时，先完成迁移再用 `--debug`。调试或独立目录构建不能发布默认入口。
+`make cli-debug` 输出 `build/intermediate/cargo/debug/specferry`，不会发布。
+旧入口仍指向 Debug 时先迁移。CLI 测试用 `make test-cli`。Cargo 默认 Release 目录内的同名文件
+重建后会自动反映在现有 Release 链接上，隔离实验另用独立目录。
 
 ### 何时覆盖和清理
 

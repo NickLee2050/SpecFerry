@@ -1,19 +1,19 @@
 """Replay a dense text decoder subset with SpecFerry's static ports and host state.
 
-Run with python -m tools.reference.rk1828_dense. Supply a shared object built
-from delta_m1.cpp and delta_m1_c_api.cpp for Qwen3.5-9B. This checks FP32
+Use one SDK-free Rust replay process per model. This checks FP32
 before conversion, not RKNN3 quantization or board performance.
 """
 
-import argparse
-import ctypes as ct
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import torch
 from transformers.cache_utils import DynamicCache
 from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
 
+from tools.deploy.export.rk1828.common.planner import plan
 from tools.deploy.export.rk1828.dense import (
     AttentionStep,
     Checkpoint,
@@ -25,56 +25,14 @@ from tools.deploy.export.rk1828.dense import (
 )
 
 
-class DeltaState:
-    def __init__(self, library, layer):
-        self.lib = ct.CDLL(str(library.resolve()))
-        self.handle = ct.c_void_p()
-        self.error = ct.create_string_buffer(512)
-        weights = delta_weights(layer)
-        self.call("specferry_qwen35_9b_delta_open", weights, ct.byref(self.handle))
-
-    def call(self, name, *args):
-        values = []
-        for value in args:
-            if isinstance(value, torch.Tensor):
-                if value.dtype != torch.float32 or not value.is_contiguous() or value.is_cuda:
-                    raise ValueError("Expected contiguous FP32 on CPU")
-                values.extend((ct.c_void_p(value.data_ptr()), ct.c_size_t(value.numel())))
-            else:
-                values.append(value)
-        if getattr(self.lib, name)(*values, self.error):
-            raise RuntimeError(self.error.value.decode())
-
-    def advance(self, projection):
-        output = torch.empty(1, 1, 4096)
-        self.call("specferry_qwen4_delta_advance", self.handle, projection, output)
-        return output
-
-    def snapshot(self):
-        conv = torch.empty(1, 8192, 4)
-        state = torch.empty(1, 32, 128, 128)
-        self.call("specferry_qwen4_delta_snapshot", self.handle, conv, state)
-        return conv, state
-
-    def close(self):
-        self.lib.specferry_qwen4_delta_close.restype = None
-        self.lib.specferry_qwen4_delta_close(self.handle)
+def tensor(worker, value):
+    if value.dtype != torch.float32 or value.device.type != "cpu":
+        raise ValueError("Expected CPU FP32 tensor")
+    worker.stdin.write((" ".join(map(str, value.shape)) + "\n").encode())
+    worker.stdin.write(memoryview(value.contiguous().numpy()).cast("B"))
 
 
-def check(name, actual, expected):
-    if actual.shape != expected.shape or not torch.isfinite(actual).all():
-        raise ValueError(
-            f"Invalid {name} shape or values: {actual.shape}, expected {expected.shape}"
-        )
-    delta = actual - expected
-    relative = delta.norm() / expected.norm().clamp_min(1e-8)
-    peak = delta.abs().max()
-    if not torch.isfinite(relative) or (relative > 1e-4 and peak > 1e-5):
-        raise ValueError(f"{name} relative L2 {relative.item():g}, max abs {peak.item():g}")
-    return {"relative_l2": relative.item(), "max_abs": peak.item()}
-
-
-def inputs(source, rows):
+def inputs(source, rows, worker):
     hidden = source.tensor("embed_tokens.weight", rows)[None]
     if not source.gemma:
         return hidden, None
@@ -93,29 +51,34 @@ def inputs(source, rows):
     token_ple = (
         table.view(1, len(rows), cfg.num_hidden_layers, -1) * cfg.hidden_size_per_layer_input**0.5
     )
-    check("per-layer inputs", ple, model.project_per_layer_inputs(hidden, token_ple))
+    worker.stdin.write(b"ple\n")
+    tensor(worker, ple)
+    tensor(worker, model.project_per_layer_inputs(hidden, token_ple))
     return hidden, ple
 
 
-def replay_delta(layer, hidden, cache, library):
+def replay_delta(layer, hidden, cache, worker):
     projection = DeltaProjection(layer)
     output = DeltaOutput(layer)
-    state = DeltaState(library, layer)
-    try:
-        rows = [output(x, state.advance(projection(x))) for x in hidden.split(1, dim=1)]
-        conv, recurrent = state.snapshot()
-        checks = dict(
-            convolution=check("convolution", conv, cache.conv_states[0]),
-            recurrence=check("recurrence", recurrent, cache.recurrent_states[0]),
-        )
-        return torch.cat(rows, dim=1), checks
-    finally:
-        state.close()
+    rows = hidden.split(1, dim=1)
+    worker.stdin.write(b"delta\n")
+    tensor(worker, delta_weights(layer))
+    for x in rows:
+        tensor(worker, projection(x))
+    tensor(worker, cache.conv_states[0])
+    tensor(worker, cache.recurrent_states[0])
+    worker.stdin.flush()
+    mixed = torch.empty(1, len(rows), 4096, dtype=torch.float32)
+    if worker.stdout.readinto(memoryview(mixed.numpy()).cast("B")) != mixed.nbytes:
+        raise ValueError("Incomplete DeltaNet output")
+    blocks = mixed.split(1, dim=1)
+    return torch.cat([output(x, y) for x, y in zip(rows, blocks, strict=True)], dim=1)
 
 
-def replay_attention(layer, index, hidden, rotary, ple, capacity, banks, cache):
+def replay_attention(layer, index, hidden, rotary, ple, capacity, banks, cache, owner, worker):
     cfg = layer.self_attn.config
-    owner = cache_owner(cfg, index)
+    if owner is None:
+        owner = cache_owner(cfg, index)
     step = AttentionStep(layer)
     if step.shared and owner not in banks:
         raise ValueError(f"Layer {index} needs the history of layer {owner}")
@@ -141,25 +104,25 @@ def replay_attention(layer, index, hidden, rotary, ple, capacity, banks, cache):
             rows.append(result[0])
             for bank, row in zip(banks[index], result[1:], strict=True):
                 bank[:, :, pos : pos + 1].copy_(row)
-    checks = {}
+    worker.stdin.write(b"shared\n" if step.shared else b"kv\n")
     if not step.shared:
-        for name, bank, ref in zip(
-            ("key", "value"), banks[index], (cache.keys, cache.values), strict=True
-        ):
-            checks[name] = check(name, bank[:, :, : hidden.shape[1]], ref)
-    return torch.cat(rows, dim=1), checks
+        for bank, ref in zip(banks[index], (cache.keys, cache.values), strict=True):
+            tensor(worker, bank[:, :, : hidden.shape[1]])
+            tensor(worker, ref)
+    return torch.cat(rows, dim=1)
 
 
 @torch.no_grad()
-def replay(source_for, layers, rows, capacity, library):
+def replay(source_for, layers, rows, capacity, worker):
     source = source_for(0)
     cfg = source.config
-    hidden, ple = inputs(source, rows)
+    hidden, ple = inputs(source, rows, worker)
     baseline = hidden
     cache = DynamicCache(config=cfg)
     banks, shared = {}, {}
     positions = torch.arange(len(rows))[None]
     mask = torch.zeros(1, 1, len(rows), len(rows)).masked_fill(positions > positions.T, -10000)
+    reports = []
     for index in layers:
         checkpoint = source_for(index)
         layer = checkpoint.layer(index)
@@ -181,9 +144,10 @@ def replay(source_for, layers, rows, capacity, library):
 
             layer.experts = PackedExperts(layer.experts)
         if delta:
-            hidden, checks = replay_delta(layer, hidden, cache.layers[index], library)
+            hidden = replay_delta(layer, hidden, cache.layers[index], worker)
         else:
-            hidden, checks = replay_attention(
+            owner = source.profile["layers"][index]["owner"]
+            hidden = replay_attention(
                 layer,
                 index,
                 hidden,
@@ -191,44 +155,51 @@ def replay(source_for, layers, rows, capacity, library):
                 per_layer,
                 capacity,
                 banks,
-                None if cache_owner(cfg, index) != index else cache.layers[index],
+                None if owner != index else cache.layers[index],
+                owner,
+                worker,
             )
-        checks["hidden"] = check(f"layer {index}", hidden, baseline)
-        print(json.dumps(dict(layer=index, tokens=len(rows), **checks)), flush=True)
+        tensor(worker, hidden)
+        tensor(worker, baseline)
+        worker.stdin.flush()
+        report = worker.stdout.readline()
+        if not report.endswith(b"\n"):
+            raise ValueError(f"Missing reference report at layer {index}")
+        reports.append(json.loads(report))
+    return reports
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--layers", type=int, nargs="+", required=True)
-    parser.add_argument("--ids", type=Path, required=True)
-    parser.add_argument(
-        "--fixtures",
-        type=Path,
-        help="Prefix of <prefix>-<layer>.safetensors with embedding rows in prompt order",
-    )
-    parser.add_argument("--delta-library", type=Path)
-    parser.add_argument("--capacity", type=int, choices=(128, 512), default=128)
-    args = parser.parse_args()
-    ids = [int(token) for token in args.ids.read_text().split()]
-    if not 2 <= len(ids) < args.capacity or sorted(set(args.layers)) != args.layers:
-        parser.error("Expected 2 to capacity-1 tokens and strictly increasing layers")
+def execute(args):
+
+    def fixture(i):
+        return Path(f"{args.fixtures}-{i}.safetensors") if args.fixtures else None
+
+    source = Checkpoint(Path(args.checkpoint), fixture(0))
 
     def source_for(i):
-        return Checkpoint(
-            args.checkpoint, Path(f"{args.fixtures}-{i}.safetensors") if args.fixtures else None
-        )
+        if not args.fixtures or i == 0:
+            return source
+        return Checkpoint(Path(args.checkpoint), fixture(i))
 
-    if not source_for(0).gemma and not args.delta_library:
-        parser.error("Qwen requires --delta-library")
-    replay(
-        source_for,
-        args.layers,
-        list(range(len(ids))) if args.fixtures else ids,
-        args.capacity,
-        args.delta_library,
+    if sys.byteorder != "little":
+        raise ValueError("Replay requires little-endian FP32 data")
+    rows = plan(
+        "reference",
+        action="dense",
+        ids=args.ids,
+        layers=args.layers,
+        fixtures=args.fixtures is not None,
+        capacity=args.capacity,
+        vocabulary=source.config.vocab_size,
+        owners=[layer["owner"] for layer in source.profile["layers"]],
     )
-
-
-if __name__ == "__main__":
-    main()
+    runner = args.runner or (
+        Path(__file__).resolve().parents[2]
+        / "build/intermediate/cargo/release/specferry_rk1828_dense_reference"
+    )
+    command = [runner, str(len(rows)), *map(str, args.layers)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+        reports = replay(source_for, args.layers, rows, args.capacity, worker)
+    if worker.returncode:
+        raise subprocess.CalledProcessError(worker.returncode, command)
+    return reports

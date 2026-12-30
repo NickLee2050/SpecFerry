@@ -1,9 +1,12 @@
 //! Build the next turn from actual answer IDs, including template edits to history.
 mod evidence;
 
-use super::{error, Query, Report};
+use super::{
+  checkpoint::{trim, CHECKPOINT, STOP_IDS},
+  error, Query, Report, TextTokenizer,
+};
 use clap::Args;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use serde_json::json;
 use specferry_inference::prefill::PromptPlan;
 use std::{
@@ -11,11 +14,7 @@ use std::{
   io::Write,
   os::unix::fs::OpenOptionsExt,
   path::{Path, PathBuf},
-  process::{Command, Stdio},
 };
-
-pub(super) const CHECKPOINT: &str = "Qwen/Qwen3.5-9B@c202236235762e1c871ad0ccb60c8ee5ba337b9a";
-const STOP_IDS: [u32; 2] = [248046, 248044];
 
 #[derive(Args, Default)]
 pub(super) struct Options {
@@ -39,8 +38,6 @@ pub(super) struct Options {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Dialogue {
-  #[serde(skip)]
-  checkout: Option<PathBuf>,
   task: String,
   split: String,
   source: String,
@@ -55,7 +52,7 @@ struct Turn {
   cap: usize,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct Rendered {
   prompt: Option<Vec<u32>>,
   user_tokens: usize,
@@ -67,14 +64,6 @@ struct Rendered {
 }
 
 impl Dialogue {
-  pub(crate) fn from_plan(path: &Path, root: &Path) -> Query<Self> {
-    let mut script = Self::read(path)?;
-    if !root.as_os_str().is_empty() {
-      script.checkout = Some(root.to_owned());
-    }
-    Ok(script)
-  }
-
   pub(crate) fn read(path: &Path) -> Query<Self> {
     // TOML's full error message contains the source line. Keep private text off stderr.
     let script: Self = toml::from_str(&fs::read_to_string(path).map_err(error)?)
@@ -97,12 +86,7 @@ impl Dialogue {
     Ok(script)
   }
 
-  fn render(
-    &self,
-    tokenizer: &Path,
-    answers: &[Vec<u32>],
-    show_answers: bool,
-  ) -> Query<Vec<Rendered>> {
+  fn validate(&self, answers: &[Vec<u32>], show_answers: bool) -> Query<()> {
     if show_answers && self.source != "authored" {
       return Err("Only locally authored dialogues may show answer text".into());
     }
@@ -114,107 +98,80 @@ impl Dialogue {
         return Err(format!("Missing or over-cap answer at turn {}", index + 1));
       }
     }
-    let users: Vec<_> = self.turns.iter().map(|t| &t.user).collect();
-    let request = json!({"users":users, "answers":answers, "show_answers":show_answers});
-    let turns: Vec<Rendered> = tokenize_at(tokenizer, request, self.checkout.as_deref())?;
-    let invalid = turns.last().is_some_and(|turn| turn.invalid.is_some());
-    if (invalid && turns.len() != answers.len())
-      || (!invalid && turns.len() != self.turns.len())
-      || turns.iter().enumerate().any(|(i, t)| {
-        t.prompt.is_some() != (i <= answers.len())
-          || t
-            .prompt
-            .as_ref()
-            .is_some_and(|p| p.is_empty() || p.len() != t.base_tokens)
-      })
-    {
-      return Err("Incomplete tokenizer response".into());
+    Ok(())
+  }
+
+  fn render(&self, tok: &TextTokenizer, answers: &[Vec<u32>], show: bool) -> Query<Vec<Rendered>> {
+    // The rendering paths take either no answers or an already validated answer set.
+    let mut turns = Vec::with_capacity(self.turns.len());
+    let mut history = Vec::new();
+    for (i, turn) in self.turns.iter().enumerate() {
+      let user_tokens = tok.question_len(&turn.user)?;
+      let ids = tok.prompt(&history, &turn.user)?;
+      // Future framing costs are estimates only. Never export a synthetic prompt.
+      let mut row = Rendered {
+        user_tokens,
+        base_tokens: ids.len(),
+        prompt: (i <= answers.len()).then_some(ids),
+        ..Default::default()
+      };
+      let mut text = String::new();
+      if let Some(answer) = answers.get(i) {
+        match tok.answer(answer) {
+          Err(issue) => {
+            row.invalid = Some(issue.into());
+            turns.push(row);
+            break;
+          }
+          Ok(content) => text = content,
+        }
+        let chars: Vec<_> = trim(&text).chars().collect();
+        row.characters = Some(chars.len());
+        row.repeated = Some(repeated(&chars));
+        row.answer = show.then(|| text.clone());
+      }
+      history.push((turn.user.as_str(), text));
+      turns.push(row);
     }
     Ok(turns)
   }
-}
 
-pub(super) fn tokenize<T: DeserializeOwned>(
-  tokenizer: &Path,
-  request: serde_json::Value,
-) -> Query<T> {
-  tokenize_at(tokenizer, request, None)
-}
+  /// Build the real first prompt and compute framing costs in a single pass.
+  pub(crate) fn preview(&self, tok: &TextTokenizer) -> Query<(Vec<u32>, Vec<(usize, usize)>)> {
+    let mut rows = self.render(tok, &[], false)?;
+    let first = rows[0].prompt.take().ok_or("Missing initial prompt")?;
+    let costs = rows
+      .iter()
+      .zip(&self.turns)
+      .map(|(r, t)| (r.base_tokens, t.cap))
+      .collect();
+    Ok((first, costs))
+  }
 
-fn tokenize_at<T: DeserializeOwned>(
-  tokenizer: &Path,
-  request: serde_json::Value,
-  checkout: Option<&Path>,
-) -> Query<T> {
-  let mut command = Command::new("python3");
-  if std::env::var_os("SPECFERRY_TOKENIZER_LIB").is_none() {
-    if let Some(root) = checkout
-      .map(Path::to_owned)
-      .or_else(|| crate::common::locate(None).ok())
-    {
-      let settings =
-        crate::config::settings(&root).map_err(|_| "Invalid local project settings")?;
-      if let Some(dir) = settings
-        .get("benchmark")
-        .and_then(|v| v.get("tokenizer-lib"))
-      {
-        let dir = Path::new(dir.as_str().ok_or("Expected a tokenizer-lib directory")?);
-        let library = root.join(dir).canonicalize().map_err(error)?;
-        if !dir.is_relative() || library == root || !library.starts_with(&root) || !library.is_dir()
-        {
-          return Err("Expected a project-relative tokenizer-lib directory".into());
-        }
-        command.env("SPECFERRY_TOKENIZER_LIB", library);
-      }
+  /// Re-render only the current turn. All questions were checked during preview.
+  pub(crate) fn prompt(&self, tok: &TextTokenizer, answers: &[Vec<u32>]) -> Query<Vec<u32>> {
+    self.validate(answers, false)?;
+    let next = self
+      .turns
+      .get(answers.len())
+      .ok_or("No unanswered dialogue turn")?;
+    let mut history = Vec::with_capacity(answers.len());
+    for (index, (turn, answer)) in self.turns.iter().zip(answers).enumerate() {
+      let text = tok
+        .answer(answer)
+        .map_err(|issue| format!("Unusable answer at turn {} ({issue})", index + 1))?;
+      history.push((turn.user.as_str(), text));
     }
+    tok.prompt(&history, &next.user)
   }
-  let mut child = command
-    .args(["-I", "-B", "-c", include_str!("qwen35_template.py")])
-    .arg(tokenizer)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(error)?;
-  let input = child.stdin.take().expect("piped tokenizer input");
-  let sent = serde_json::to_writer(input, &request);
-  let output = child.wait_with_output().map_err(error)?;
-  if !output.status.success() {
-    let cause = match output.status.code() {
-      Some(2) => "Python needs tokenizers and Jinja2 from requirements-reference.txt",
-      Some(3) => "Missing or mismatched Qwen3.5-9B tokenizer or chat template",
-      Some(4) => "Invalid dialogue text, empty answer, control token or incomplete UTF-8",
-      _ => "Failed to tokenize dialogue",
-    };
-    return Err(cause.into());
-  }
-  sent.map_err(error)?;
-  serde_json::from_slice(&output.stdout).map_err(|_| "Invalid tokenizer response".into())
 }
 
-impl Dialogue {
-  pub(crate) fn preview(&self, tokenizer: &Path) -> Query<Vec<(usize, usize)>> {
-    let rows = self.render(tokenizer, &[], false)?;
-    Ok(
-      rows
-        .iter()
-        .zip(&self.turns)
-        .map(|(r, t)| (r.base_tokens, t.cap))
-        .collect(),
-    )
-  }
-
-  /// Re-render the frozen dialogue. Admission belongs to the scheduler.
-  pub(crate) fn prompt(&self, tokenizer: &Path, answers: &[Vec<u32>]) -> Query<Vec<u32>> {
-    let mut turns = self.render(tokenizer, answers, false)?;
-    if let Some(issue) = turns.last().and_then(|t| t.invalid.as_deref()) {
-      return Err(format!("Unusable answer at turn {} ({issue})", turns.len()));
-    }
-    turns
-      .get_mut(answers.len())
-      .and_then(|turn| turn.prompt.take())
-      .ok_or_else(|| "No unanswered dialogue turn".into())
-  }
+fn repeated(chars: &[char]) -> bool {
+  (4..=32.min(chars.len() / 3)).any(|n| {
+    chars
+      .windows(3 * n)
+      .any(|t| t[..n] == t[n..2 * n] && t[..n] == t[2 * n..])
+  })
 }
 
 fn save_prompt(path: &Path, ids: &[u32]) -> Query<()> {
@@ -383,7 +340,12 @@ impl Options {
       .map(evidence::read)
       .transpose()?
       .unwrap_or_default();
-    let turns = dialogue.render(tokenizer, &answers, self.show_answers)?;
+    dialogue.validate(&answers, self.show_answers)?;
+    let turns = dialogue.render(
+      &TextTokenizer::load(tokenizer)?,
+      &answers,
+      self.show_answers,
+    )?;
     let mut report = summarize(&dialogue, &turns, &answers, capacity, width, tail)?;
     if !records.is_empty() {
       evidence::validate(&records, &turns, &answers, width, &mut report)?;
@@ -517,11 +479,19 @@ mod tests {
   }
 
   #[test]
+  fn repetition_is_counted_in_characters_not_bytes() {
+    assert!(repeated(
+      &"a你好\nb你好\nb你好\nb!".chars().collect::<Vec<_>>()
+    ));
+    assert!(!repeated(&"abcabcabc".chars().collect::<Vec<_>>()));
+  }
+
+  #[test]
   fn never_echo_imported_or_adapted_content() {
     let mut script = fixture("qa");
     for source in ["public", "adapted"] {
       script.source = source.into();
-      let error = script.render(Path::new("."), &[], true).err().unwrap();
+      let error = script.validate(&[], true).unwrap_err();
       assert_eq!(
         error,
         "Only locally authored dialogues may show answer text"

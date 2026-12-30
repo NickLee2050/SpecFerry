@@ -18,7 +18,7 @@ SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
 ```sh
 specferry manage workspace --test --dry-run
 specferry manage workspace --test
-specferry manage workspace --test --debug --filter graph_chain
+make test-cli FILTER=queue_paths
 ```
 
 C++ 或 Python 检查前，用 `specferry compile program --name runtime --target native --dry-run`
@@ -32,8 +32,7 @@ cmake -G Ninja -S . -B build/intermediate/cmake/host/default/release -DSPECFERRY
 cmake --build build/intermediate/cmake/host/default/release
 python -m unittest discover -s tests -t .
 ctest --test-dir build/intermediate/cmake/host/default/release -L cpu --output-on-failure
-python tools/format/python.py --check
-python tools/format/cpp.py --check
+specferry manage workspace --check-format
 ```
 
 Python 测试覆盖包、来源及端口完整性，生成策略与 token 数、数值验收、内存预算及恢复规则。

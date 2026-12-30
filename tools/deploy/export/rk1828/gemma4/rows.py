@@ -1,22 +1,18 @@
-"""Export fixed-row Gemma4 attention or a shared M128/M1 graph for Gemma4-12B."""
+"""Export Gemma4 attention with fixed rows or shared M128/M1 weights."""
 
-import argparse
-import json
 from pathlib import Path
 
 import torch
 from torch import nn
 
 from ..common.compiler import compile_onnx, fp16_ports
-from ..dense import AttentionStep, Checkpoint, cache_owner, export_step
-from .bank import e4b_packed
+from ..dense import AttentionStep, Checkpoint, attention_inputs, export_step
 
 CAPACITY = 128
 ROWS = (1, 16, 48, 64)
 HIDDEN = 2560
 PLE = 256
 HEADS = 2
-UNIFIED_ROWS = (64, 128)
 
 
 class PackedAttention(nn.Module):
@@ -68,102 +64,82 @@ def pack_inputs(hidden, cos, sin, key, value, mask, ple=None):
     }
 
 
+def prepare_attention(source, layer, index, rows, graph):
+    step = AttentionStep(layer)
+    mask = causal_mask(rows, 0, step.shared, graph["capacity"], window=graph["window"])
+    inputs = attention_inputs(source, index, graph, rows, mask)
+    if not graph["packed"]:
+        return step, inputs
+    module = PackedAttention(
+        step,
+        graph.get("rotary_width", inputs["cos"].size(-1)),
+        hidden=source.config.hidden_size,
+        heads=graph["cache"][1],
+        ple=getattr(source.config, "hidden_size_per_layer_input", 0),
+        capacity=graph["capacity"],
+    )
+    return module, pack_inputs(**inputs)
+
+
 @torch.no_grad()
 def export_layer(
-    source, index, target, rows, packed, precision, *, capacity=None, packed_producers=False
+    source,
+    index,
+    target,
+    rows,
+    packed,
+    precision,
+    *,
+    capacity=None,
+    packed_producers=False,
 ):
     cfg = source.config
-    if not source.gemma or cfg.enable_moe_block or source.fixture is not None:
-        raise ValueError("Expected a full dense Gemma4 checkpoint")
-    if capacity is None:
-        capacity = 512 if source.unified else CAPACITY
-    if not 0 <= index < cfg.num_hidden_layers:
-        raise ValueError("Invalid dense Gemma4 layer")
-    if source.unified:
-        if capacity not in (512, 1024, 2048) or rows not in UNIFIED_ROWS or packed_producers:
-            raise ValueError("Expected Gemma4-12B M64 or M128 at C512 or larger")
-    else:
-        packed = e4b_packed(index, capacity, rows, packed, packed_producers)
-    step = AttentionStep(source.layer(index))
-    owner = cache_owner(cfg, index)
-    attn = step.layer.self_attn
-    width = attn.head_dim
-    local = index % 6 != 5
-    heads = (8 if local else 1) if source.unified else HEADS
-    ple = cfg.hidden_size_per_layer_input
-    if (
-        cfg.num_attention_heads // attn.num_key_value_groups != heads
-        or width != (256 if local else 512)
-        or owner != (index if source.unified else min(index, 22 if local else 23))
-        or cfg.layer_types[index] != ("sliding_attention" if local else "full_attention")
-        or (local and cfg.sliding_window != (1024 if source.unified else 512))
-        or step.shared != (owner != index)
-    ):
-        raise ValueError("Unexpected dense Gemma4 attention layout")
-
-    cos, sin = source.rotary(index, torch.arange(rows).unsqueeze(0))
-    cache = torch.zeros(1, heads, capacity if step.shared else capacity - rows, width)
-    inputs = dict(
-        hidden=torch.zeros(1, rows, cfg.hidden_size),
-        cos=cos,
-        sin=sin,
-        key=cache,
-        value=cache.clone(),
-        mask=causal_mask(
-            rows, 0, step.shared, capacity, window=cfg.sliding_window if local else None
-        ),
+    graph = source.graph(
+        "rows",
+        index,
+        rows,
+        capacity,
+        precision,
+        packed=packed,
+        packed_producers=packed_producers,
     )
-    if ple:
-        inputs["ple"] = torch.zeros(1, rows, ple)
-    module = step
-    if packed:
-        inputs = pack_inputs(**inputs)
-        module = PackedAttention(
-            step, width, hidden=cfg.hidden_size, heads=heads, ple=ple, capacity=capacity
-        )
-    outputs = ("result",) if packed or step.shared else ("result", "new_key", "new_value")
+    module, inputs = prepare_attention(source, source.layer(index), index, rows, graph)
+    outputs = graph["outputs"]
+    directory = target / "attention"
     target.mkdir()
-    export_step(target / "attention", module, inputs, outputs, 1, precision)
+    export_step(directory, module, inputs, outputs, 1, precision)
     info = dict(
         model=cfg.model_type,
         layer=index,
         rows=rows,
-        packed=packed,
-        capacity=capacity,
+        packed=graph["packed"],
+        capacity=graph["capacity"],
         precision=precision,
         cores=1,
         fixture=False,
         kind=cfg.layer_types[index],
-        cache_owner=owner,
-        cache_shape=list(cache.shape),
+        cache_owner=graph["owner"],
+        cache_shape=graph["cache"],
         inputs={name: list(value.shape) for name, value in inputs.items()},
         outputs=outputs,
     )
-    (target / "layer.json").write_text(json.dumps(info, indent=2) + "\n")
+    return info
 
 
 @torch.no_grad()
 def export_pair(source, index, target, precision, capacity=512):
     """Make both the query length and the complementary KV length symbolic."""
-    if not source.unified or source.fixture is not None or not 0 <= index < 48:
-        raise ValueError("A shape pair requires a complete Gemma4-12B layer")
-    if precision not in ("w4a16", "w6a16", "w8a16"):
-        raise ValueError("A shape pair requires an explicit weight precision")
-    if capacity not in (512, 1024, 2048) or source.config.sliding_window != 1024:
-        raise ValueError("Unexpected Gemma4-12B capacity or local window")
-    heads, width = (8, 256) if index % 6 != 5 else (1, 512)
+    graph = source.graph("pair", index, 128, capacity, precision)
+    _, heads, _, width = graph["cache"]
     module = PackedAttention(
         AttentionStep(source.layer(index)),
         width,
-        hidden=3840,
+        hidden=source.config.hidden_size,
         heads=heads,
         ple=0,
         capacity=capacity,
     )
-    shapes = [
-        [[1, rows, 3840 + 2 * width + capacity], [1, 2 * heads, capacity - rows, width]]
-        for rows in (1, 128)
-    ]
+    shapes = graph["shapes"]
     names = ("bundle", "history")
     target.mkdir()
     model = target / "model.onnx"
@@ -189,53 +165,21 @@ def export_pair(source, index, target, precision, capacity=512):
     metadata = dict(
         model=source.config.model_type, layer=index, precision=precision, capacity=capacity
     )
-    (target / "pair.json").write_text(json.dumps(metadata) + "\n")
+    return metadata
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("layer", type=int)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--rows", type=int, choices=sorted(set(ROWS + UNIFIED_ROWS)), required=True)
-    parser.add_argument("--capacity", type=int, choices=(128, 512, 1024, 2048))
-    ports = parser.add_mutually_exclusive_group()
-    ports.add_argument("--packed", action="store_true")
-    ports.add_argument(
-        "--shape-pair", action="store_true", help="Packed M128/M1 with one weight file"
-    )
-    ports.add_argument("--packed-producers", action="store_true", help="Keep E4B readers separate")
-    parser.add_argument(
-        "--precision",
-        choices=("w4a16", "w6a16", "w8a16"),
-        help="Choose group-32 weights. Shape pairs require an explicit precision.",
-    )
-    args = parser.parse_args()
+def execute(args):
+    source = Checkpoint(Path(args.checkpoint))
+    target = Path(args.output)
     if args.shape_pair:
-        if args.rows != 128 or args.capacity not in (512, 1024, 2048):
-            parser.error("Use --rows 128 and C512 or larger with --shape-pair")
-        export_pair(
-            Checkpoint(args.checkpoint), args.layer, args.output, args.precision, args.capacity
-        )
-        return
-    if args.precision in ("w6a16", "w8a16") and (
-        args.capacity not in (512, 1024, 2048)
-        or not ((args.rows == 1 and args.packed) or (args.rows == 128 and args.packed_producers))
-    ):
-        parser.error(
-            "E4B W6 and W8 require C512 or larger with packed M1 or M128 with packed producers"
-        )
-    export_layer(
-        Checkpoint(args.checkpoint),
+        return export_pair(source, args.layer, target, args.precision, args.capacity)
+    return export_layer(
+        source,
         args.layer,
-        args.output,
+        target,
         args.rows,
         args.packed,
         args.precision,
         capacity=args.capacity,
         packed_producers=args.packed_producers,
     )
-
-
-if __name__ == "__main__":
-    main()

@@ -6,30 +6,27 @@
   },
   "tasks": [
     {
-      "label": "SpecFerry: first build",
-      "type": "process",
-      "command": "${input:bootstrapCargo}",
-      "args": [
-        "run", "--locked", "--release", "-p", "specferry", "--",
-        "manage", "workspace", "--publish-cli"
-      ],
-      "group": "build",
-      "problemMatcher": []
-    },
-    {
       "label": "SpecFerry: build CLI",
       "type": "process",
-      "command": "specferry",
-      "args": ["compile", "program", "--name", "cli", "--target", "native"],
-      "group": "build",
+      "command": "make",
+      "args": ["cli"],
+      "group": { "kind": "build", "isDefault": true },
       "problemMatcher": []
     },
     {
       "label": "SpecFerry: build debug CLI",
       "type": "process",
-      "command": "specferry",
-      "args": ["compile", "program", "--name", "cli", "--target", "native", "--debug"],
+      "command": "make",
+      "args": ["cli-debug"],
       "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "SpecFerry: test CLI",
+      "type": "process",
+      "command": "make",
+      "args": ["test-cli"],
+      "group": "test",
       "problemMatcher": []
     },
     {
@@ -39,14 +36,6 @@
       "args": ["manage", "workspace", "--test"],
       "group": "test",
       "problemMatcher": []
-    }
-  ],
-  "inputs": [
-    {
-      "id": "bootstrapCargo",
-      "type": "promptString",
-      "description": "Cargo executable for the first build (cargo or a versioned command)",
-      "default": "cargo"
     }
   ]
 }

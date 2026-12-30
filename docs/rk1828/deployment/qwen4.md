@@ -25,75 +25,24 @@ The [capacity estimates](../experiments/qwen4-capacity.md) cover other model siz
 
 ## Board build
 
-Use CMake, Ninja, a C++17 compiler, Cargo, Rust 1.85 or later and the matching RKNN3
-runtime and headers. The board binary reads token IDs. Model conversion, tokenization
-and CPU reference generation happen separately. Run `cargo fetch --locked` once before offline builds.
-使用[后端实现对照](../../specferry.md#后端实现对照)中的 CLI 命令构建 Qwen4 和 Gemma Session。
-先运行 `specferry compile program --name runtime --target rk1828 --implementation all --dry-run`
-检查计划，确认后去掉 `--dry-run`。下例手动构建 C++ 桥接库，使用本地归档的 RKNN3 1.2.0
-头文件和系统运行库，需先让终端找到 Cargo。
-
-```bash
-build_dir="$PWD/.cache/build/rk1828-bridge"
-cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSPECFERRY_TARGET=rk1828 -DSPECFERRY_BUILD_RK1828_RUST=ON \
-  -DRKNN3_INCLUDE_DIR="$PWD/.cache/rk1828/sdk-1.2.0/include"
-cmake --build "$build_dir"
-ctest --test-dir "$build_dir" --output-on-failure
-SPECFERRY_RK1828_BRIDGE_DIR="$build_dir/bin" \
-  LD_LIBRARY_PATH="$build_dir/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  cargo test --offline --locked --release --lib --bin specferry_rk1828_qwen4_generate \
-  --manifest-path framework/devices/rk1828/Cargo.toml --target-dir "$build_dir/cargo"
-```
-
-For the C++ backend keep `libspecferry_rk1828_bridge.so` next to each executable. The normal Rust
-build produces the generator. The [diagnostics](../../../framework/devices/rk1828/probes)
-have separate targets. Build one with `cmake --build "$build_dir" --target NAME`,
-or request `specferry_rk1828_rust` to build the generator, five probes and the offline length report.
-Each executable supports `--help` without opening a card.
-
-### Native Rust comparison
-
-Configure a separate build directory with `-DSPECFERRY_NATIVE_RKNN3=ON`.
-This enables Rust runners, direct RKNN3 graph and Session calls, and Rust
-DeltaNet. Install the bindgen CLI and libclang on the build host. Set
-`-DSPECFERRY_BINDGEN=/path/to/bindgen` and `LIBCLANG_PATH` if needed.
-Bindings are generated in Cargo's build directory from the selected headers.
-The generator and all three Session targets keep their executable names.
-The CLI defaults to Rust for the qualified Gemma4-12B W4 Session and Qwen4-9B-A3B
-W6 profiles. Keep explicit C++ controls for comparison. Raw CMake preserves
-its compatible defaults for other users.
-
-For an offline comparison, point `SPECFERRY_RK1828_BRIDGE_DIR` and
-`LD_LIBRARY_PATH` at the control build's library directory. Export
-`RKNN3_INCLUDE_DIR` and, if needed, `BINDGEN`. Run
+需 CMake、Ninja、Cargo、Rust ≥1.85、bindgen、libclang 及配套 RKNN3 头文件与运行库。
+SDK 链接检查及跨平台 CPU 测试还需 C++17 编译器。
+板端读 token ID，转换、分词和 CPU 参考另行运行。
 
 ```sh
-cargo test --offline --locked --release --workspace --features native-sdk,delta-reference-test
+specferry compile program --name runtime --target rk1828 --dry-run
+specferry manage workspace --test --target rk1828 --dry-run
 ```
 
-The reference feature links the old bridge for a three-step comparison of
-DeltaNet outputs and recurrent state. Use `native-sdk,native-delta` instead
-to build without that bridge. Host tests do not validate on-device scheduling,
-callback ordering or throughput. Compare both builds with the same deployment,
-token IDs, precision and supervision before extending native defaults.
+去掉 `--dry-run` 执行。默认 Release，程序位于 `build/runtime/rk1828/rust/release/`。
+一次 Cargo 调用构建[七个运行器](../../../cmake/devices/rk1828/runners.txt)，含稠密生成、Qwen4 生成、
+Qwen3.5 固定与混合宽度生成、Gemma Session 和两个 Qwen Session。RK 执行器只用 Rust。
+Qwen3.5-0.8B 的 `specferry_rk1828_qwen_generate` 支持六组或打包解码器，
+`specferry_rk1828_qwen_mixed` 只供既有诊断，原设备限制不变。
+额外的[诊断目标](../../../framework/devices/rk1828/probes)用
+`cmake --build "$build_dir" --target NAME` 指向已配置的 RK1828 构建目录。
 
-| Target | Purpose |
-| --- | --- |
-| `specferry_rk1828_qwen4_generate` | Complete C128 generation, history reuse, prefill scheduling and tracing |
-| `specferry_rk1828_projection` | [FP16 projection benchmark](#rust-projection-runner) and [isolated MoE](../experiments/qwen4-decode-results.md#real-layer-0-mixture-of-experts) |
-| `specferry_rk1828_pipeline` | [Graph handoff replay](#four-card-pipeline-replay) with explicit state and external inputs |
-| `specferry_rk1828_attention` | [Attention core and complete layer replay](#incremental-w8a16-attention-kv-synchronization) |
-| `specferry_rk1828_delta` | Replay a DeltaNet layer with optional frozen convolution and recurrent states |
-| `specferry_rk1828_output` | Compare mixer logits and selected IDs for fixed hidden rows |
-
-For device comparisons use the same release build, stage placement, package
-and frozen token IDs. Record source changes, binary and SDK identities and
-raw timings in a new ignored directory. Check device availability before
-starting. Run one board process at a time, verify release and inspect kernel
-logs before continuing. Stop on a timeout, failed release or new kernel or
-storage fault. Preserve the evidence.
-
+bindgen 和 libclang 从 RKNN3 头文件生成图与 Session 绑定，写入 Cargo 构建目录。
 ## Reference and component checks
 
 Use [fpga03 for new conversions](inference-roadmap.md#offline-compilation-on-fpga03).
@@ -203,10 +152,7 @@ The canonical indices, checkpoint buffers and expected BF16 embedding vectors ar
 ## Runtime and package scope
 
 The Rust generator owns placement, request state, embedding lookup, n-gram history,
-sampling and handoffs. The [C++ bridge](../../../framework/devices/rk1828/graph/graph_c_api.h) exposes
-bound ports and synchronous graph operations. The host updates sensitive convolution
-and DeltaNet states in FP32. Python on the development host handles checkpoint
-export, the vendor compiler, package assembly and the independent CPU reference.
+[Rust 图接口](../../../framework/devices/rk1828/graph/native.rs)直接绑定 SDK。主机以 FP32 更新卷积及 DeltaNet 状态。导出、打包和参考校验见[离线工具](../../specferry.md#rk1828-离线导出与参考)。
 
 | Backend | Decoder precision | Vocabulary head | Verified scope |
 | --- | --- | --- | --- |
@@ -290,12 +236,7 @@ per graph step in both prefill and decode. The manifest starts with
 The last two stanzas follow the decoder rows. Asset paths resolve relative to the
 manifest. `input-assets/` contains raw checkpoint BF16 embeddings, n-gram metadata,
 and frozen FP16 rotary tables. Build these on fpga03 with
-`tools/deploy/export/rk1828/qwen4_inputs.py` using the pinned reference environment.
-The script verifies the two source shards and records the export digests.
-`tools/deploy/export/rk1828/qwen4_package.py` assembles the verified converter
-output into the manifest layout on fpga03 and records per-card weight sizes and
-file digests. It uses hardlinks within the conversion host's artifact filesystem.
-
+`specferry manage artifacts pack-qwen4-inputs`。转换完成后用 `specferry manage artifacts pack-qwen4` 组装完整包，参数见[命令参考](../../cli/reference.md)。
 The runner spreads single-core decoder graphs across the card's eight cores and
 keeps every graph of a decoder layer on one core. With all graphs pinned to core 0,
 the first W4A16 package failed `MODEL_SETUP` after the first 11 resident graphs.
@@ -362,8 +303,7 @@ phases. Concurrent spans can overlap. With overlapped PLE, `helper_wait_ns`
 is the calling stage's wait for the auxiliary worker. Its concurrent work is
 excluded from the stage's graph and IO counters. Both PLE switches still
 reject four-layer diagnostics and `--compare-pipeline`. The four-layer replay has
-no eligible adjacent pair in its normal layout. Build the generator with
-its matching bridge for PLE exchange, CPU teams and output reservation.
+no eligible adjacent pair in its normal layout.
 
 The [paired placement](../experiments/qwen4-decode-investigation-results.md#borrowing-rows-across-layers)
 uses `--paired-rows` in place of `--adjacent-rows`. It enables 19 device
@@ -573,7 +513,9 @@ block and all decode steps enter the existing single-token path.
 Compile each DeltaNet layer on fpga03 from its pinned M1 `pre.onnx`:
 
 ```sh
-python tools/deploy/export/rk1828/qwen4_delta_prefill.py SOURCE/pre.onnx BANK/layer-00
+specferry manage artifacts rk1828 --json <<'JSON'
+{"task":"qwen","request":{"action":"delta-prefill","source":"SOURCE/pre.onnx","output":"BANK/layer-00"}}
+JSON
 ```
 
 The bank stores `pre/model.rknn`, `pre/model.weight`, `gate/model.rknn`,
@@ -722,7 +664,7 @@ cmake --build build/rk1828-rust --target specferry_rk1828_projection
 build/rk1828-rust/bin/specferry_rk1828_projection DEVICE MODEL_DIR SAMPLES.bin OUTPUTS.bin
 ```
 
-For the C++ backend keep `libspecferry_rk1828_bridge.so` beside the executable. `MODEL_DIR` contains the
+`MODEL_DIR` contains the
 archived FP16 gate projection's `model.rknn` and `model.weight`. The input fixture contains
 16 packed FP16 rows of width 1024. The runner prebinds the `hidden` input and `gate` output,
 warms up while collecting all 16 output rows, and then reports eight timed collections.

@@ -1,5 +1,6 @@
 mod location;
 mod output;
+pub(crate) mod source;
 pub(crate) mod storage;
 
 pub use location::{child, locate, repository, NP_RUNS, RK_RUNS};
@@ -7,10 +8,18 @@ pub(crate) use location::{is_measurement_file, output_dir};
 pub use output::Report;
 
 use clap::Args;
+use sha2::{Digest, Sha256};
+use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type Query<T> = Result<T, String>;
+
+pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
+  let mut hash = Sha256::new();
+  io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+  Ok(format!("{:x}", hash.finalize()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Platform {

@@ -83,6 +83,16 @@ fn main() -> ExitCode {
     eprintln!("error: {msg}");
   }
   let opts = &cli.options;
+  if matches!(cli.command, Command::RkGuard(_)) && !opts.json {
+    // Controllers compare the complete stdout line, including the ordered owner PIDs.
+    if !report.errors.is_empty() {
+      return ExitCode::from(3);
+    }
+    return match report.summary["decision"].as_str() {
+      Some(decision) => page(Ok(format!("{decision}\n"))),
+      None => ExitCode::FAILURE,
+    };
+  }
   if matches!(&cli.command, Command::Manage(Manage::Env(e)) if e.exec) && report.errors.is_empty() {
     return ExitCode::SUCCESS;
   }

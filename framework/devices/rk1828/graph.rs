@@ -1,6 +1,6 @@
-#[cfg_attr(feature = "native-sdk", path = "graph/native.rs")]
-#[cfg_attr(not(feature = "native-sdk"), path = "graph/legacy.rs")]
+#[path = "graph/native.rs"]
 mod backend;
+pub(crate) use backend::fixed::{FixedPort, FixedState, Scalar, TransferOrder};
 
 use crate::timing::Activity;
 use backend::{Binding, Handle};

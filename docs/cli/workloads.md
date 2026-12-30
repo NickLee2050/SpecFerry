@@ -17,10 +17,9 @@ specferry manage workloads --dialogue config/workloads/rewrite.toml --tokenizer 
   --answers "$PRIVATE/answers.jsonl" --export-input "$PRIVATE/second.ids" --json
 ```
 
-命令校验固定版本的 `tokenizer.json` 和 `chat_template.jinja`。使用项目 Python 3.12
-环境中的 `tokenizers` 和 `Jinja2`。本机若另有受信任的依赖目录，可在
-`.specferry/local.toml` 的 `[benchmark]` 内用 `tokenizer-lib` 指向仓库内的相对目录。
-显式传给当前进程的 `SPECFERRY_TOKENIZER_LIB` 优先。分词子进程隔离运行，不改调用方的搜索路径。
+命令直接用 Rust 分词，按检查点的 `tokenizer.json` 和 `chat_template.jinja` 核对版本。
+只支持该版本非思考模式的纯文本对话，当前进程内复用分词器。旧的 `tokenizer-lib` 和
+`SPECFERRY_TOKENIZER_LIB` 不再生效，无需 Python 分词环境。
 默认不显示消息、检查文字、输入和输出 ID。只在自己编写的对话上显式请求查看正文。
 
 [template]: https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/chat_template.jinja
@@ -249,7 +248,7 @@ specferry manage workloads --wildchat "$PRIVATE/wildchat.jsonl" --tokenizer "$QW
 档号 0–3 分别对应 ≤128、129–512、513–2048 和 >2048。
 
 仅在有匹配部署和执行路径的合格速度时才加 `--decode-rate`，单位 tok/s。
-对各轮已有回答长度按[时长规则](../rk1828/models/whole-model-coverage.md#decode-admission)
+对各轮已有回答长度按[时长规则](../rk1828/models/whole-model-coverage.md#decode-准入)
 估算 Decode 超过 60 秒的会话占比。未提供速度则留空。公开回答长度与本机生成长度可能不同，
 该估计不能直接批准任务运行。
 

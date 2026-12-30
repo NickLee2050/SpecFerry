@@ -6,7 +6,6 @@ mod metrics;
 mod plan;
 mod schedule;
 pub(crate) use schedule::experiment::legacy_trim;
-pub use schedule::experiment::work;
 pub(crate) use schedule::order::{edit, next_job};
 pub(crate) use schedule::prefill::expert as measure_expert;
 pub(crate) use schedule::{binding, input_files, preview, supervised};
@@ -26,8 +25,6 @@ pub enum Bench {
   Program(crate::workflow::Request),
   /// Group requests from a TSV or a bounded TOML plan for a synchronous board supervisor.
   Requests(schedule::Schedule),
-  /// Preview or run a supervised implementation comparison.
-  Parity(schedule::experiment::Run),
 }
 
 impl Bench {
@@ -37,7 +34,6 @@ impl Bench {
       Self::Operator(r) => r.run(root, "operators", "bench"),
       Self::Program(r) => r.run(root, "programs", "bench"),
       Self::Requests(s) => s.run(root),
-      Self::Parity(r) => r.start(root).map_err(|e| e.to_string()),
     }
   }
 }

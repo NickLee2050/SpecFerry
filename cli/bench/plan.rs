@@ -149,7 +149,8 @@ fn parse(row: &Value, command: &str, start: i64, end: i64, budget: u64) -> Query
     row["schedule"]
   ]);
   let rate = if output > 1 {
-    (output - 1) as f64 / (wall - first)
+    specferry_inference::metrics::decode_rate(output as usize, first, wall)
+      .ok_or("Invalid Decode timing")?
   } else {
     0.0
   };

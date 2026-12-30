@@ -57,7 +57,7 @@ impl<'a> Fields<'a> {
   }
 }
 
-pub(super) fn parse(text: &str) -> Query<Report> {
+pub(in crate::workflow::history) fn parse(text: &str) -> Query<Report> {
   let mut out = Report::new(&[
     "case",
     "input",

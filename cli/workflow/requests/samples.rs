@@ -1,6 +1,10 @@
 //! Conversation-level summaries. No messages, token IDs, user IDs or block IDs in reports.
-use super::{dialogue, error, File, Path, Query, Report};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use super::{
+  checkpoint::{trim, CHECKPOINT},
+  error, File, Path, Query, Report, TextTokenizer,
+};
+use regex::Regex;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use specferry_inference::metrics::forecast;
 use std::{
@@ -242,7 +246,7 @@ fn summarize_trace(rows: Vec<Trace>, rate: Option<f64>) -> Query<Report> {
 }
 
 // Deserialize only fields needed for content checks, de-duplication and tokenization.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct Conversation {
   language: String,
   turn: usize,
@@ -251,7 +255,7 @@ struct Conversation {
   conversation: Vec<Message>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct Message {
   role: String,
   content: String,
@@ -260,7 +264,6 @@ struct Message {
   redacted: bool,
 }
 
-#[derive(Deserialize)]
 struct Sample {
   language: String,
   task: String,
@@ -268,16 +271,139 @@ struct Sample {
   duplicate: bool,
 }
 
-#[derive(Deserialize)]
 struct Screened {
   sessions: Vec<Sample>,
   excluded: HashMap<String, usize>,
 }
 
+fn exclude(row: &Conversation) -> Option<&'static str> {
+  use std::sync::LazyLock;
+  static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+      r"(?i)@|://|www\.|\d{6,}|\[\s*redacted|<\||</?think>|\b(?:password|ssn|api[_ -]?key|",
+      r"address|phone|passport|bank account|sexual|medical|patient|suicide)\b|</?tool_response>|",
+      r"密码|住址|身份证|电话|病历|患者|自杀|裸照|色情"
+    ))
+    .unwrap()
+  });
+  static ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+      r"(?i)附件|看图|上图|下图|上传的|截图|attached|uploaded|this (?:file|image|photo)|",
+      r"(?:image|file) (?:above|below)|\.(?:pdf|png|jpg|xlsx|docx)\b"
+    ))
+    .unwrap()
+  });
+  if row.toxic || row.redacted {
+    return Some("flagged");
+  }
+  if !matches!(row.language.as_str(), "Chinese" | "English") {
+    return Some("language");
+  }
+  if row.turn == 0 || row.turn.checked_mul(2) != Some(row.conversation.len()) {
+    return Some("incomplete");
+  }
+  let mut seen = HashSet::new();
+  for (i, msg) in row.conversation.iter().enumerate() {
+    if msg.role != ["user", "assistant"][i % 2] {
+      return Some("order");
+    }
+    if i % 2 == 0
+      && (!seen.insert(msg.turn_identifier)
+        || msg.turn_identifier != row.conversation[i + 1].turn_identifier)
+    {
+      return Some("identifier");
+    }
+    if msg.redacted
+      || msg.toxic
+      || trim(&msg.content).is_empty()
+      || SENSITIVE.is_match(&msg.content)
+    {
+      return Some("sensitive_or_empty");
+    }
+    if ATTACHMENT.is_match(&msg.content) {
+      return Some("attachment");
+    }
+  }
+  None
+}
+
+fn category(turns: usize, question: &str) -> &'static str {
+  let text = question.to_lowercase();
+  for (n, task, words) in [
+    (2, "rewrite", &["改写", "润色", "rewrite", "rephrase"][..]),
+    (3, "meeting", &["会议", "纪要", "meeting", "minutes"]),
+    (4, "qa", &["根据", "资料", "材料", "based on", "document"]),
+    (3, "writing", &["撰写", "写一", "生成", "write", "draft"]),
+  ] {
+    if turns == n && words.iter().any(|word| text.contains(word)) {
+      return task;
+    }
+  }
+  "other"
+}
+
+fn measure(tok: &TextTokenizer, messages: &[Message]) -> Query<Vec<Length>> {
+  let mut history = Vec::new();
+  let mut previous: Option<Vec<u32>> = None;
+  let mut lengths = Vec::new();
+  for pair in messages.chunks_exact(2) {
+    let question = &pair[0].content;
+    let answer = &pair[1].content;
+    let mut ids = tok.prompt(&history, question)?;
+    let output = tok.encode(answer)?;
+    let prefix = previous
+      .as_ref()
+      .map(|old| old.iter().zip(&ids).take_while(|(a, b)| a == b).count());
+    lengths.push(Length {
+      input: ids.len(),
+      output: output.len(),
+      prefix,
+    });
+    ids.extend(output);
+    previous = Some(ids);
+    history.push((question.as_str(), answer.clone()));
+  }
+  Ok(lengths)
+}
+
+fn screen(tok: &TextTokenizer, rows: &mut [Conversation]) -> Query<Screened> {
+  let mut excluded = HashMap::new();
+  let mut sessions = Vec::new();
+  let mut seen_ids = HashSet::new();
+  let mut seen_text = HashSet::new();
+  // A shorter snapshot of an existing session must not get another vote.
+  rows.sort_by_key(|row| std::cmp::Reverse(row.turn));
+  for row in rows {
+    if let Some(reason) = exclude(row) {
+      *excluded.entry(reason.to_owned()).or_default() += 1;
+      continue;
+    }
+    let messages = &row.conversation;
+    let ids: Vec<_> = messages
+      .iter()
+      .step_by(2)
+      .map(|m| m.turn_identifier)
+      .collect();
+    let texts: Vec<_> = messages.iter().map(|m| m.content.as_str()).collect();
+    let duplicate = seen_ids.contains(&ids) || seen_text.contains(&texts);
+    for end in 1..=row.turn {
+      seen_ids.insert(ids[..end].to_vec());
+      seen_text.insert(texts[..2 * end].to_vec());
+    }
+    sessions.push(Sample {
+      language: std::mem::take(&mut row.language),
+      task: category(row.turn, texts[0]).into(),
+      turns: measure(tok, messages)?,
+      duplicate,
+    });
+  }
+  Ok(Screened { excluded, sessions })
+}
+
 pub(super) fn wildchat(path: &Path, dir: &Path, rate: Option<f64>) -> Query<Report> {
   let mut out = report(rate)?;
-  let rows = read::<Conversation>(path)?;
-  let result: Screened = dialogue::tokenize(dir, json!({"samples": rows}))?;
+  let mut rows = read::<Conversation>(path)?;
+  let result = screen(&TextTokenizer::load(dir)?, &mut rows)?;
   let all = &result.sessions;
   let kept = all.iter().filter(|s| !s.duplicate);
   let selected = kept.clone().map(|s| &s.turns);
@@ -302,7 +428,7 @@ pub(super) fn wildchat(path: &Path, dir: &Path, rate: Option<f64>) -> Query<Repo
   }
   out.summary = json!({
     "source":"allenai/WildChat-1M", "records":rows.len(), "excluded":result.excluded,
-    "duplicates":all.len()-kept.count(), "checkpoint":dialogue::CHECKPOINT,
+    "duplicates":all.len()-kept.count(), "checkpoint":CHECKPOINT,
     "quantiles":"p25,p50,p75", "offline":true, "estimate_rate":rate,
     "output":"visible_tokens", "task_detection":"keyword_candidates",
     "joint_bin_upper":[128,512,2048,null],

@@ -1,4 +1,5 @@
 //! Recognize numerical traces and partial replays without promoting them to generation.
+mod joint;
 mod prefill;
 
 use super::{error, finite, generation_batch, identifier, origin, read, single_generation};
@@ -26,6 +27,18 @@ pub(super) fn table() -> Report {
     "repeat",
     "prefill_s",
     "history_bytes",
+    "m_bins",
+    "c_bins",
+    "m_blocks",
+    "c_blocks",
+    "single_rows",
+    "baseline",
+    "same_blocks_different_kv",
+    "ttft_x",
+    "wall_x",
+    "decode_x",
+    "kv_saved_pct",
+    "resident",
     "history_us",
     "select_us",
     "numerics",
@@ -50,6 +63,11 @@ pub(super) fn table() -> Report {
     "decode15_ms",
     "tail_ms",
     "mode",
+    "before_us",
+    "traced_us",
+    "after_us",
+    "stable",
+    "exact",
     "graph_us",
     "relay_us",
     "wall_us",
@@ -107,6 +125,27 @@ pub(super) fn metrics(dir: &Path, key: &str, file: &str, report: &mut Report) ->
   identifier(key)?;
   let text = read(dir, file)?;
   let first = text.lines().next().unwrap_or_default();
+  if text
+    .lines()
+    .any(|s| s.starts_with("resident=") && s.contains(" executed="))
+    && (text.contains("\ntrial=0 schedule=") || text.contains("\npartial_equal="))
+  {
+    let info = origin::metadata(dir, key, file)?;
+    report.rows.extend(joint::parse(dir, key, &text, &info)?);
+    return Ok(());
+  }
+  if first.starts_with("mode=") && first.contains(" next_mask=") {
+    let info = origin::metadata(dir, key, file)?;
+    let replay = super::stage_trace::graph_chain::parse(&text)?;
+    for mut row in replay.rows {
+      row["scope"] = replay.summary["scope"].clone();
+      row["status"] = json!("diagnostic");
+      row["mode"] = replay.summary["mode"].clone();
+      origin::apply(&mut row, &info, &Value::Null);
+      report.rows.push(row);
+    }
+    return Ok(());
+  }
   if let Some(records) = prefill::parse(dir, key, &text) {
     let info = origin::metadata(dir, key, file)?;
     for mut row in records? {
