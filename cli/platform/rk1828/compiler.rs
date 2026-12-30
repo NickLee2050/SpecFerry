@@ -109,7 +109,7 @@ pub(crate) fn estimate(name: Option<&str>, html: &str, sizes: &[u64]) -> Query<V
       })
     };
     if let (Some(inputs), Some(outputs)) = (names("inputs"), names("outputs")) {
-      match binding_cost(&model, *weight, &inputs, &outputs) {
+      match binding_cost(&model, *weight, &inputs, &outputs, Layout::Static) {
         Ok(bytes) => output["graph_budget_bytes"] = json!(bytes),
         Err(e) => output["graph_budget_unavailable"] = json!(e),
       }
@@ -118,15 +118,68 @@ pub(crate) fn estimate(name: Option<&str>, html: &str, sizes: &[u64]) -> Query<V
   Ok(output)
 }
 
+/// Only these exact static allocations are eligible for one fewer KV copy.
+fn fixed_kv(inputs: &[Value], [heads, slots, width]: [u64; 3]) -> Query<u64> {
+  if inputs.len() != 6
+    || inputs
+      .iter()
+      .zip(["hidden", "cos", "sin", "key", "value", "mask"])
+      .any(|(p, name)| p["name"] != name)
+  {
+    return Err("Expected separate static key and value inputs".into());
+  }
+  let row = width.checked_mul(16).ok_or("KV width overflow")?;
+  let elements = slots.checked_mul(row).ok_or("KV size overflow")?;
+  let bytes = elements.checked_mul(2).ok_or("KV size overflow")?;
+  for p in &inputs[3..5] {
+    if p["orig_shape"] != json!([1, heads, slots, width])
+      || p["shape"] != json!([1, 1, slots, width, 16])
+      || p["stride"] != json!([elements, elements, row, 16, 1])
+      || p["layout"] != "NC1HWC2"
+      || p["type"] != "float16"
+      || p["plan_core_id"] != 0
+      || p["plan_size"] != bytes
+    {
+      return Err("Unexpected static KV input allocation".into());
+    }
+  }
+  aligned(bytes)?
+    .checked_mul(2)
+    .ok_or_else(|| "KV size overflow".into())
+}
+
 fn aligned(n: u64) -> Query<u64> {
   n.checked_next_multiple_of(4096)
     .filter(|v| *v > 0)
     .ok_or_else(|| "Invalid port size".into())
 }
 
+pub(crate) enum Layout {
+  Static,
+  FixedKv([u64; 3]),
+  // In one two-shape graph, each port is bound once for both shapes.
+  Pair([[Value; 3]; 2]),
+}
+
 /// Account for RKNN3's own peak plus separately bound, page-rounded IO. Do not
 /// substitute the raw IO or task sizes printed by `analyze compilation`.
-fn binding_cost(model: &Value, weight: u64, inputs: &[&str], outputs: &[&str]) -> Query<u64> {
+pub(crate) fn graph_cost(
+  html: &str,
+  weight: u64,
+  inputs: &[&str],
+  outputs: &[&str],
+  layout: Layout,
+) -> Query<u64> {
+  binding_cost(&model_data(html)?, weight, inputs, outputs, layout)
+}
+
+fn binding_cost(
+  model: &Value,
+  weight: u64,
+  inputs: &[&str],
+  outputs: &[&str],
+  layout: Layout,
+) -> Query<u64> {
   if !(1..=1 << 30).contains(&weight) {
     return Err("Graph weight size outside the 1 GiB loader range".into());
   }
@@ -135,7 +188,11 @@ fn binding_cost(model: &Value, weight: u64, inputs: &[&str], outputs: &[&str]) -
   };
   let graphs = list(sub, "compute_graphs")?;
   let configs = list(&model["header"], "io_configs")?;
-  let count = 1;
+  let count = if matches!(layout, Layout::Pair(_)) {
+    2
+  } else {
+    1
+  };
   if graphs.len() != count
     || configs.len() != count
     || model["header"]
@@ -176,16 +233,25 @@ fn binding_cost(model: &Value, weight: u64, inputs: &[&str], outputs: &[&str]) -
       {
         return Err(format!("Invalid port {i}, expected {name} on core 0"));
       }
+      if let Layout::Pair(shapes) = &layout {
+        if io["shape_id"] != shape || shapes[shape].get(i) != Some(&p["shape"]) {
+          return Err(format!("Invalid shape pair port {name}"));
+        }
+      }
       sizes[i] = sizes[i].max(aligned(size(p, "plan_size")?)?);
     }
   }
+  let remove = match layout {
+    Layout::FixedKv(shape) => fixed_kv(list(&configs[0], "inputs")?, shape)?,
+    _ => 0,
+  };
   let io = sizes
     .into_iter()
     .try_fold(0u64, u64::checked_add)
     .ok_or("IO overflow")?;
   peak
     .checked_add(io)
-    .and_then(|n| n.checked_add(io))
+    .and_then(|n| n.checked_add(io.checked_sub(remove)?))
     .and_then(|n| n.checked_add(1 << 18))
     .ok_or_else(|| "Graph budget overflow".into())
 }
@@ -210,19 +276,49 @@ mod tests {
         {"core_index":0,"weights_size":1,"total_size":552*(1 << 20)}]}]}]})
   }
 
-  fn cost(data: &Value) -> Query<u64> {
-    binding_cost(
-      data,
+  fn cost(data: &Value, layout: Layout) -> Query<u64> {
+    graph_cost(
+      &format!("const modelData = {data}"),
       1,
       &["hidden", "cos", "sin", "key", "value", "mask"],
       &["result"],
+      layout,
     )
+  }
+
+  #[test]
+  fn fixed_kv_removes_exactly_one_copy_of_each_checked_input() {
+    let report = kv_report();
+    let fixed = || Layout::FixedKv([2, 1023, 512]);
+    let single = cost(&report, fixed()).unwrap();
+    assert_eq!(single, 552 * (1 << 20) + 2 * 16760832 + 10 * 4096 + 262144);
+    assert_eq!(
+      cost(&report, Layout::Static).unwrap() - single,
+      2 * 16760832
+    );
+    assert!(cost(&report, Layout::FixedKv([8, 1023, 256])).is_err());
+    for key in [
+      "name",
+      "orig_shape",
+      "shape",
+      "stride",
+      "layout",
+      "type",
+      "plan_core_id",
+      "plan_size",
+    ] {
+      for index in [3, 4] {
+        let mut invalid = report.clone();
+        invalid["header"]["io_configs"][0]["inputs"][index][key] = Value::Null;
+        assert!(cost(&invalid, fixed()).is_err(), "{index} {key}");
+      }
+    }
   }
 
   #[test]
   fn refuses_an_extra_graph_or_core_weight_mismatch_and_size_overflow() {
     let original = kv_report();
-    let reject = |v: &Value| assert!(cost(v).is_err());
+    let reject = |v: &Value| assert!(cost(v, Layout::Static).is_err());
     let mut bad = original.clone();
     bad["sub_models"][0]["compute_graphs"]
       .as_array_mut()

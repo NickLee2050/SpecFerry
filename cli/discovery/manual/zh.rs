@@ -31,6 +31,21 @@ pub(super) fn summary(path: &str) -> &'static str {
     "specferry manage env" => "初始化、查看和检查编译主机、目标与运行设备",
     "specferry manage models" => "查看定义或修改模型在本机的可用性，保留数据",
     "specferry manage artifacts" => "列出、获取、暂存或验证部署包，不打开设备",
+    "specferry manage artifacts pack-graphs" => {
+      "打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1"
+    }
+    "specferry manage artifacts pack-12b-bank" => {
+      "组合 Gemma4-12B 的 M64 或 M128 宽图，支持 M128 与 M1 共享权重"
+    }
+    "specferry manage artifacts pack-e4b-bank" => {
+      "打包 Gemma4-E4B 图组，可核对 M1 和 M128 一起常驻时的预算"
+    }
+    "specferry manage artifacts rk1828" => "读取 JSON 请求，处理 RK1828 的 ONNX 图、导出与参考检查",
+    "specferry manage artifacts pack-qwen4-inputs" => "核验分片、复制嵌入并组合旋转位置表",
+    "specferry manage artifacts pack-qwen4" => "打包 Qwen4-9B-A3B C128 四卡通用图",
+    "specferry manage artifacts patch-qwen4" => {
+      "生成 Qwen4 扩容补丁，含替换文件及完整目标包清单，须配合原包使用"
+    }
     "specferry manage artifacts pack-session" => {
       "打包本地 C2048 M128 的 Gemma4-E4B 或分段 Qwen3.5-9B Session"
     }
@@ -48,6 +63,49 @@ pub(super) fn summary(path: &str) -> &'static str {
 }
 
 pub(super) fn description(path: &str, flag: &str) -> &'static str {
+  if path.ends_with("patch-qwen4") {
+    match flag {
+      "base" => return "已验证的 Qwen4 C128 原包，保持不变",
+      "converted" => return "扩容后的十个注意力核心图及元数据目录",
+      "inputs" => return "匹配的旋转位置表及输入资源清单目录",
+      "capacity" => return "新上下文容量，可选 512、1024 或 2048",
+      "output" => return "新补丁目录，不能直接当作完整包验证或部署",
+      _ => {}
+    }
+  }
+  if path.starts_with("specferry manage artifacts pack-") {
+    match flag {
+      "converted" => return "已编译的图、编译报告和导出元数据目录",
+      "output" if path.ends_with("pack-gemma") || path.ends_with("pack-session") => {
+        return "新包目录"
+      }
+      "output" => return "新包目录，图文件须与目标目录位于同一文件系统",
+      "name" => return "与导出图和词表匹配的模型名",
+      "devices" => return "按执行顺序传入四张不同的 PCIe 卡的设备标识",
+      "base" if path.ends_with("pack-12b-bank") => return "已验证的同精度 C512 基础包",
+      "base" if path.ends_with("pack-e4b-bank") => return "已验证的 E4B C128 基础包",
+      "base" => return "已验证、同精度且容量更小的 M1 包",
+      "capacity" => return "编译时的上下文容量",
+      "rows" => return "图的输入行数",
+      "layers" => return "选用宽图的各层编号，不重复，默认全部 48 层",
+      "packed" => return "合并端口",
+      "packed-producers" => return "只合并写入 KV 的层，读取共享 KV 的层保留独立端口",
+      "paired-m1" => return "用此 M1 包检查与 M128 图组一起常驻时的逐核预算",
+      "ple-bank" => return "在 C1024 复用已验证的 C512 M128 逐层嵌入投影",
+      "prefill-only" => return "有宽图的层不再保留 M1，只允许预测一个 token",
+      "resident" => return "按受监护的常驻方案检查 M128 与 M1，须另外检查设备余量",
+      "split-heads" => return "按顺序导出的八份词表切片目录",
+      "pair-precision" => return "启用 M128 和 M1 共用权重，指定编译精度",
+      "reuse-assets" => return "复用已验证的 assets.json，只生成新容量的旋转位置表和元数据",
+      "source" if path.ends_with("pack-qwen4-inputs") => return "已验证的 Qwen4-9B-A3B 检查点",
+      "rotary" => return "与目标容量匹配的旋转位置表目录",
+      "fixed-kv-budget" => {
+        return "仅对 A4B M1 W6 C2048 或 W8 C1024 计一次固定 KV，仍须检查设备余量"
+      }
+      "precision" if !path.ends_with("pack-gemma") => return "解码器编译精度",
+      _ => {}
+    }
+  }
   match (path, flag) {
     ("specferry analyze codebase", "group-by") => "按语言、平台或模块分组，逗号分隔",
     ("specferry analyze codebase", "revision") => "分支、标签或提交，默认取当前工作区",
@@ -135,6 +193,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "cores") => "对比推理核数，与编译并行度无关",
     (_, "plan") => "TOML 默认项，可用 [target-options.<target>] 覆盖",
     (_, "position") => "待执行队列中的位置，从 1 开始",
+    (_, "export-request") => "RK1828 内置导出请求 JSON，输出相对新包目录，与脚本互斥",
     (_, "script") => "受信任的导出器，须在编译机生成 package/SHA256SUMS",
     (_, "enqueue") => "仅提交，不启动执行进程",
     (_, "background") => "启动独立用户服务，返回任务名",

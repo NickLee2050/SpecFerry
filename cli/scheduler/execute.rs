@@ -252,6 +252,7 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
           &t.adapter,
           s.implementation.as_deref(),
           t.local_build_mode(),
+          s.compile_host.as_deref() == Some(crate::remote::HOST),
           false,
         )
       }
@@ -260,6 +261,7 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         memory,
         scratch,
         package,
+        ..
       } => {
         let path = dir.join("export.sh");
         let attempt = dir

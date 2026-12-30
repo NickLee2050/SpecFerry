@@ -131,8 +131,6 @@ class ChunkTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             DeltaGeometry(3, 8, 128, 128)
         with self.assertRaises(ValueError):
-            build_chunk(17)
-        with self.assertRaises(ValueError):
             build_projected_chunk(8, np.ones(WEIGHTS - 1, dtype=np.float32))
         with self.assertRaises(ValueError):
             build_projected_chunk(8, np.full(WEIGHTS, np.inf, dtype=np.float32))

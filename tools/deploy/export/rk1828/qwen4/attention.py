@@ -5,9 +5,7 @@ Each converted precision gets a dedicated directory. The residual and mixer
 graphs do not depend on cache length and are reused by the package builder.
 """
 
-import argparse
 import json
-from itertools import groupby
 from pathlib import Path
 
 import onnx
@@ -25,15 +23,13 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
     repeat_kv,
 )
 
-from ..common.artifacts import GRAPH_FILES, digest
+from ..common.artifacts import digest, record_artifacts
 from ..common.compiler import compile_onnx, fp16_ports
+from ..common.planner import plan
 from .layout import (
-    ATTENTION_LAYERS,
     CHECKPOINT_REVISION,
-    DECODER_PRECISIONS,
-    EXPORT_CAPACITIES,
+    DEFAULT_CAPACITY,
     HIDDEN,
-    checkpoint_revision,
 )
 
 INPUTS = ("hidden", "cos", "sin", "past_k", "past_v", "mask")
@@ -68,24 +64,27 @@ class AttentionStep(nn.Module):
         return output, key_cache, value_cache
 
 
-def load_attention(checkpoint: Path, config, index: int, revision: str = CHECKPOINT_REVISION):
-    """Read only this layer's tensors from the verified local sharded checkpoint."""
-    record = checkpoint / ".verified"
-    if not record.is_file():
-        raise FileNotFoundError("Missing Qwen4 checkpoint verification record")
-    if checkpoint_revision(config) != revision:
-        raise ValueError("Checkpoint does not match the attention export target")
-    weight_map = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
+def load_attention(
+    checkpoint: Path, config, index: int, revision=CHECKPOINT_REVISION, capacity=DEFAULT_CAPACITY
+):
+    """Read only the tensors selected by the checkpoint planner."""
     layer = Qwen4MoeTextAttention(config, index).eval()
     prefix = f"model.layers.{index}.self_attn."
     expected = layer.state_dict()
+    shards = plan(
+        "graph",
+        action="attention",
+        checkpoint=str(checkpoint.resolve()),
+        layer=index,
+        names=list(expected),
+        config=json.loads(config.to_json_string(use_diff=False)),
+        capacity=capacity,
+        revision=revision,
+    )
     tensors = {}
-    entries = sorted((weight_map[prefix + name], name) for name in expected)
-    for filename, group in groupby(entries, key=lambda item: item[0]):
-        if Path(filename).name != filename:
-            raise ValueError(f"Invalid attention shard name {filename}")
+    for filename, names in shards.items():
         with safe_open(checkpoint / filename, framework="pt", device="cpu") as shard:
-            for _, name in group:
+            for name in names:
                 value = shard.get_tensor(prefix + name)
                 if value.dtype != torch.bfloat16 or value.shape != expected[name].shape:
                     raise ValueError(f"Invalid attention checkpoint tensor {prefix + name}")
@@ -126,18 +125,8 @@ def check_prefix(config, step, index: int, capacity: int, prefix: int):
 def export_core(checkpoint: Path, dest: Path, index: int, capacity: int):
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
     config._attn_implementation = "eager"
-    if (
-        index not in ATTENTION_LAYERS
-        or config.layer_types[index] not in ("full_attention", "indexed_attention")
-        or config.hidden_size != HIDDEN
-        or config.num_key_value_heads != 2
-        or config.head_dim != 256
-        or capacity not in EXPORT_CAPACITIES
-        or capacity > config.indexer_budget
-    ):
-        raise ValueError("Unsupported attention layer, geometry or indexer budget")
-    revision = checkpoint_revision(config)
-    step = AttentionStep(load_attention(checkpoint, config, index, revision)).eval()
+    revision = CHECKPOINT_REVISION
+    step = AttentionStep(load_attention(checkpoint, config, index, revision, capacity)).eval()
     errors = {}
     for prefix in (96, capacity - 1):
         inputs, errors[prefix] = check_prefix(config, step, index, capacity, prefix)
@@ -176,24 +165,10 @@ def convert_core(source: Path, precision: str):
         cores=1,
         precision=precision.lower(),
     )
-    artifacts = {name: digest(target / name) for name in GRAPH_FILES}
-    (target / "sha256.json").write_text(json.dumps(artifacts, indent=2) + "\n")
+    record_artifacts(target)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--layer", type=int, choices=ATTENTION_LAYERS, required=True)
-    parser.add_argument("--capacity", type=int, choices=EXPORT_CAPACITIES, required=True)
-    parser.add_argument("--compile", nargs="+", choices=DECODER_PRECISIONS, default=[])
-    args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
-    target = args.output / f"layer-{args.layer:02}"
-    source = export_core(args.checkpoint, target, args.layer, args.capacity)
+def execute(args):
+    source = export_core(Path(args.checkpoint), Path(args.target), args.layer, args.capacity)
     for precision in args.compile:
         convert_core(source, precision)
-
-
-if __name__ == "__main__":
-    main()

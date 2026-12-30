@@ -325,6 +325,14 @@ pub(crate) fn submit(root: &Path, tasks: Vec<Task>, opts: Submission) -> Query<R
   let mut counts = BTreeMap::<String, usize>::new();
   for job in state.jobs.values().filter(|j| j.batch == batch) {
     let mut row = job.row();
+    if let crate::workflow::plan::Executor::Remote {
+      export: Some(tasks),
+      ..
+    } = &job.task.executor
+    {
+      row["export_tasks"] = tasks.clone();
+      report.extend_columns(&["export_tasks"]);
+    }
     if !row["build_mode"].is_null() {
       report.extend_columns(&["build_mode"]);
     }

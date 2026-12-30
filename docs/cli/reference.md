@@ -55,7 +55,7 @@
       --tokens-per-pass <TOKENS_PER_PASS>  静态每种尺寸各编一次，动态只编一次包含所有尺寸
       --context-capacity <CONTEXT_CAPACITY>
       --cores <CORES>  对比推理核数，与编译并行度无关
-      --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
+      --implementation <IMPLEMENTATION>  [可选 rust]
       --with-workload <WORKLOAD>  [别名 --workload]
       --mode <MODE>  [可选 grouped, independent, compare]
       --enable-profiling
@@ -70,6 +70,7 @@
       --in-queue <QUEUE>  [别名 --queue]
       --position <POSITION>  待执行队列中的位置，从 1 开始
       --script <SCRIPT>  受信任的导出器，须在编译机生成 package/SHA256SUMS
+      --export-request <EXPORT_REQUEST>  RK1828 内置导出请求 JSON，输出相对新包目录，与脚本互斥
       --memory-mib <MEMORY_MIB>
       --scratch-mib <SCRATCH_MIB>
       --package-mib <PACKAGE_MIB>
@@ -97,7 +98,7 @@
       --name <NAME>  目录中的名称，唯一产物能确定时可省略  [可选 runtime, compiler-smoke]
       --target <TARGETS>  目标名，可重复或逗号分隔
       --on-compile-host <COMPILE_HOST>  [别名 --compile-host]
-      --implementation <IMPLEMENTATION>  [可选 rust, cpp, all]
+      --implementation <IMPLEMENTATION>  [可选 rust]
       --debug  执行器改用 Debug，默认 Release
       --plan <PLAN>  TOML 默认项，可用 [target-options.<target>] 覆盖
       --tag <TAG>
@@ -465,8 +466,15 @@
 列出、获取、暂存或验证部署包，不打开设备
 用法 specferry manage artifacts [OPTIONS] [COMMAND]
 子命令
-  pack-session  打包本地 C2048 M128 的 Gemma4-E4B 或分段 Qwen3.5-9B Session
-  pack-gemma    打包 Gemma4-12B（W4 两段或三段）或确定性排名的 Gemma4-14B 四段
+  rk1828             读取 JSON 请求，处理 RK1828 的 ONNX 图、导出与参考检查
+  pack-qwen4-inputs  核验分片、复制嵌入并组合旋转位置表
+  pack-graphs        打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1
+  pack-e4b-bank      打包 Gemma4-E4B 图组，可核对 M1 和 M128 一起常驻时的预算
+  pack-12b-bank      组合 Gemma4-12B 的 M64 或 M128 宽图，支持 M128 与 M1 共享权重
+  pack-qwen4         打包 Qwen4-9B-A3B C128 四卡通用图
+  patch-qwen4        生成 Qwen4 扩容补丁，含替换文件及完整目标包清单，须配合原包使用
+  pack-session       打包本地 C2048 M128 的 Gemma4-E4B 或分段 Qwen3.5-9B Session
+  pack-gemma         打包 Gemma4-12B（W4 两段或三段）或确定性排名的 Gemma4-14B 四段
 选项
       --name <NAME>
       --target <TARGETS>
@@ -478,6 +486,113 @@
       --stage <STAGE>
       --verify <VERIFY>
       --output <OUTPUT>
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts rk1828`
+
+```text
+读取 JSON 请求，处理 RK1828 的 ONNX 图、导出与参考检查
+用法 specferry manage artifacts rk1828
+选项
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-qwen4-inputs`
+
+```text
+核验分片、复制嵌入并组合旋转位置表
+用法 specferry manage artifacts pack-qwen4-inputs [OPTIONS] --source <SOURCE> --rotary <ROTARY> --output <OUTPUT>
+选项
+      --source <SOURCE>  已验证的 Qwen4-9B-A3B 检查点
+      --rotary <ROTARY>  与目标容量匹配的旋转位置表目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --capacity <CAPACITY>  [默认 128]
+      --reuse-assets <REUSE_ASSETS>  复用已验证的 assets.json，只生成新容量的旋转位置表和元数据
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-graphs`
+
+```text
+打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1
+用法 specferry manage artifacts pack-graphs [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --name <NAME>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --name <NAME>  与导出图和词表匹配的模型名  [可选 qwen3.5-9b, gemma4-e4b, gemma4-12b, gemma4-14b-a4b]
+      --capacity <CAPACITY>  [默认 128]
+      --precision <PRECISION>  [默认 w4a16]  [可选 w4a16, w6a16, w8a16]
+      --base <BASE>  已验证、同精度且容量更小的 M1 包
+      --fixed-kv-budget  仅对 A4B M1 W6 C2048 或 W8 C1024 计一次固定 KV，仍须检查设备余量
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-e4b-bank`
+
+```text
+打包 Gemma4-E4B 图组，可核对 M1 和 M128 一起常驻时的预算
+用法 specferry manage artifacts pack-e4b-bank [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --rows <ROWS>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --rows <ROWS>  图的输入行数
+      --capacity <CAPACITY>  [默认 128]
+      --precision <PRECISION>  [默认 w4a16]  [可选 w4a16, w6a16, w8a16]
+      --packed
+      --packed-producers  只合并写入 KV 的层，读取共享 KV 的层保留独立端口
+      --base <BASE>  已验证的 E4B C128 基础包
+      --rotary <ROTARY>  与目标容量匹配的旋转位置表目录
+      --paired-m1 <PAIRED_M1>  用此 M1 包检查与 M128 图组一起常驻时的逐核预算
+      --ple-bank <PLE_BANK>  在 C1024 复用已验证的 C512 M128 逐层嵌入投影
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-12b-bank`
+
+```text
+组合 Gemma4-12B 的 M64 或 M128 宽图，支持 M128 与 M1 共享权重
+用法 specferry manage artifacts pack-12b-bank [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --base <BASE> --rows <ROWS>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --base <BASE>  已验证的同精度 C512 基础包
+      --rows <ROWS>  图的输入行数
+      --layers <LAYERS>...  选用宽图的各层编号，不重复，默认全部 48 层
+      --packed
+      --prefill-only  有宽图的层不再保留 M1，只允许预测一个 token
+      --resident  按受监护的常驻方案检查 M128 与 M1，须另外检查设备余量
+      --split-heads <SPLIT_HEADS>  按顺序导出的八份词表切片目录
+      --pair-precision <PAIR_PRECISION>  启用 M128 和 M1 共用权重，指定编译精度  [可选 w4a16, w6a16, w8a16]
+      --capacity <CAPACITY>  [默认 512]
+      --rotary <ROTARY>  与目标容量匹配的旋转位置表目录
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts pack-qwen4`
+
+```text
+打包 Qwen4-9B-A3B C128 四卡通用图
+用法 specferry manage artifacts pack-qwen4 [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --precision <PRECISION>
+选项
+      --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
+      --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
+      --precision <PRECISION>  解码器编译精度  [可选 w4a16, w6a16, w8a16]
+      --devices <DEVICES> <DEVICES> <DEVICES> <DEVICES>  按执行顺序传入四张不同的 PCIe 卡的设备标识
+  -h, --help  显示帮助
+```
+
+## `specferry manage artifacts patch-qwen4`
+
+```text
+生成 Qwen4 扩容补丁，含替换文件及完整目标包清单，须配合原包使用
+用法 specferry manage artifacts patch-qwen4 [OPTIONS] --converted <CONVERTED> --output <OUTPUT> --base <BASE> --inputs <INPUTS>
+选项
+      --converted <CONVERTED>  扩容后的十个注意力核心图及元数据目录
+      --output <OUTPUT>  新补丁目录，不能直接当作完整包验证或部署
+      --base <BASE>  已验证的 Qwen4 C128 原包，保持不变
+      --inputs <INPUTS>  匹配的旋转位置表及输入资源清单目录
+      --capacity <CAPACITY>  [默认 512]
   -h, --help  显示帮助
 ```
 

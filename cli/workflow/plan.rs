@@ -34,8 +34,8 @@ fn program_help(arg: clap::Arg) -> clap::Arg {
     "debug" => arg.hide(false),
     "devices" | "backend" | "precision" | "layers" | "component" | "tokens_per_pass"
     | "shape_mode" | "context_capacity" | "cores" | "workload" | "mode" | "enable_profiling"
-    | "artifact" | "build_tag" | "from_job" | "output_name" | "script" | "memory_mib"
-    | "scratch_mib" | "package_mib" => arg.hide(true),
+    | "artifact" | "build_tag" | "from_job" | "output_name" | "script" | "export_request"
+    | "memory_mib" | "scratch_mib" | "package_mib" => arg.hide(true),
     _ => arg,
   }
 }
@@ -78,7 +78,7 @@ pub struct Settings {
   /// Core counts to compare. Independent of compiler parallelism.
   #[arg(long, value_delimiter = ',')]
   pub cores: Vec<u32>,
-  #[arg(long,value_parser=["rust","cpp","all"])]
+  #[arg(long,value_parser=["rust"])]
   pub implementation: Option<String>,
   #[arg(long = "with-workload", visible_alias = "workload")]
   pub workload: Option<String>,
@@ -121,13 +121,16 @@ pub struct Request {
   #[arg(long)]
   position: Option<std::num::NonZeroUsize>,
   /// Trusted exporter that creates package/SHA256SUMS on the compiler.
-  #[arg(long,requires_all=["scratch_mib","package_mib","memory_mib"])]
+  #[arg(long,group="exporter",requires_all=["scratch_mib","package_mib","memory_mib"])]
   pub(super) script: Option<PathBuf>,
-  #[arg(long, requires = "script")]
+  /// Built-in RK1828 export request JSON. Output is relative to the new package.
+  #[arg(long,group="exporter",requires_all=["scratch_mib","package_mib","memory_mib"])]
+  pub(super) export_request: Option<PathBuf>,
+  #[arg(long, requires = "exporter")]
   pub(super) memory_mib: Option<std::num::NonZeroU64>,
-  #[arg(long, requires = "script")]
+  #[arg(long, requires = "exporter")]
   pub(super) scratch_mib: Option<std::num::NonZeroU64>,
-  #[arg(long, requires = "script")]
+  #[arg(long, requires = "exporter")]
   pub(super) package_mib: Option<std::num::NonZeroU64>,
   /// Submit without starting a worker.
   #[arg(long,conflicts_with_all=["dry_run","background"])]
@@ -174,6 +177,8 @@ pub(crate) enum Executor {
   Build,
   Remote {
     script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export: Option<Value>,
     memory: u64,
     scratch: u64,
     package: u64,
@@ -235,7 +240,7 @@ fn validate(settings: &Settings, definition: &Value) -> Query<()> {
     (&s.backend, &["specferry", "llm-session"][..]),
     (&s.mode, &["grouped", "independent", "compare"]),
     (&s.shape_mode, &["static", "dynamic"]),
-    (&s.implementation, &["rust", "cpp", "all"]),
+    (&s.implementation, &["rust"]),
   ] {
     if v.as_ref().is_some_and(|x| !choices.contains(&x.as_str())) {
       return Err(format!("Expected one of {choices:?}"));
@@ -349,6 +354,9 @@ impl Request {
     {
       identifier(s)?;
     }
+    if self.export_request.is_some() && (action != "compile" || kind != "models") {
+      return Err("--export-request requires compile model".into());
+    }
     if self.script.is_some() && action != "compile" {
       return Err("Exporters require compile".into());
     }
@@ -368,6 +376,7 @@ impl Request {
       .unwrap_or(json!({}));
     let cli = serde_json::to_value(&self.options).map_err(error)?;
     let local = crate::config::settings(root)?;
+    let rk_host = crate::build::rk1828::host(&local);
     let local = serde_json::to_value(local.get("workflow")).map_err(error)?;
     for table in [&per_target, &local["target-options"]] {
       if table.is_null() {
@@ -516,7 +525,11 @@ impl Request {
       sources.remove("targets");
       if action == "compile" && s.compile_host.is_none() {
         let host = if kind == "programs" && name == "runtime" {
-          "local"
+          if adapter == "rk1828" {
+            rk_host.clone()?
+          } else {
+            "local"
+          }
         } else {
           crate::remote::HOST
         };

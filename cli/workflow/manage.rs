@@ -194,7 +194,7 @@ impl Artifacts {
         if self.output.is_some() || self.verify.is_some() {
           return Err("Choose one package action".into());
         }
-        return p.run().map_err(error);
+        return p.run(root).map_err(error);
       }
       if let Some(p) = &self.verify {
         return crate::deploy::verify(p).map_err(error);

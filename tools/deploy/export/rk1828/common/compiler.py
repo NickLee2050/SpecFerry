@@ -3,6 +3,9 @@
 from contextlib import chdir
 from pathlib import Path
 
+from . import planner
+from .planner import plan
+
 
 def fp16_ports(names: tuple[str, ...]) -> dict[str, dict[str, str]]:
     return {name: {"dtype": "float16"} for name in names}
@@ -26,25 +29,37 @@ def compile_onnx(
     requires separate processes. Leave the precision unset for plain FP graphs.
     """
     source = source.resolve(strict=True)
-    config = {
-        "target_platform": "rk1828",
-        "core_num": cores,
-        "input_attrs": inputs,
-        "output_attrs": outputs,
-    }
-    if precision is not None:
-        if precision not in ("w4a16", "w6a16", "w8a16"):
-            raise ValueError(f"Unsupported group32 precision {precision}")
-        config.update(
-            quantized_dtype=precision,
-            quantized_method="group32",
-            quantized_algorithm="normal",
-        )
-    if enable_moe_tc is not None:
-        config["enable_moe_tc"] = enable_moe_tc
-    if dynamic_input is not None:
-        config["dynamic_input"] = dynamic_input
+    config = plan(
+        "export",
+        action="config",
+        cores=cores,
+        precision=precision,
+        enable_moe_tc=enable_moe_tc,
+        dynamic_input=dynamic_input,
+    )
 
+    if planner.callback is not None:
+        # JSON objects do not guarantee port order across the Rust boundary.
+        return planner.callback(
+            "convert",
+            source=str(source),
+            directory=str(directory.resolve()),
+            config=config,
+            inputs=list(inputs.items()),
+            outputs=list(outputs.items()),
+            verbose=verbose,
+            quantize=precision is not None,
+        )
+    config.update(input_attrs=inputs, output_attrs=outputs)
+    _convert(source, directory, config, verbose, precision is not None)
+
+
+def execute(args):
+    args.config.update(input_attrs=dict(args.inputs), output_attrs=dict(args.outputs))
+    _convert(args.source, args.directory, args.config, args.verbose, args.quantize)
+
+
+def _convert(source, directory, config, verbose, quantize):
     from rknn.api import RKNN
 
     with chdir(directory):
@@ -53,7 +68,7 @@ def compile_onnx(
             for name, call in (
                 ("config", lambda: compiler.config(**config)),
                 ("load", lambda: compiler.load_onnx(model=str(source))),
-                ("build", lambda: compiler.build(do_quantization=precision is not None)),
+                ("build", lambda: compiler.build(do_quantization=quantize)),
                 ("export", lambda: compiler.export_rknn("model.rknn")),
             ):
                 status = call()

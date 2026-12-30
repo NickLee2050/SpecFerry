@@ -144,7 +144,11 @@ impl Task {
       db.check("workloads", load, &self.target)?;
     }
     if self.action == "compile" {
-      if s.compile_host.as_deref() == Some("local") {
+      let cross = s.compile_host.as_deref() == Some(crate::remote::HOST)
+        && adapter == "rk1828"
+        && self.kind == "programs"
+        && self.name == "runtime";
+      if cross || s.compile_host.as_deref() == Some("local") {
         if self.kind != "programs" || self.name != "runtime" || r.script.is_some() {
           return Err("Runtime builds require program runtime without a script".into());
         }
@@ -162,6 +166,7 @@ impl Task {
           adapter,
           s.implementation.as_deref(),
           mode,
+          cross,
           true,
         )?;
         if !check.warnings.is_empty() {
@@ -182,6 +187,7 @@ impl Task {
       {
         return Ok(Executor::Remote {
           script: include_str!("compiler-smoke.sh").into(),
+          export: None,
           memory: 64,
           scratch: 4,
           package: 1,
@@ -202,14 +208,61 @@ impl Task {
           .ok_or_else(|| format!("Missing export.{key}"))?;
         shlex::try_quote(v).map(|s| s.into_owned()).map_err(error)
       };
-      let file = r
-        .script
-        .as_ref()
-        .ok_or("Supply trusted script and budgets")?;
-      let script = std::fs::read_to_string(file).map_err(error)?;
-      if script.trim().is_empty() {
-        return Err("Empty exporter".into());
-      }
+      let mut export = None;
+      let script = if let Some(path) = &r.export_request {
+        if *s
+          != (Settings {
+            targets: s.targets.clone(),
+            compile_host: s.compile_host.clone(),
+            ..Default::default()
+          })
+        {
+          return Err("Specify all export options in --export-request only".into());
+        }
+        let tasks = crate::deploy::rk1828::remote_request(path, &self.name).map_err(error)?;
+        export = Some(tasks.clone());
+        let optional = |key: &str| {
+          if worker.get(key).is_some() {
+            get(key)
+          } else {
+            Ok("''".to_string())
+          }
+        };
+        let compiler_path = optional("compiler_bin")?;
+        format!(
+          r#"workspace={}
+compiler_path={compiler_path}
+if [[ -n "$compiler_path" ]]; then export PATH="$compiler_path:$PATH"; fi
+export SPECFERRY_QWEN4_SOURCE={}
+export SPECFERRY_EXPORT_PYTHON={} SPECFERRY_EXPORT_TOOLKIT={} SPECFERRY_EXPORT_DEPS={}
+export PATH="$(dirname "$SPECFERRY_EXPORT_PYTHON"):$PATH"
+mkdir package
+"$workspace/build/specferry" --location "$workspace" manage artifacts rk1828 --json <<'SF_TASKS'
+{tasks}
+SF_TASKS
+(
+  cd package
+  find . -type f -print0 | sort -z | xargs -0 -r sha256sum > ../inventory
+  test -s ../inventory
+  mv -T ../inventory SHA256SUMS
+)"#,
+          get("workspace")?,
+          optional("qwen4_source")?,
+          get("interpreter")?,
+          get("toolkit")?,
+          optional("dependencies")?
+        )
+      } else {
+        let file = r
+          .script
+          .as_ref()
+          .ok_or("Supply an export request or trusted script and budgets")?;
+        let script = std::fs::read_to_string(file).map_err(error)?;
+        if script.trim().is_empty() {
+          return Err("Empty exporter".into());
+        }
+        script
+      };
       let conf = shlex::try_quote(&json!({"name":self.name,"settings":s}).to_string())
         .map_err(error)?
         .into_owned();
@@ -225,6 +278,7 @@ impl Task {
       );
       return Ok(Executor::Remote {
         script,
+        export,
         scratch: r.scratch_mib.unwrap().get(),
         memory: r.memory_mib.unwrap().get(),
         package: r.package_mib.unwrap().get(),

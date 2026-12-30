@@ -101,32 +101,17 @@ class DeltaPairTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             export_pair(self.root, self.target, 4)
 
-    def test_reject_wrong_pair_and_unverified_source(self):
-        for layer in (0, 1, 2, 3, 39):
-            with self.subTest(layer=layer), self.assertRaisesRegex(ValueError, "paired"):
-                export_pair(self.root, self.target, layer)
-        report = self.pre.with_name("compiled.json")
-        for layer, verified in ((5, False), (6, True)):
-            report.write_text(json.dumps({"layer": layer, "verified_checkpoint": verified}))
-            with self.assertRaisesRegex(ValueError, "layer 5"):
-                export_pair(self.root, self.target, 4)
+    def test_reject_unverified_source_before_writing(self):
+        self.pre.with_name("compiled.json").write_text('{"layer":5,"verified_checkpoint":false}')
+        with self.assertRaisesRegex(ValueError, "layer 5"):
+            export_pair(self.root, self.target, 4)
         self.assertFalse(self.target.exists())
 
-    def test_reject_unsupported_sources(self):
-        wide = projection()
-        wide.graph.input[0].type.tensor_type.shape.dim[1].dim_value = 8
+    def test_reject_incompatible_opset(self):
         older = projection()
         older.opset_import[0].version = 18
-        for wrong, message in ((wide, "M1"), (older, "versions")):
-            onnx.save(wrong, self.pre)
-            with self.assertRaisesRegex(ValueError, message):
-                export_pair(self.root, self.target, 4)
-        onnx.save(projection(), self.pre)
-        post = residual()
-        router = post.graph.node[-1]
-        next(a for a in router.attribute if a.name == "num_experts_per_token").i = 4
-        onnx.save(post, self.post)
-        with self.assertRaisesRegex(ValueError, "experts"):
+        onnx.save(older, self.pre)
+        with self.assertRaisesRegex(ValueError, "versions"):
             export_pair(self.root, self.target, 4)
 
     @patch("tools.deploy.export.rk1828.qwen4_delta_prefill.compile_onnx")

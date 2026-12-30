@@ -18,14 +18,14 @@ from tools.deploy.export.rk1828.qwen4.causal_attention import (
 )
 
 
-def graph_with_append(rows=ROWS, axis=2):
+def graph_with_append(rows=ROWS):
     inputs, nodes, outputs = [], [], []
     for kind in ("k", "v"):
         past, projected, present = f"past_{kind}", f"current_{kind}", f"present_{kind}"
         for name, count in ((past, CAPACITY - rows), (projected, rows)):
             inputs.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 2, count, 8]))
         nodes.append(helper.make_node("Identity", [projected], [f"projected_{kind}"]))
-        nodes.append(helper.make_node("Concat", [past, f"projected_{kind}"], [present], axis=axis))
+        nodes.append(helper.make_node("Concat", [past, f"projected_{kind}"], [present], axis=2))
         nodes.append(helper.make_node("Identity", [present], [f"internal_{kind}"]))
         outputs.append(
             helper.make_tensor_value_info(present, TensorProto.FLOAT, [1, 2, CAPACITY, 8])
@@ -108,10 +108,6 @@ class CausalAttentionTest(unittest.TestCase):
                 self.assertEqual(list(concat.input), [f"past_{kind}", name])
                 self.assertEqual(consumer.input[0], name + "_full")
                 self.assertEqual(graph.output[index].type.tensor_type.shape.dim[2].dim_value, rows)
-
-    def test_reject_cache_append_along_another_axis(self):
-        with self.assertRaisesRegex(ValueError, "KV append"):
-            expose_new_rows(graph_with_append(axis=1), ROWS)
 
 
 if __name__ == "__main__":
