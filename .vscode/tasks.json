@@ -2,38 +2,72 @@
   "version": "2.0.0",
   "options": {
     "cwd": "${workspaceFolder}",
-    "env": { "PATH": "${workspaceFolder}/build:${workspaceFolder}:${env:PATH}" }
+    "env": {
+      "PATH": "${workspaceFolder}/build:${workspaceFolder}:${env:PATH}"
+    }
   },
   "tasks": [
     {
+      "label": "SpecFerry: configure",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "cli"
+      ],
+      "problemMatcher": []
+    },
+    {
       "label": "SpecFerry: build CLI",
       "type": "process",
-      "command": "make",
-      "args": ["cli"],
-      "group": { "kind": "build", "isDefault": true },
-      "problemMatcher": []
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "cli"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [],
+      "dependsOn": "SpecFerry: configure"
     },
     {
       "label": "SpecFerry: build debug CLI",
       "type": "process",
-      "command": "make",
-      "args": ["cli-debug"],
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "cli-debug"
+      ],
       "group": "build",
-      "problemMatcher": []
+      "problemMatcher": [],
+      "dependsOn": "SpecFerry: configure"
     },
     {
       "label": "SpecFerry: test CLI",
       "type": "process",
-      "command": "make",
-      "args": ["test-cli"],
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "test-cli"
+      ],
       "group": "test",
-      "problemMatcher": []
+      "problemMatcher": [],
+      "dependsOn": "SpecFerry: configure"
     },
     {
       "label": "SpecFerry: test host",
       "type": "process",
       "command": "specferry",
-      "args": ["manage", "workspace", "--test"],
+      "args": [
+        "manage",
+        "workspace",
+        "--test"
+      ],
       "group": "test",
       "problemMatcher": []
     }

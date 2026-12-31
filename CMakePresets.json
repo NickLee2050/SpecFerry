@@ -1,0 +1,33 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "cli",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/intermediate/bootstrap"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "cli",
+      "configurePreset": "cli",
+      "targets": [
+        "cli"
+      ]
+    },
+    {
+      "name": "cli-debug",
+      "configurePreset": "cli",
+      "targets": [
+        "cli-debug"
+      ]
+    },
+    {
+      "name": "test-cli",
+      "configurePreset": "cli",
+      "targets": [
+        "test-cli"
+      ]
+    }
+  ]
+}

@@ -1,86 +1,60 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.21)
+project(SpecFerry LANGUAGES NONE)
 
-file(RELATIVE_PATH build_location "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR OR
-   build_location MATCHES "^(framework|cli|tools|tests|cmake)(/|$)")
-  message(FATAL_ERROR "Configure outside source directories under build/intermediate/cmake")
+# Cargo owns Rust compilation, target dependencies and incremental artifacts.
+# CMake selects the host tools; the CLI in the source tree need not exist yet.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR "Use cmake --preset cli to keep generated files out of the source tree")
 endif()
 
-set(SPECFERRY_TARGET "" CACHE STRING "Execution platform: host, ep, soc or rk1828")
-set_property(CACHE SPECFERRY_TARGET PROPERTY STRINGS host ep soc rk1828)
-if(NOT SPECFERRY_TARGET MATCHES "^(host|ep|soc|rk1828)$")
-  message(FATAL_ERROR
-    "Select -DSPECFERRY_TARGET=host, ep, soc or rk1828 and a separate build directory")
-endif()
-if(DEFINED SPECFERRY_CONFIGURED_TARGET AND
-   NOT SPECFERRY_CONFIGURED_TARGET STREQUAL SPECFERRY_TARGET)
-  message(FATAL_ERROR
-    "Do not change platforms in an existing build directory; "
-    "use a separate platform build directory")
-endif()
-set(SPECFERRY_CONFIGURED_TARGET "${SPECFERRY_TARGET}" CACHE INTERNAL "Platform bound to this build")
-
-option(BUILD_TESTING "Build and register offline tests" ON)
-if(SPECFERRY_TARGET STREQUAL "rk1828" AND
-   NOT BUILD_TESTING AND NOT SPECFERRY_CHECK_SDK AND NOT SPECFERRY_RUST_SUPERVISOR)
-  project(SpecFerry LANGUAGES NONE)
-else()
-  project(SpecFerry LANGUAGES CXX)
-endif()
-
-if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build configuration" FORCE)
-endif()
-string(TOLOWER "${CMAKE_BUILD_TYPE}" mode)
-
-# Export compiler flags and include paths for clangd.
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-# Keep experimental trees self-contained. Only standard configurations publish executables.
-set(SPECFERRY_RUNTIME_DIR "${CMAKE_BINARY_DIR}/bin")
-if(build_location MATCHES "^build/intermediate/cmake/([^/]+)/(default|rust|cpp)/(debug|release)$")
-  set(config_target "${CMAKE_MATCH_1}")
-  set(config_variant "${CMAKE_MATCH_2}")
-  set(config_mode "${CMAKE_MATCH_3}")
-  set(expected_target "${SPECFERRY_TARGET}")
-  set(expected_variant default)
-  if(SPECFERRY_TARGET MATCHES "^(ep|soc)$")
-    set(expected_target "np101-${SPECFERRY_TARGET}")
-  elseif(SPECFERRY_TARGET STREQUAL "rk1828")
-    set(expected_variant rust)
+foreach(dir build build/intermediate build/intermediate/cargo build/intermediate/ccache)
+  if(IS_SYMLINK "${CMAKE_SOURCE_DIR}/${dir}")
+    message(FATAL_ERROR "Refusing linked build path: ${dir}")
   endif()
-  if(NOT config_target STREQUAL expected_target OR NOT config_variant STREQUAL expected_variant
-     OR NOT config_mode STREQUAL mode)
-    message(FATAL_ERROR "Build directory must match target, implementation and build type")
-  endif()
-  set(config "${config_target}/${config_variant}/${config_mode}")
-  set(SPECFERRY_RUNTIME_DIR "${CMAKE_SOURCE_DIR}/build/runtime/${config}")
-  set(clangd_database "${CMAKE_SOURCE_DIR}/build/intermediate/compile_commands.json")
-  if(CMAKE_CXX_COMPILER_LOADED AND mode STREQUAL "release" AND
-      (IS_SYMLINK "${clangd_database}" OR NOT EXISTS "${clangd_database}"))
-    file(CREATE_LINK "cmake/${config}/compile_commands.json" "${clangd_database}" SYMBOLIC)
-  endif()
+endforeach()
+
+find_program(CARGO cargo REQUIRED NO_CACHE)
+get_filename_component(rust_bin "${CARGO}" DIRECTORY)
+set(host_env "PATH=${rust_bin}:$ENV{PATH}")
+if(NOT DEFINED ENV{CARGO_HOME} AND
+   IS_DIRECTORY "${CMAKE_SOURCE_DIR}/.cache/specferry/cargo/registry")
+  list(APPEND host_env "CARGO_HOME=${CMAKE_SOURCE_DIR}/.cache/specferry/cargo")
 endif()
 
-if(SPECFERRY_TARGET MATCHES "^(ep|soc)$")
-  include(cmake/devices/np101/${SPECFERRY_TARGET}.cmake)
-endif()
-include(cmake/common.cmake)
-message(STATUS "SpecFerry target: ${SPECFERRY_TARGET} (${CMAKE_SYSTEM_PROCESSOR})")
-if(CMAKE_CXX_COMPILER_LOADED)
-  message(STATUS "Compiler: ${CMAKE_CXX_COMPILER}")
-endif()
-if(SPECFERRY_TARGET MATCHES "^(ep|soc)$")
-  include(cmake/devices/np101/api.cmake)
-  message(STATUS "Platform implementation: ${SPECFERRY_PLATFORM_SOURCE}")
-  message(STATUS "SDK headers: ${LJMICRO_SDK_INCLUDE_DIR}")
-  message(STATUS "SDK libraries: ${LJMICRO_SDK_LIBRARY_DIR}")
-  include(cmake/targets.cmake)
-elseif(SPECFERRY_TARGET STREQUAL "rk1828")
-  include(cmake/devices/rk1828/api.cmake)
-endif()
+# Keep PATH wrappers such as ccache in front of the selected compiler.
+file(GLOB clang_candidates "/usr/bin/clang-[0-9]*")
+list(SORT clang_candidates COMPARE NATURAL ORDER DESCENDING)
+set(version "")
+foreach(candidate IN LISTS clang_candidates)
+  if(candidate MATCHES "clang-([0-9]+)$")
+    if(NOT EXISTS "/usr/bin/clang++-${CMAKE_MATCH_1}")
+      continue()
+    endif()
+    set(version "-${CMAKE_MATCH_1}")
+    break()
+  endif()
+endforeach()
+foreach(lang CC CXX)
+  if(NOT DEFINED ENV{${lang}})
+    if(lang STREQUAL "CC")
+      set(name clang)
+    else()
+      set(name clang++)
+    endif()
+    find_program(${lang}_bin NAMES "${name}${version}" "${name}" REQUIRED NO_CACHE)
+    list(APPEND host_env "${lang}=${${lang}_bin}")
+  endif()
+endforeach()
 
-include(CTest)
-if(BUILD_TESTING)
-  add_subdirectory(tests)
-endif()
+function(add_cli_target action)
+  add_custom_target(${action} ${ARGN}
+    COMMAND "${CMAKE_COMMAND}" -E env ${host_env}
+            "${CARGO}" run --quiet --release --locked -p specferry-build -- "${action}"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    COMMENT "SpecFerry ${action}"
+    USES_TERMINAL VERBATIM)
+endfunction()
+
+add_cli_target(cli ALL)
+add_cli_target(cli-debug)
+add_cli_target(test-cli)

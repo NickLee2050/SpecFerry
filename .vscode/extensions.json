@@ -1,6 +1,7 @@
 {
   "recommendations": [
-    "llvm-vs-code-extensions.vscode-clangd",
+    "rust-lang.rust-analyzer",
+    "ms-vscode.cmake-tools",
     "ms-python.python",
     "ms-python.vscode-pylance"
   ]
