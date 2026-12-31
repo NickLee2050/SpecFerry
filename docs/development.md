@@ -19,8 +19,9 @@
 | [tests](../tests/README.md) | 离线约定检查、流程测试、显式设备探针及小型输入 |
 
 [Rust 工作区](../Cargo.toml)按使用方划分依赖。离线解析请求和清单无需链接设备库。
-OPT 与 Qwen3.5 的 NP101 请求约定位于各自的 `plan.rs`，由
-[公共推理库](../framework/inference/lib.rs)引入，主机准备与设备执行复用同一套判断。
+[文本模型参数](../framework/inference/text.rs)由主机和设备共用。
+[NP101](../framework/inference/text/np101/mod.rs)定义Qwen请求选项与端口，
+[RK1828](../framework/inference/text/rk1828.rs)核对稠密模型包头、容量及精度。
 通用算子显式接收维度、张量约定和精度，不依赖检查点名称。只有语义、所有权和错误处理均一致
 才共用实现。例如注意力键值缓存（KV）和 DeltaNet 递归状态共用请求调度，分别决定如何提交更新。
 
@@ -66,8 +67,7 @@ specferry bench np101 deploy/run → cli/np101/soc.rs             主机锁、�
 
 - 检查点决定维度、层类型、词表和生成设置。缺失项按固定参考实现解析。
   记录实际使用的生成策略，不支持的设置必须拒绝。
-  OPT 用 [GraphOptions](../framework/models/opt/np101/plan.rs)，
-  Qwen 用 [Options](../framework/models/qwen3_5/np101/plan.rs)。
+  Qwen使用[Options](../framework/inference/text/np101/mod.rs)。
   请求写入 `run-options.json`，打包时按[准备参数](getting-started.md#用-json-保存准备参数)复核。
 - 主机验证来源权重、编译图（NBG）的公开端口顺序、精度、版本、容量、SDK 和常量预算。
   设备端先读请求与权重索引，检查图清单和来源，再建 SDK 上下文（Context）。

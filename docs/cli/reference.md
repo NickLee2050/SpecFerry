@@ -157,9 +157,7 @@
   kv                 检查键值缓存的读写
   cache-append       检查向缓存追加数据的结果
   memory             检查设备内存分配和释放
-  opt                用独立参考检查 OPT 解码层、整模、输入输出或选词
   compiled-graph     用固定输入和预期输出检查编译图
-  compiled-model     检查 OPT C64 整模的公开端口，用 17 个输入 token 验证 16 个生成 token 和末层状态
 选项
       --output <OUTPUT>  保存原始输出和监护证据的新目录
       --timeout <TIMEOUT>  EP 子进程总时限（秒），范围 1 到 300  [默认 120]
@@ -239,17 +237,6 @@
   -h, --help  显示帮助
 ```
 
-## `specferry bench np101 check opt`
-
-```text
-用独立参考检查 OPT 解码层、整模、输入输出或选词
-用法 specferry bench np101 check opt [OPTIONS] --fixture <FIXTURE>
-选项
-      --fixture <FIXTURE>  prepare-components 生成的输入和参考目录
-      --deployment <DEPLOYMENT>  真实检查点的权重目录，合成选词检查不需要
-  -h, --help  显示帮助
-```
-
 ## `specferry bench np101 check compiled-graph`
 
 ```text
@@ -261,27 +248,15 @@
   -h, --help  显示帮助
 ```
 
-## `specferry bench np101 check compiled-model`
-
-```text
-检查 OPT C64 整模的公开端口，用 17 个输入 token 验证 16 个生成 token 和末层状态
-用法 specferry bench np101 check compiled-model --deployment <DEPLOYMENT> --request <REQUEST>
-选项
-      --deployment <DEPLOYMENT>  已核对的 NP101 权重目录
-      --request <REQUEST>  含执行配置、生成规则和参考结果的请求目录
-  -h, --help  显示帮助
-```
-
 ## `specferry bench np101 ep`
 
 ```text
 核对已准备的生成请求并在 EP 监护下执行
-用法 specferry bench np101 ep [OPTIONS] --family <FAMILY> --deployment <DEPLOYMENT> --request <REQUEST> --output <OUTPUT>
+用法 specferry bench np101 ep [OPTIONS] --deployment <DEPLOYMENT> --request <REQUEST> --package <PACKAGE> --output <OUTPUT>
 选项
-      --family <FAMILY>  请求所用的模型系列  [可选 opt, qwen3_5]
       --deployment <DEPLOYMENT>  已核对的 NP101 权重目录
       --request <REQUEST>  含执行配置、生成规则和参考结果的请求目录
-      --package <PACKAGE>  Qwen 的图包目录。OPT 在请求中指定相对路径，不传此项
+      --package <PACKAGE>  已核对的 Qwen 图包目录
       --output <OUTPUT>  保存原始输出和监护证据的新目录
       --prepare-only  只检查输入并预览运行器参数，不打开设备
       --timeout <TIMEOUT>  EP 子进程总时限（秒），范围 1 到 300  [默认 120]
@@ -321,7 +296,7 @@
       --host <HOST>  已配置的 SoC 连接名  [默认 np101]
       --remote <REMOTE>  板端部署目录，省略时用本机包目录名确定
       --output <OUTPUT>  保存原始输出和监护证据的新目录
-      --timeout <TIMEOUT>  就绪后整批推理时限（秒）。OPT 最多 300，Qwen 可预先指定至 600  [默认 300]
+      --timeout <TIMEOUT>  就绪后整批推理时限（秒）。默认 300，启动前可指定至 600  [默认 300]
       --prepare-timeout <PREPARE_TIMEOUT>  加载、建图、验证及预热的总时限（秒），最多 240  [默认 240]
       --diagnostic-baseline <DIAGNOSTIC_BASELINE>  与当前故障标记和部署包绑定的显式诊断授权 JSON
   -h, --help  显示帮助
@@ -639,7 +614,7 @@
 子命令
   env        初始化、查看和检查编译主机、目标与运行设备
   models     查看定义或修改模型在本机的可用性，保留数据
-  artifacts  列出、获取、暂存或验证部署包，不打开设备
+  artifacts  列出、暂存或验证部署包，不打开设备
   workloads  查看登记负载或在使用设备前批量检查输入 ID
   queues     查看、暂停、恢复队列或调度符合条件的任务
   jobs       查看证据、调整任务顺序或为运行中的任务选择下一项
@@ -691,18 +666,15 @@
 ## `specferry manage artifacts`
 
 ```text
-列出、获取、暂存或验证部署包，不打开设备
+列出、暂存或验证部署包，不打开设备
 用法 specferry manage artifacts [OPTIONS] [COMMAND]
 子命令
-  download           下载指定修订的 OPT-350M 检查点，支持离线预览
   evaluate           用独立参考核对 NP101 的生成结果、状态及释放记录
-  opt                离线准备和检查 NP101 的 OPT-350M 权重、请求及图
   qwen               离线准备和检查 NP101 的 Qwen3.5-0.8B 文本模型
   rk1828             读取 JSON 请求，处理 RK1828 的 ONNX 图、导出与参考检查
   pack-qwen4-inputs  核验分片、复制嵌入并组合旋转位置表
   bundle             用准备配置、权重和请求离线组装 NP101 SoC 部署包
   check-preparation  离线检查 NP101 SoC 准备配置和执行选项
-  verify-weights     单次读取核验 NP101 权重包、张量、行块和原生索引
   pack-graphs        打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1
   pack-e4b-bank      打包 Gemma4-E4B 图组，可核对 M1 和 M128 一起常驻时的预算
   pack-12b-bank      组合 Gemma4-12B 的 M64 或 M128 宽图，支持 M128 与 M1 共享权重
@@ -724,210 +696,15 @@
   -h, --help  显示帮助
 ```
 
-## `specferry manage artifacts download`
-
-```text
-下载指定修订的 OPT-350M 检查点，支持离线预览
-用法 specferry manage artifacts download [OPTIONS]
-选项
-      --output <OUTPUT>  模型存储根目录，按所有者和模型名分层  [默认 .cache/models]
-      --dry-run  显示已固定的仓库、修订和目的地，不访问网络
-      --workers <WORKERS>  下载并行数，范围 1 到 80  [默认 4]
-      --http-only  禁用 Xet 传输，改用直接 HTTPS
-  -h, --help  显示帮助
-```
-
 ## `specferry manage artifacts evaluate`
 
 ```text
 用独立参考核对 NP101 的生成结果、状态及释放记录
-用法 specferry manage artifacts evaluate --family <FAMILY> --target <TARGET> --request <REQUEST> --actual <ACTUAL>
+用法 specferry manage artifacts evaluate --target <TARGET> --request <REQUEST> --actual <ACTUAL>
 选项
-      --family <FAMILY>  实测请求的模型系列  [可选 qwen3_5, opt]
       --target <TARGET>  产生实测数据的 NP101 平台  [可选 ep, soc]
       --request <REQUEST>  准备阶段生成的请求及独立参考目录
       --actual <ACTUAL>  设备实际输出目录，包含运行和释放记录
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt`
-
-```text
-离线准备和检查 NP101 的 OPT-350M 权重、请求及图
-用法 specferry manage artifacts opt <COMMAND>
-子命令
-  export-weights       从本地检查点导出 FP16 权重包或只查元数据
-  verify-weights       核对 OPT 权重来源、索引、形状和共享词表权重
-  prepare              按检查点的生成规则准备常驻或图执行器的请求
-  conversation         准备 EP 的 C256 三轮对话和独立 CPU 参考
-  reference            对比 OPT 的缓存推理和前缀重算，保留 CPU 中间值
-  prepare-components   生成解码层、强制输入、嵌入或合成选词测试的输入和参考
-  evaluate-components  对比受监护的 OPT 组件输出和独立 CPU 参考
-  export-graphs        导出固定形状的 OPT ONNX 图，可选编译为设备二进制图（NBG）
-  package              核对 OPT 编译结果，仅发布运行所需的图和清单
-  verify-package       按本地权重及 SDK 文件核对 OPT 运行包
-选项
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt export-weights`
-
-```text
-从本地检查点导出 FP16 权重包或只查元数据
-用法 specferry manage artifacts opt export-weights [OPTIONS] --model <MODEL>
-选项
-      --model <MODEL>  含原始配置、分词器及权重的本地检查点目录
-      --output <OUTPUT>  新权重目录，检查模式不发布文件
-      --capacity <CAPACITY>  上下文容量，单位为 token  [默认 512]
-      --inspect  只检查源文件元数据，不读张量内容或发布权重包
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt verify-weights`
-
-```text
-核对 OPT 权重来源、索引、形状和共享词表权重
-用法 specferry manage artifacts opt verify-weights --deployment <DEPLOYMENT>
-选项
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt prepare`
-
-```text
-按检查点的生成规则准备常驻或图执行器的请求
-用法 specferry manage artifacts opt prepare [OPTIONS] --model <MODEL> --deployment <DEPLOYMENT> --output <OUTPUT>
-选项
-      --model <MODEL>  含原始配置、分词器及权重的本地检查点目录
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --output <OUTPUT>  发布输入和请求配置的新目录
-      --capacity <CAPACITY>  上下文容量，单位为 token  [默认 512]
-      --layers <LAYERS>  仅取前 N 层用于诊断，完整模型有 24 层
-      --prompt <PROMPT>  一条纯文本提示，由检查点的分词器插入起始符 BOS
-      --prompt-tokens <PROMPT_TOKENS>  只取编码后提示的前 N 个 token，计入 BOS
-      --requests <REQUESTS>  已分词的请求文件，每行一组 ID，须包含所需的特殊 token
-      --graph-options <GRAPH_OPTIONS>  启用图执行器，读取此 JSON 文件中的选项
-      --cpu-reference  用 CPU 独立计算贪心输出及所需状态快照
-      --cache-dtype <CACHE_DTYPE>  整模原生 KV 精度，可选 F16 或 F32
-      --reference <REFERENCE>  导入格式版本 2 的参考 JSON 及配套快照
-      --expected <EXPECTED>  逐行给出预期输出 ID，须和独立参考完全一致
-      --max-new-tokens <MAX_NEW_TOKENS>  单次请求的最大生成 token 数
-      --warmups <WARMUPS>  正式测量前的预热次数
-      --repeats <REPEATS>  请求的正式测量次数
-      --sample  在常驻执行器上显式启用未过滤的多项分布采样
-      --seed <SEED>  常驻执行器的采样随机种子
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt conversation`
-
-```text
-准备 EP 的 C256 三轮对话和独立 CPU 参考
-用法 specferry manage artifacts opt conversation [OPTIONS] --model <MODEL> --deployment <DEPLOYMENT> --package <PACKAGE> --sdk-libraries <SDK_LIBRARIES> --output <OUTPUT>
-选项
-      --model <MODEL>  含原始配置、分词器及权重的本地检查点目录
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --package <PACKAGE>  与请求目录共用父目录的 C256 前馈网络图包
-      --sdk-libraries <SDK_LIBRARIES>  用于核对目标 SDK 身份的动态库目录
-      --output <OUTPUT>  发布输入和请求配置的新目录
-      --history-mode <HISTORY_MODE>  reuse 复用历史，reset 每轮重置后重算  [默认 reuse]  [可选 reuse, reset]
-      --max-new-tokens <MAX_NEW_TOKENS>  每轮最多生成的 token 数，范围 1 到 16  [默认 16]
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt reference`
-
-```text
-对比 OPT 的缓存推理和前缀重算，保留 CPU 中间值
-用法 specferry manage artifacts opt reference [OPTIONS] --deployment <DEPLOYMENT> --model <MODEL> --output <OUTPUT>
-选项
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --model <MODEL>  含原始配置、分词器及权重的本地检查点目录
-      --output <OUTPUT>  保存 CPU 参考、状态快照和诊断结果的新目录
-      --prompt <PROMPT>  可重复指定自选文本，替换默认的三条 CPU 测试提示
-      --max-new-tokens <MAX_NEW_TOKENS>  单次请求的最大生成 token 数  [默认 20]
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt prepare-components`
-
-```text
-生成解码层、强制输入、嵌入或合成选词测试的输入和参考
-用法 specferry manage artifacts opt prepare-components [OPTIONS] --output <OUTPUT>
-选项
-      --mode <MODE>  依次可选解码层片段、强制输入整模、真实嵌入与输出、合成共享权重选词  [默认 decoder]  [可选 decoder, teacher, io, selection]
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --reference <REFERENCE>  含 trace/manifest.json 和 reference.json 的参考目录
-      --tokens <TOKENS>  单行强制输入 ID 文件，替换默认重复序列，与 --steps 互斥
-      --output <OUTPUT>  写入组件检查输入和参考结果的新目录
-      --first-layer <FIRST_LAYER>  检查的起始层编号，从 0 开始  [默认 0]
-      --layers <LAYERS>  从起始层连续检查的层数
-      --steps <STEPS>  按默认序列执行的步数
-      --capacity <CAPACITY>  上下文容量，单位为 token
-      --prompt <PROMPT>  参考目录中的提示编号，从 0 开始  [默认 0]
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt evaluate-components`
-
-```text
-对比受监护的 OPT 组件输出和独立 CPU 参考
-用法 specferry manage artifacts opt evaluate-components --fixture <FIXTURE> --actual <ACTUAL> --evidence <EVIDENCE> --output <OUTPUT>
-选项
-      --fixture <FIXTURE>  prepare-components 生成的输入和参考目录
-      --actual <ACTUAL>  本次组件检查的实际输出目录
-      --evidence <EVIDENCE>  此次运行的进程监护证据文件
-      --output <OUTPUT>  写入数值比较结果的新文件，失败也保留报告
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt export-graphs`
-
-```text
-导出固定形状的 OPT ONNX 图，可选编译为设备二进制图（NBG）
-用法 specferry manage artifacts opt export-graphs [OPTIONS] --deployment <DEPLOYMENT> --scope <SCOPE> --capacity <CAPACITY>
-选项
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --output <OUTPUT>  新的导出目录，转换失败时保留日志
-      --validate-only  只在内存中构建并核对 ONNX 图，不保存或调用厂商工具
-      --scope <SCOPE>  导出整图、各解码层，或前馈网络末段及选定的附加图  [可选 fullgraph, decoders, ffn-finish]
-      --capacity <CAPACITY>  上下文容量，单位为 token
-      --kv-update <KV_UPDATE>  scatter、select 或 narrow-select。仅 narrow-select 单独输出当前 KV 槽  [默认 scatter]
-      --cache-dtype <CACHE_DTYPE>  整模原生 KV 精度，可选 F16 或 F32  [默认 F32]
-      --prefill  除 M1 解码图外，另导出按 16 行对齐的预填充图
-      --ordinary-layers <ORDINARY_LAYERS>  整图 M16 预填充中单独构建前馈网络的前 N 层
-      --projections  导出前馈末段时包含 QKV 和输出投影图
-      --head  导出前馈末段时包含与嵌入共享权重的词表头
-      --rootfs <ROOTFS>  指定厂商根文件系统后隔离编译 NBG，省略时只导出 ONNX
-      --jobs <JOBS>  并发执行的厂商转换进程数上限
-      --sdk-libraries <SDK_LIBRARIES>  用于核对目标 SDK 身份的动态库目录
-      --target <TARGET>  用于编译 NBG 的 NP101 SDK 目标  [可选 np101-ep, np101-soc]
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt package`
-
-```text
-核对 OPT 编译结果，仅发布运行所需的图和清单
-用法 specferry manage artifacts opt package --deployment <DEPLOYMENT> --exports <EXPORTS> --output <OUTPUT> --sdk-libraries <SDK_LIBRARIES>
-选项
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --exports <EXPORTS>  包含编译结果和导出元数据的目录
-      --output <OUTPUT>  发布核对过的图包的新目录
-      --sdk-libraries <SDK_LIBRARIES>  用于核对目标 SDK 身份的动态库目录
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts opt verify-package`
-
-```text
-按本地权重及 SDK 文件核对 OPT 运行包
-用法 specferry manage artifacts opt verify-package --deployment <DEPLOYMENT> --package <PACKAGE> --sdk-libraries <SDK_LIBRARIES>
-选项
-      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
-      --package <PACKAGE>  待核对的运行图包目录
-      --sdk-libraries <SDK_LIBRARIES>  用于核对目标 SDK 身份的动态库目录
   -h, --help  显示帮助
 ```
 
@@ -938,11 +715,11 @@
 用法 specferry manage artifacts qwen <COMMAND>
 子命令
   export-weights  检查或导出 Qwen 文本权重并估算内存
-  verify-weights  核对 Qwen 文本张量清单、轴顺序和精度规则
+  verify-weights  核对 Qwen 文本张量、分块、索引、轴顺序和精度规则
   prepare         套用单轮聊天模板并确定贪心生成规则，可生成 CPU 参考
   reference       对比逐行和分块 CPU 参考，保留第 0、3 层诊断数据
   export-graphs   导出单步或分块 ONNX 图，可选编译并检查整组 NBG
-  import-prefill  核对权重来源和 VPMN 描述符，导入 M16 预填充图
+  import-prefill  核对权重来源和 VPMN 描述符，导入 M16 或含 M32 的混合宽度预填充图
   package         按请求组合单步图、前馈图和可选预填充图
   verify-package  离线核对完整 Qwen 图包、请求和 CPU 参考，不加载 SDK
 选项
@@ -969,9 +746,11 @@
 ## `specferry manage artifacts qwen verify-weights`
 
 ```text
-核对 Qwen 文本张量清单、轴顺序和精度规则
+核对 Qwen 文本张量、分块、索引、轴顺序和精度规则
 用法 specferry manage artifacts qwen verify-weights --deployment <DEPLOYMENT>
-选项同 specferry manage artifacts opt verify-weights
+选项
+      --deployment <DEPLOYMENT>  由 export-weights 发布的权重目录
+  -h, --help  显示帮助
 ```
 
 ## `specferry manage artifacts qwen prepare`
@@ -1035,7 +814,7 @@
 ## `specferry manage artifacts qwen import-prefill`
 
 ```text
-核对权重来源和 VPMN 描述符，导入 M16 预填充图
+核对权重来源和 VPMN 描述符，导入 M16 或含 M32 的混合宽度预填充图
 用法 specferry manage artifacts qwen import-prefill --source <SOURCE> --deployment <DEPLOYMENT> --package <PACKAGE> --output <OUTPUT>
 选项
       --source <SOURCE>  标明权重来源、含 mixers.json 的 VPMN 1.17 预填充包
@@ -1115,16 +894,6 @@
 用法 specferry manage artifacts check-preparation [OPTIONS]
 选项
       --config <CONFIG>  准备配置 JSON，省略则从标准输入读取
-  -h, --help  显示帮助
-```
-
-## `specferry manage artifacts verify-weights`
-
-```text
-单次读取核验 NP101 权重包、张量、行块和原生索引
-用法 specferry manage artifacts verify-weights --directory <DIRECTORY>
-选项
-      --directory <DIRECTORY>  含部署清单、权重和索引的目录
   -h, --help  显示帮助
 ```
 

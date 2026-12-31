@@ -5,7 +5,7 @@ SpecFerry研究如何在内存和计算资源有限的设备上运行大语言�
 
 | 平台 | 执行方式 | 已有实验 |
 |---|---|---|
-| NP101 | 神经网络加速器（NPU）配有RISC-V处理器。EP模式由主机经PCIe控制，SoC模式在板上运行Linux | [OPT-350M和Qwen3.5-0.8B](docs/np101-status.md) |
+| NP101 | 神经网络加速器（NPU）配有RISC-V处理器。EP模式由主机经PCIe控制，SoC模式在板上运行Linux | [Qwen3.5-0.8B](docs/np101-status.md) |
 | RK3588与RK1828 | RK3588主机调用预编译的RKNN3图，调度一张或四张加速卡 | [稠密与混合专家模型](docs/rk1828/README.md) |
 
 链接中的板测记录仅适用于当时的设备、程序和模型配置。Rust迁移后的离线验证范围见[迁移记录](docs/persistent-mode-migration.md)。

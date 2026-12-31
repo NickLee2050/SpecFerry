@@ -19,7 +19,7 @@ SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
 ```sh
 cmake --preset cli
 cmake --build --preset cli
-FILTER=deploy::np101::opt::model_check cmake --build --preset test-cli
+FILTER=deploy::np101::qwen cmake --build --preset test-cli
 specferry manage workspace --test --dry-run
 specferry manage workspace --test
 specferry manage workspace --test --target np101-ep
@@ -57,7 +57,7 @@ specferry analyze output --np101-qwen --reference FIXTURE --actual DEVICE --json
 可用 `--threads` 指定最大线程数，或用 `--kernel` 选择比较内核。
 此命令仅读取本地记录并复核独立张量。
 复核完整生成结果及释放记录时，使用与请求匹配的目标，例如
-`specferry manage artifacts evaluate --family qwen3_5 --target soc --request FIXTURE --actual DEVICE`。
+`specferry manage artifacts evaluate --target soc --request FIXTURE --actual DEVICE`。
 离线复核不能代替当时的监护、内核和独占检查。
 
 ## 显式设备检查
@@ -78,45 +78,11 @@ specferry bench np101 check --help
 
 | 命令 | 维护范围 |
 |---|---|
-| `ep --family opt --deployment WEIGHTS --request REQUEST --output RUN` | OPT 常驻或图执行器，含多轮重置和复用实验 |
-| `ep --family qwen3_5 --deployment WEIGHTS --request REQUEST --package MODEL --output RUN` | Qwen 完整请求和参考验收 |
-| `check opt --fixture FIXTURE --deployment WEIGHTS` | OPT 解码层、给定序列、嵌入或选择，合成选择样例无需权重 |
+| `ep --deployment WEIGHTS --request REQUEST --package MODEL --output RUN` | Qwen 完整请求和参考验收 |
 | `check compiled-graph --fixture FIXTURE` | 1–3 输入的小型编译图（NBG）对照，可加 `--repeat` |
-| `check compiled-model --deployment WEIGHTS --request REQUEST` | 下节的固定 C64 整模端口检查 |
 | `check` 的 `lookup`、`projection`、`sampling`、`kv`、`cache-append`、`fp16-preservation` | 单项算子检查，参数见各自的 `--help` |
 | `check memory` | 常量与非常量各分配 1、4、16 MiB 并检查内容保留，不运行图，不能证明整池完整 |
 | `deploy BUNDLE`、`run BUNDLE --output RUN`、`collect BUNDLE --output RUN` | SoC 部署、限时运行和中断后继续取证 |
-
-### OPT C64 整模端口检查
-
-使用同一份 OPT-350M 权重和导出的 EP 整模图，容量 64、24 层、单步图、FP32 KV、
-设备端完整缓存复制。将图包放在 `REQUEST` 同级的 `model/`。准备一行含起始标记的
-17 个 token ID，独立 CPU 参考须预测满 16 个。将以下内容保存为 `PROBE.json`。
-
-```json
-{
-  "variant": "compiled-fullgraph",
-  "package": "model",
-  "readback": "logits",
-  "readback_transport": "mapped",
-  "max_new_tokens": 16
-}
-```
-
-```sh
-specferry manage artifacts opt prepare --model CHECKPOINT --deployment WEIGHTS \
-  --capacity 64 --requests TOKENS --graph-options PROBE.json --cpu-reference \
-  --cache-dtype F32 --output REQUEST
-specferry bench np101 check compiled-model --deployment WEIGHTS --request REQUEST \
-  --output RUN --prepare-only
-```
-
-准备时同时保存最后一次输出分数（logits）和第 23 层 K/V 参考。检查程序单独预热一次，
-重置后测一次。两轮均经 SDK 复制读回每个预测 token，用单独的提交图更新 48 个缓存。
-最后映射原始 logits 和两份 K/V 输出，逐头核对 32 个已消费位置（含最后写入行），
-其余槽逐位为零。另核对停止原因、传输次数与字节数、图调用和释放。
-一般 EP 图执行器映射读回 token，并按请求选择 logits 或提交后的缓存快照。
-端口检查只用于诊断。小图或固定整模通过均不能外推到其他包或正式吞吐。
 
 ## 模型验收
 
@@ -132,15 +98,12 @@ specferry bench np101 check compiled-model --deployment WEIGHTS --request REQUES
 
 ## 导出器
 
-在主机运行 `specferry manage artifacts opt --help` 或
-`specferry manage artifacts qwen --help` 查导出选项。
+在主机运行 `specferry manage artifacts qwen --help` 查导出选项。
 离线 NBG 编译须使用厂商提供的编译器根文件系统，无需连接设备。
 运行包只含 NBG 与来源、SDK、端口、预算清单，编译用 ONNX、生成的 C 文件及日志留在包外。
 
-两系列均用 `export-weights` 导出权重和索引，`verify-weights` 验证，
+用 `export-weights` 导出权重和索引，`verify-weights` 验证，
 `export-graphs` 生成 ONNX 或编译图，`package` 打包，`verify-package` 复核。
-OPT 覆盖 M1 前馈网络（FFN）和最终归一化、投影、输出头及整模图。
-组件样例用 `opt prepare-components`，多轮复用和重置用 `opt conversation` 分开准备。
 
 Qwen 用 `qwen export-graphs` 配
 `--part mixer --outer-product multiply --fuse-input-norm --joint-state-reads --all-layers`
@@ -149,10 +112,6 @@ Qwen 用 `qwen export-graphs` 配
 通过 `qwen package --mixers M1 --feed-forward FFN` 和对应请求组合。
 分块预填充另给 `--prefill PREFILL`。M4 FFN 仅支持独立导出。
 见[支持组合](../docs/getting-started.md#用-json-保存准备参数)。
-
-OPT 编译 Prefill 包复用 M1 KV 输入及临时输出，每层须先提交再复用。
-`select`/`narrow-select` 和 FP16 KV 的端口约定不同，禁止互换包或仅因导出器接受参数就判定支持。
-已验组合见状态文档。
 
 ## 已停用诊断
 

@@ -1029,7 +1029,7 @@ Gemma 含 6 个注意力图、1 个逐层输入图和 4 个词表分片。所选
 ## 共用优化设计
 
 适配器约定相同时，共用同一实现。部署包只改变容量、精度或放置时复用运行器。
-[文本配置](../../../framework/models/text/rk1828/profile.rs)为 Gemma 和 Qwen3.5-9B
+[文本配置](../../../framework/inference/text/rk1828.rs)为 Gemma 和 Qwen3.5-9B
 运行器核对模型、容量、精度和可用调度。
 [提示调度](../../../framework/inference/prefill.rs)跟踪第一个真实 M1 位置，
 即使在 Decode 前切换也只刷新一次历史。

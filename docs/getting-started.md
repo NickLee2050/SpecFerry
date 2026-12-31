@@ -39,8 +39,7 @@ cmake --build --preset cli
 specferry compile program --name runtime --target np101-ep,np101-soc --dry-run
 ```
 
-两种构建均提供 `specferry_opt_generate`、`specferry_opt_graph_generate`、
-`specferry_qwen_generate`、`specferry_supervise`。
+两种构建均提供Qwen执行器 `specferry_qwen_generate` 和监护程序 `specferry_supervise`。
 默认写入 `build/runtime/<target>/default/release/`，加 `--debug` 使用相邻的
 `debug/`。板测使用 Release。离线测试及显式设备检查见[测试指南](../tests/README.md)。
 
@@ -82,8 +81,7 @@ specferry compile program --name runtime --target np101-soc
 
 本例使用本地 `Qwen/Qwen3.5-0.8B` 文本检查点和 C128 的 SoC 配置。把
 `CHECKPOINT` 换成含分词器、对话模板及生成设置的目录。已有有效权重包时复用其
-`pack_id` 及相应图包。重新导出会生成新的权重包编号。项目下载入口目前仅支持
-`facebook/opt-350m`。
+`pack_id` 及相应图包。重新导出会生成新的权重包编号。请自行提供检查点目录。
 
 ```sh
 specferry manage artifacts qwen export-weights --model CHECKPOINT \
@@ -180,11 +178,11 @@ Qwen 额外提供 `request_options` 时，其解析结果须与请求完全一�
 | 1 / 1 | C64、C128 或 C512。省略执行选项使用 SoC 默认配置，第 9 层 FFN 由 SDK 算子构建 | 1024 MiB |
 | 1 / 8 或 16 | C128 或 C512，24 个 FFN 均用编译图。C512 的实测请求范围见状态文档 | 1024 MiB |
 | 8 / 8 | C128 或 C512，另需 18 个完整的 M8 DeltaNet 图，C512 曾使用部分 VIRTUAL 内存 | 1408 MiB |
-| 16 / 8 | 仅 C128，常驻 18 个 M16 DeltaNet 图及六个 M16 注意力图 | 1472 MiB |
-
+| 16 / 8 或 16 | 仅 C128，常驻 18 个 M16 DeltaNet 图及六个 M16 注意力图 | 1472 MiB |
+| 32 / 32 | 仅 C128，按下文的混合宽度执行 | 1472 MiB |
 
 各项非常量预算均为 1024 MiB。逐词和 M8 配置历史布局为 Linux 768 MiB、
-SYSTEM 池 2048 MiB。常驻 M16 采用 Linux 640 MiB、SYSTEM 池 2176 MiB。
+SYSTEM 池 2048 MiB。常驻 M16 和混合宽度采用 Linux 640 MiB、SYSTEM 池 2176 MiB。
 `handwritten_ffn_layer` 记录使用 SDK 算子构建的 FFN 层号，从零开始，与采用
 MatMul 还是全连接无关。SoC 单步 FFN 为 9，批量 FFN 为 -1，由请求生成器填写。
 拆分投影和共享投影的 DeltaNet 图已停用。
@@ -205,35 +203,24 @@ specferry manage artifacts qwen import-prefill --source SOURCE --package M1 \
   --deployment .cache/deploy/qwen-weights --output PREFILL16
 ```
 
-历史[UINT8性能基线](np101-status.md#uint8-projection-and-ffn-baseline)和
-[混合宽度实验](np101-status.md#qwen-u8-mixed-results)使用单独的实验配置。
-上表列出本版执行器支持的组合。
+**[C128 性能基线](np101-status.md#uint8-projection-and-ffn-baseline)。**
+两项宽度均为 16。历史部署使用 UINT8 M16 FFN 及 UINT8 混合器，解码复用这些 FFN。
+保留原 UINT8 部署包与独立的两份 FP16 数值参考包。宽度参数不选择量化方式，
+不能据此认定新导出的图复现了历史精度或速度。
 
-### OPT 请求
+<a id="qwen-c128-mixed-prefill"></a>
 
-SoC 的 `model_family` 为 `opt`，`binary` 指向 `specferry_opt_graph_generate`，
-省略 `request_options`。历史 OPT 部署使用 Linux 512 MiB、SYSTEM 池 2304 MiB。
-请求须含完整 24 层，使用 `compiled-fullgraph`、`"package": "model"`、
-`"kv_transfer": "mapped-slot"` 和每次重置历史。M1 每步运行预测头。
-M16 请求指定 `"block": 16` 及 `"prefill_head": "last-token"`，不能启用
-`benchmark`。导出整模图时一并加入 `--prefill`。准备前先核对图包的 KV 精度和写入方式。
+**C128 混合宽度预填充（实验配置）。** 将两项宽度同时设为 32。
+18 个 DeltaNet 层和对应 FFN 每次处理 32 行，六个注意力层和对应 FFN 仍处理 16 行。
+按层号组装全部 24 个 FFN 和 24 个预填充图。导入时沿用上例，改用匹配的混合宽度图组。
+见[整模速度与数值差异](np101-status.md#qwen-u8-mixed-results)。
+保留原 UINT8 M16 对照，并核对非整块输入的开销和实际回答。
 
-```sh
-specferry manage artifacts opt prepare --model OPT_CHECKPOINT --deployment OPT_WEIGHTS \
-  --capacity 128 --prompt 'The capital of France is' --graph-options opt-options.json \
-  --cache-dtype F32 --cpu-reference --output OPT_REQUEST
-```
-
-示例 `opt-options.json` 对应已有 C128、FP32 KV、M1 整模图包。
-
-```json
-{
-  "variant": "compiled-fullgraph",
-  "package": "model",
-  "kv_transfer": "mapped-slot",
-  "max_new_tokens": 8
-}
-```
+该组合不为尾块额外保留一套模型。仅当初始历史为空且输入长度除以 32 余 16–31 行时，
+先取 16 个真实输入。每个 DeltaNet 层在首块前补 16 行零，复用 M32 图，只输出真实行。
+注意力、旋转位置编码、KV 和后续层均不计补零行。有历史时禁止补零。例如初始 49 行
+在 DeltaNet 中分成 16、32、1 行，末行使用逐词混合器。末层注意力始终更新 KV，
+只在无需发布输出的完整块上跳过没有后续消费者的 FFN。
 
 ### 受监护的 SoC 部署与运行
 
@@ -278,12 +265,9 @@ specferry manage env --target np101-soc --location .cache/runs/qwen-dinner --sho
 
 EP 与 SoC 分开准备。Qwen 在 `prepare`、`package` 和 `verify-package` 时选择
 `--target ep` 并使用匹配的 EP 图组，不套用 SoC 的共享 FCL 和分块方案。
-OPT 图请求的模型目录相对请求目录的上一级解析。常驻 OPT 省略 `--graph-options`。
 
 ```sh
-specferry bench np101 ep --family opt --deployment OPT_WEIGHTS \
-  --request EP_REQUEST --output EP_RUN --prepare-only
-specferry bench np101 ep --family qwen3_5 --deployment QWEN_WEIGHTS \
+specferry bench np101 ep --deployment QWEN_WEIGHTS \
   --request QWEN_REQUEST --package EP_MODEL --output QWEN_RUN --prepare-only
 ```
 

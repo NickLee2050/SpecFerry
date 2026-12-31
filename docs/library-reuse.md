@@ -13,10 +13,8 @@
   各模型核对格式、来源、精度和版本。
 - [权重读取](../cli/deploy/weights.rs)用 `safetensors::tensor::Metadata` 解析有界文件头，
   核对头部和数据区总长，再按偏移读取。NP101 权重、RK1828 Session 旋转位置表、
-  Qwen4 输入和 RK 稠密模型共用该入口。[OPT 的 PyTorch 检查点](../cli/deploy/np101/opt/archive.rs)
-  用 zip 读取，只解析受支持的张量描述符，不执行 pickle。
-- [OPT](../cli/deploy/np101/opt/request.rs)和 [Qwen](../cli/deploy/np101/qwen/request.rs)
-  用 tokenizers 分词。NP101 Qwen 用 MiniJinja 和 minijinja-contrib 渲染模板。
+  Qwen4 输入和 RK 稠密模型共用该入口。
+- [NP101 Qwen](../cli/deploy/np101/qwen/request.rs)用 tokenizers 分词。NP101 Qwen 用 MiniJinja 和 minijinja-contrib 渲染模板。
   [RK 对话](../cli/workflow/requests/checkpoint.rs)用模板核对固定的纯文本格式。
 - [ONNX 静态建图](../cli/deploy/onnx.rs)使用 onnx-protobuf 和 protobuf，
   检查支持的算子、形状和端口。[NP101 转换](../cli/deploy/np101/compiled.rs)
@@ -24,9 +22,6 @@
   [RK 工作进程](../cli/deploy/rk1828/worker.rs)保留 RKNN3 转换、部分 PyTorch 导出及
   Transformers 独立参考，依赖见[参考环境](../requirements-reference.txt)和
   [厂商环境](../requirements-rk1828-converter.txt)。静态检查不能证明设备执行正确。
-- [下载入口](../cli/deploy/np101/download.rs)只启用固定版本的 OPT-350M。
-  Rust 选择文件并检查清单，联网分支调用 curl 和 hf。仅做离线预览，
-  未验证外部客户端的实际传输与缓存路径。受限路径继续停用。
 
 ## 参考计算、设备与监护
 
@@ -56,7 +51,7 @@
 
 - [CLI 测试](../tests/unit/tools/specferry_cli.rs)用 assert_cmd 启动实际程序，
   检查退出码和输出。tempfile 隔离各例的目录。rstest 分别列出 SoC、EP 的离线计时样本。
-- [推理会话测试](../framework/inference/session.rs)用 rstest 检查预填充回放条件，
-  用 proptest 生成起点、长度和宽度组合，检查块对齐、无遗漏及无额外填充。
+- [推理会话测试](../framework/inference/session.rs)用小型模拟执行器验证前缀复用、
+  状态提交失败和重置。[生成测试](../framework/inference/generation.rs)区分生成和回放。
 - cargo-nextest 已试用同组短测试、进程隔离测试和空筛选，仅供离线隔离排查。
   默认测试入口和板卡队列保持不变。当前没有需要用重复采样支持的 CPU 性能结论，暂不用 Criterion。
