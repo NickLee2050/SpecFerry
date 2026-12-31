@@ -57,7 +57,8 @@ components = ["attention", "moe", "ffn"]
 [models.opt-350m]
 family = "opt"
 variant = "dense"
-retired-targets = ["rk1828"]
+status = "retired"
+
 [models.gemma4-8b-a4b]
 family = "gemma4"
 variant = "moe"

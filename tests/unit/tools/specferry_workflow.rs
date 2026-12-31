@@ -129,10 +129,86 @@ adapter = "host"
     run(&["manage", "env", "--show"], 0)["rows"][0]["status"],
     "recorded"
   );
-  assert_eq!(
-    run(&["compile", "model", "--name", "opt-350m", "--dry-run"], 0)["summary"]["eligible"],
-    0
+}
+
+#[test]
+fn retired_models_stay_unavailable_with_an_older_project_catalog() {
+  let tree = workspace("retired-models");
+  let run = |args: &[&str], code| query(&tree.0, args, code);
+  let targets = "np101-ep,np101-soc,rk1828";
+  let check = || {
+    let models = run(&["manage", "models"], 0);
+    let rows = models["rows"].as_array().unwrap();
+    for id in [
+      "opt-350m",
+      "gemma4-8b-a4b",
+      "qwen4-5b-dense",
+      "qwen3.5-9b-a2.6b",
+    ] {
+      let row = rows.iter().find(|row| row["name"] == id).unwrap();
+      assert_eq!(row["status"], "retired", "{id}");
+    }
+    let plan = run(
+      &[
+        "compile",
+        "model",
+        "--name",
+        "opt-350m",
+        "--target",
+        targets,
+        "--dry-run",
+      ],
+      0,
+    );
+    assert_eq!(plan["total"], 3);
+    assert_eq!(plan["summary"]["eligible"], 0);
+    for row in plan["rows"].as_array().unwrap() {
+      assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("retired models entry: opt-350m"));
+    }
+  };
+  check();
+  tree.write(
+    "config/catalog.toml",
+    r#"
+[targets.np101-ep]
+adapter = "np101-ep"
+[targets.np101-soc]
+adapter = "np101-soc"
+[targets.rk1828]
+adapter = "rk1828"
+[models.opt-350m]
+retired-targets = ["rk1828"]
+aliases = ["older-opt"]
+[models.gemma4-8b-a4b]
+status = "active"
+[models.qwen4-5b-dense]
+status = "experimental"
+"#,
   );
+  tree.write(
+    ".specferry/catalog.toml",
+    "[models.local]\nretired-targets = ['np101-ep']",
+  );
+  tree.write(".specferry/retired.toml", "entries = ['models/opt-350m']");
+  let restored = run(&["manage", "models", "--name", "older-opt", "--restore"], 0);
+  assert_eq!(restored["summary"]["updated"], true);
+  check();
+  let local = run(
+    &["manage", "models", "--name", "local", "--target", targets],
+    0,
+  );
+  assert_eq!(local["rows"][0]["status"], "retired");
+  assert_eq!(local["rows"][1]["status"], "active");
+  tree.write(
+    ".specferry/catalog.toml",
+    "[models.opt-350m]\nstatus='active'",
+  );
+  run(&["manage", "models"], 1);
+  tree.write(".specferry/catalog.toml", "[models.OPT-350M]");
+  run(&["manage", "models"], 1);
 }
 
 #[test]
@@ -303,13 +379,13 @@ context-capacity = 512
 devices = ["a","b","c","d"]
 [artifacts.ep]
 target = "np101-ep"
-name = "opt-350m"
+name = "qwen3.5-0.8b"
 deployment = "local"
 [artifacts.ep.settings]
 backend = "specferry"
 [artifacts.unstaged]
 target = "np101-soc"
-name = "opt-350m"
+name = "qwen3.5-0.8b"
 [workloads.case]
 requests = "inputs.tsv"
 "#,

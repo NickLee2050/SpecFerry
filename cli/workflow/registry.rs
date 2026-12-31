@@ -50,7 +50,28 @@ impl Catalog {
     if repository(root) {
       let file = root.join("config/catalog.toml");
       if file.try_exists().map_err(error)? {
-        data = read(&file)?;
+        let mut project = read(&file)?;
+        // An older checkout can narrow availability, but cannot revive a retired model.
+        let models = project
+          .as_object_mut()
+          .ok_or("Expected a project catalog")?
+          .entry("models")
+          .or_insert_with(|| json!({}))
+          .as_object_mut()
+          .ok_or("Invalid group models")?;
+        for (name, model) in data["models"]
+          .as_object()
+          .ok_or("Missing built-in models")?
+        {
+          if model["status"] == "retired" {
+            let row = models.entry(name.as_str()).or_insert_with(|| model.clone());
+            if !row.is_object() {
+              return Err(format!("Invalid models definition: {name}"));
+            }
+            row["status"] = json!("retired");
+          }
+        }
+        data = project;
       }
       let local = read(&root.join(".specferry/catalog.toml"))?;
       for group in [
@@ -125,6 +146,10 @@ impl Catalog {
         }
         for alias in strings(&row["aliases"])? {
           identifier(&alias)?;
+        }
+        // Saved jobs use exact keys, while new requests also match aliases and case variants.
+        if group == "models" && row["status"] == "retired" {
+          db.resolve(group, key)?;
         }
         strings(&row["retired-targets"])?;
       }
