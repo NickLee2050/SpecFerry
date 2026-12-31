@@ -115,6 +115,7 @@ fn temporary_launcher(action: &str, bytes: u64) -> Result<String> {
   if !matches!(action, "stage" | "watchdog") || !(20..=128 << 20).contains(&bytes) {
     return Err("invalid transient NP101 helper".into());
   }
+  // The board's BusyBox has wc but no stat. Count only the supervisor ELF.
   // Split the exact-length ELF and framed request on an executable tmpfs.
   // Unlink both before exec, preserving their descriptors and no TF-card files.
   Ok(format!(
@@ -130,7 +131,7 @@ trap 'rm -f "$d/all" "$d/guard" "$d/request"; rmdir "$d"' EXIT
 cat > "$d/all"
 head -c {bytes} "$d/all" > "$d/guard"
 tail -c +{first} "$d/all" > "$d/request"
-test "$(stat -c %s "$d/guard")" = "{bytes}"
+test "$(wc -c < "$d/guard")" -eq {bytes}
 chmod 500 "$d/guard"
 exec 8<"$d/request" 9<"$d/guard"
 rm "$d/all" "$d/request" "$d/guard"
@@ -182,7 +183,7 @@ fn command(remote: &Path, package: &Package, action: &str) -> Result<String> {
   Ok(format!(
     r#"set -eu
 test "$(readlink -f {path})" = "{path}" && test -f {path} && test -x {path} &&
-  test "$(stat -c %s {path})" = "{bytes}" || exit 78
+  test "$(wc -c < {path})" -eq {bytes} || exit 78
 exec {path} np101 {action}"#,
     path = path.display()
   ))
@@ -194,6 +195,13 @@ pub struct Remote<'a> {
   pub package: &'a Package,
 }
 
+fn upload_timeout_seconds(bytes: u64) -> u32 {
+  // The 100 Mbps link sustained about 5 MiB/s with SSH and TF-card writes.
+  // Budget 3 MiB/s plus setup and final verification, independently of inference.
+  let seconds = 60 + bytes.div_ceil(3 << 20);
+  seconds.clamp(300, 1800) as u32
+}
+
 impl Remote<'_> {
   pub fn call(&self, action: &str, packet: &Value, seconds: u32) -> Result<Response> {
     let cmd = command(self.remote, self.package, action)?;
@@ -202,13 +210,19 @@ impl Remote<'_> {
     })
   }
 
-  pub fn upload(&self, packet: &Value, files: &Files) -> Result<Value> {
+  pub fn upload(&self, packet: &Value, files: &Files) -> Result<(Value, u64)> {
     let cmd = command(self.remote, self.package, "upload")?;
-    ssh(self.host, &cmd, 300, None, |mut input| {
+    // Staging already sent the supervisor and excluded any reused directories.
+    let bytes = files.values().sum();
+    let seconds = upload_timeout_seconds(bytes);
+    let response = ssh(self.host, &cmd, seconds, None, |mut input| {
       wire::send(&mut input, packet)?;
       wire::write_files(&self.package.root, files, &mut input)
-    })?
-    .json()
+    })?;
+    let receipt = response.json().map_err(|error| {
+      format!("NP101 upload failed ({bytes} bytes, {seconds} s limit): {error}")
+    })?;
+    Ok((receipt, bytes))
   }
 
   pub fn collect(&self, packet: &Value, staging: &Path) -> Result<()> {
@@ -242,6 +256,14 @@ impl Remote<'_> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn upload_timeout_scales_with_remaining_payload_and_stays_bounded() {
+    assert_eq!(upload_timeout_seconds(720 << 20), 300);
+    assert_eq!(upload_timeout_seconds((720 << 20) + 1), 301);
+    assert_eq!(upload_timeout_seconds(2_312_104_971), 795);
+    assert_eq!(upload_timeout_seconds(u64::MAX), 1800);
+  }
 
   #[test]
   fn launcher_only_accepts_bounded_operations_and_parses_as_posix_shell() -> Result<()> {

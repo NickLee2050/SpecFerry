@@ -98,9 +98,9 @@ impl Deploy {
       }
       let shared: Vec<String> = serde_json::from_value(staging["shared"].clone())?;
       let files = upload_files(m, &shared)?;
-      let bytes = files.values().sum::<u64>() + m.files[SUPERVISOR].bytes;
       packet["files"] = json!(files);
-      (remote.upload(&packet, &files)?, bytes)
+      let (receipt, bytes) = remote.upload(&packet, &files)?;
+      (receipt, bytes + m.files[SUPERVISOR].bytes)
     };
     if verified["verified"] != true
       || verified["bundle_id"] != m.bundle_id

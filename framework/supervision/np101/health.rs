@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -53,7 +54,24 @@ pub fn complete(log: &str) -> bool {
 }
 
 pub fn kernel() -> Result<String> {
-  let output = Command::new("timeout").args(["5", "dmesg"]).output()?;
+  let mut dmesg = Command::new("/bin/dmesg");
+  // BusyBox omits timeout on the SoC. The alarm survives exec and only affects
+  // this child. Use async-signal-safe calls between fork and exec.
+  unsafe {
+    dmesg.pre_exec(|| {
+      let mut set = std::mem::zeroed();
+      if libc::sigemptyset(&mut set) != 0
+        || libc::sigaddset(&mut set, libc::SIGALRM) != 0
+        || libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0
+        || libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_ERR
+      {
+        return Err(io::Error::last_os_error());
+      }
+      libc::alarm(5);
+      Ok(())
+    });
+  }
+  let output = dmesg.output()?;
   if !output.status.success() || !output.stderr.is_empty() {
     return Err(
       format!(
