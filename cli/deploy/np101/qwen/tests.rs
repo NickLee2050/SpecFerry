@@ -65,6 +65,7 @@ fn block(
     inputs,
     outputs,
     metadata: Metadata {
+      implementation: Default::default(),
       includes_input_norm: normalized,
       batch_tokens: rows,
       outer_product: (role == "delta").then(|| "multiply".into()),
@@ -198,5 +199,72 @@ fn mixed_package_requires_distinct_files_and_checked_m1_and_prefill_budgets() ->
   fs::write(path, serde_json::to_vec(&set.mixers)?)?;
   fs::write(root.join("prefill/attention3.nb"), [])?;
   assert!(read().is_err());
+  Ok(())
+}
+
+#[test]
+fn packed_prefill_requires_the_whole_m32_contract() -> Result<()> {
+  use specferry_inference::text::np101::{packed, Implementation};
+  let weights = inventory()?;
+  let mut graph = block(&weights, "delta", 0, 32)?;
+  graph.metadata.implementation = Implementation::Packed { output_bytes: 1 };
+  graph.constant_bytes = packed::CONSTANT_BYTES;
+  let check = |b: &Block, soc| validate_entry(b, 0, "delta", 32, &weights, soc);
+  check(&graph, true)?;
+  assert!(check(&graph, false).is_err());
+  let mut swapped = graph.clone();
+  swapped.inputs.swap(0, 1);
+  swapped.input_order.swap(0, 1);
+  assert!(check(&swapped, true).is_err());
+  graph.constant_bytes -= packed::PRODUCTS_BYTES;
+  assert!(check(&graph, true).is_err());
+  Ok(())
+}
+
+#[test]
+fn packed_prefill_rejects_swapped_same_shape_gates_and_missing_state_graph() -> Result<()> {
+  use specferry_inference::text::np101::{packed, Implementation};
+  let dir = tempfile::tempdir()?;
+  let path = dir.path().join("projection.nb");
+  let mut graph = block(&inventory()?, "delta", 0, 32)?;
+  graph.metadata.implementation = Implementation::Packed { output_bytes: 1 };
+  let mut bytes = vec![0u8; 512 + 116 * 5];
+  bytes[..8].copy_from_slice(b"VPMN\x11\0\x01\0");
+  bytes[84] = 1;
+  bytes[88] = 4;
+  let names = [
+    "input[0]",
+    "uid_7_out_0",
+    "uid_6_out_0",
+    "uid_5_out_0",
+    "uid_4_out_0",
+  ];
+  for (i, (&slot, name)) in packed::PROJECTION.iter().zip(names).enumerate() {
+    let offset = 512 + 116 * i;
+    bytes[offset] = 2;
+    for (j, &dimension) in packed::SLOTS[slot].1.iter().enumerate() {
+      let at = offset + 4 * (j + 1);
+      bytes[at..at + 4].copy_from_slice(&(dimension as u32).to_le_bytes());
+    }
+    bytes[offset + 28] = 1;
+    bytes[offset + 52..offset + 52 + name.len()].copy_from_slice(name.as_bytes());
+  }
+  std::fs::write(&path, &bytes)?;
+  packed::check_binary(&graph, &path)?;
+  bytes.swap(512 + 116 + 56, 512 + 232 + 56);
+  std::fs::write(&path, &bytes)?;
+  assert!(packed::check_binary(&graph, &path).is_err());
+  let m = Manifest {
+    schema_version: SCHEMA,
+    pack_id: "1234567890abcdef1234567890abcdef".into(),
+    kind: Package::Prefill.kind().into(),
+    capacity: 128,
+    sdk: Sdk {
+      profile: "fixture".into(),
+      libraries: BTreeMap::new(),
+    },
+    graphs: vec![graph],
+  };
+  assert!(packed::attachments(&m, dir.path()).is_err());
   Ok(())
 }

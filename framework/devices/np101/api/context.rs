@@ -73,6 +73,10 @@ impl Context {
     &self.0.memory
   }
 
+  pub(super) fn vx(&self) -> sdk::vx_context {
+    unsafe { (*self.0.raw).c }
+  }
+
   pub(super) fn release_failed(&self, operation: &'static str) {
     self.0.release_error.set(Some(operation));
   }

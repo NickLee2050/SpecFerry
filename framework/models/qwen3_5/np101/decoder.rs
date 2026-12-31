@@ -280,7 +280,13 @@ impl Decoder {
     })
   }
 
-  pub fn enable_prefill(&mut self, ctx: &Context, config: &Config, block: &Block) -> Result<()> {
+  pub fn enable_prefill(
+    &mut self,
+    ctx: &Context,
+    config: &Config,
+    block: &Block,
+    kernel: Option<&std::rc::Rc<OpenClKernel>>,
+  ) -> Result<()> {
     let width = block.width;
     if self.position != 0
       || self.mixer_width != 0
@@ -291,7 +297,7 @@ impl Decoder {
       return Err("incompatible Qwen prefill bindings".into());
     }
     match &mut self.state {
-      State::Delta(delta) => delta.enable_prefill(ctx, block, config.hidden)?,
+      State::Delta(delta) => delta.enable_prefill(ctx, block, config.hidden, kernel)?,
       State::Attention(attention) => attention.enable_prefill(ctx, config, block)?,
     }
     self.mixer_width = width;

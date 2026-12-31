@@ -1,5 +1,5 @@
 //! NBG port and source contracts; this module is also used by offline packing.
-use super::{Components, Mixer, Options, ATTENTION_ROWS, DELTA_LAYERS, HIDDEN, LAYERS};
+use super::{packed, Components, Mixer, Options, ATTENTION_ROWS, DELTA_LAYERS, HIDDEN, LAYERS};
 use crate::artifacts::{check_ports, Dtype, Entry, Manifest, Port};
 use crate::text::{Qwen35, QWEN35_ROTARY_WIDTH};
 use crate::Result;
@@ -10,10 +10,29 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
+  #[serde(default, skip_serializing_if = "Implementation::is_default")]
+  pub implementation: Implementation,
   pub includes_input_norm: bool,
   pub outer_product: Option<String>,
   pub joint_state_reads: Option<bool>,
   pub batch_tokens: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Implementation {
+  #[default]
+  Compiled,
+  Uint8,
+  Packed {
+    output_bytes: usize,
+  },
+}
+
+impl Implementation {
+  fn is_default(&self) -> bool {
+    *self == Self::Compiled
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,6 +188,30 @@ pub fn validate_entry(
     return Err(format!("compiled Qwen {role} geometry/version differs at layer {layer}").into());
   }
   let normalized = metadata.includes_input_norm;
+  if metadata.implementation != Implementation::Compiled {
+    if !soc
+      || !matches!(width, 16 | 32)
+      || graph.input_order.iter().copied().ne(0..graph.inputs.len())
+      || graph
+        .output_order
+        .iter()
+        .copied()
+        .ne(0..graph.outputs.len())
+    {
+      return Err("quantized Qwen graphs require blocked SoC execution".into());
+    }
+    if let Implementation::Packed { output_bytes } = metadata.implementation {
+      if role != "delta"
+        || width != 32
+        || graph.graph_version != [1, 1, 35]
+        || graph.bytes > packed::PROJECTION_BYTES
+        || !(1..=packed::OUTPUT_BYTES).contains(&output_bytes)
+        || graph.constant_bytes != packed::CONSTANT_BYTES
+      {
+        return Err("invalid packed DeltaNet graph contract".into());
+      }
+    }
+  }
   if role == "delta" {
     let multiply = metadata.outer_product.as_deref() == Some("multiply");
     if metadata.joint_state_reads.is_none()
@@ -242,6 +285,8 @@ pub struct PackageSet {
   pub prefill: Option<Manifest<Metadata>>,
   pub constant_bytes: usize,
   pub tensor_bytes: usize,
+  pub packed_layers: usize,
+  pub prefill_files: Vec<String>,
 }
 
 impl PackageSet {
@@ -259,6 +304,8 @@ impl PackageSet {
       directory.join(Package::FeedForward.file()),
       directory.join("prefill").join(Package::Prefill.file()),
     ]);
+    let mut packed_layers = 0;
+    let mut prefill_files = Vec::new();
     let mut load = |package: Package| -> Result<(Manifest<Metadata>, usize)> {
       let root = if package == Package::Prefill {
         directory.join("prefill")
@@ -274,9 +321,22 @@ impl PackageSet {
         &manifest, package, config, options, pack_id, weights, target,
       )?;
       for graph in &manifest.graphs {
-        if !paths.insert(graph.validate(&root)?) {
+        let binary = graph.validate(&root)?;
+        if graph.metadata.implementation != Implementation::Compiled {
+          packed::check_binary(graph, &binary)?;
+        }
+        if !paths.insert(binary) {
           return Err("Qwen graph file reused across contracts".into());
         }
+        if matches!(graph.metadata.implementation, Implementation::Packed { .. }) {
+          packed_layers += 1;
+        }
+      }
+      for (name, _) in packed::attachments(&manifest, &root)? {
+        if !paths.insert(root.join(&name)) {
+          return Err("duplicate Qwen packed attachment".into());
+        }
+        prefill_files.push(name);
       }
       Ok((manifest, bytes))
     };
@@ -299,6 +359,19 @@ impl PackageSet {
       }
       None
     };
+    if packed_layers > 0
+      && (packed_layers != DELTA_LAYERS
+        || feed_forward
+          .graphs
+          .iter()
+          .any(|g| g.metadata.implementation != Implementation::Uint8)
+        || prefill
+          .iter()
+          .flat_map(|m| &m.graphs)
+          .any(|g| g.role == "attention" && g.metadata.implementation != Implementation::Uint8))
+    {
+      return Err("packed DeltaNet requires all 18 layers and UINT8 attention and FFN".into());
+    }
     let mut ordinary = weights.clone();
     for graph in mixers.graphs.iter().chain(&feed_forward.graphs) {
       if graph.role == "ffn" && graph.layer == usize::try_from(options.handwritten_ffn_layer).ok() {
@@ -316,7 +389,10 @@ impl PackageSet {
     let kv = (LAYERS - DELTA_LAYERS) * config.capacity * config.kv_heads * config.head_dim * 2 * 2;
     let tensor_bytes = ordinary
       .values()
-      .try_fold(state + kv, |n, &b| n.checked_add(b))
+      .try_fold(
+        state + kv + packed_layers * packed::temporary_bytes(),
+        |n, &b| n.checked_add(b),
+      )
       .ok_or("Qwen weight budget overflow")?;
     if tensor_bytes > 1 << 30 {
       return Err("Qwen resident weights and state exceed the ordinary payload budget".into());
@@ -327,6 +403,8 @@ impl PackageSet {
       prefill,
       constant_bytes,
       tensor_bytes,
+      packed_layers,
+      prefill_files,
     })
   }
 }

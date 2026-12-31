@@ -222,6 +222,20 @@ specferry manage artifacts qwen import-prefill --source SOURCE --package M1 \
 在 DeltaNet 中分成 16、32、1 行，末行使用逐词混合器。末层注意力始终更新 KV，
 只在无需发布输出的完整块上跳过没有后续消费者的 FFN。
 
+**导入已有的UINT8图。** 沿用`qwen import-prefill`及`qwen package`。图组须携带当前
+版本的清单、权重来源、SDK信息和各层的端口顺序。常规编译图不指定实现类型。
+已量化的混合器和FFN在每层的`metadata.implementation`中写入`{"kind":"uint8"}`。
+量化针对图内的投影和FFN，图的外部端口仍为浮点。现有导出命令不执行UINT8标定。
+
+**OpenCL混合图。** 仅限上述C128混合宽度配置。18层DeltaNet一起选用
+`{"kind":"packed","output_bytes":N}`，其中N为该层输出投影文件的实际字节数。
+各层的`path`指向输入投影，清单中的逻辑端口仍描述完整DeltaNet。
+同目录提供`out00.nb`、`taps00.bin`等输出投影和卷积系数文件，后缀数字为两位层号，
+另放一份不含训练权重的`products.nb`。每层单独计入递归图的常量。
+OpenCL前处理源码随执行器编译，设备在准备阶段构建一次，逐词解码继续用原单步图。
+注意力和FFN仍选用UINT8图。切换回普通UINT8预填充图组即可停用OpenCL。
+导入只支持已核对端口和输出编号的图，详见[离线验证范围](np101-status.md#rust-uint8)。
+
 ### 受监护的 SoC 部署与运行
 
 以下命令连接设备。先按[恢复指南](np101-recovery.md)确认独占、存储、

@@ -10,6 +10,8 @@ use std::process::Command;
 const WRAPPER: &str = r#"
 #include <stddef.h>
 #include <vsi_nn_pub.h>
+#include <VX/vx_ext_program.h>
+#include <VX/vx_khr_import_kernel.h>
 _Static_assert(sizeof(vsi_size_t) == 4, "unsupported VSI shape type");
 _Static_assert(VX_VA40_EXT_SUPPORT == 0, "unsupported OpenVX tensor ABI");
 _Static_assert(VSI_NN_MAX_DIM_NUM == 8, "unsupported SDK tensor rank");
@@ -18,6 +20,17 @@ enum sf_layout {
   SF_TENSOR_AUTO = VSI_NN_TENSOR_ID_AUTO,
   SF_TENSOR_NA = VSI_NN_TENSOR_ID_NA,
   SF_FLOOR = VX_CONVOLUTIONAL_NETWORK_DS_SIZE_ROUNDING_FLOOR,
+  SF_KERNEL_PARAMS = VX_KERNEL_PARAMETERS,
+  SF_DIRECTION = VX_PARAMETER_DIRECTION,
+  SF_INPUT = VX_INPUT,
+  SF_OUTPUT = VX_OUTPUT,
+  SF_TENSOR = VX_TYPE_TENSOR,
+  SF_REQUIRED = VX_PARAMETER_STATE_REQUIRED,
+  SF_GRID = VX_NODE_ATTRIBUTE_KERNEL_EXECUTION_PARAMETERS,
+  SF_NAME_BYTES = VX_MAX_KERNEL_NAME,
+  SF_RANK = VX_TENSOR_NUMBER_OF_DIMS,
+  SF_DIMS = VX_TENSOR_DIMS,
+  SF_TYPE = VX_TENSOR_DATA_TYPE,
   SF_GRAPH_VX = offsetof(vsi_nn_graph_t, g),
   SF_TENSOR_VX = offsetof(vsi_nn_tensor_t, t),
   SF_TENSOR_ATTR = offsetof(vsi_nn_tensor_t, attr),
@@ -38,6 +51,7 @@ enum sf_layout {
   SF_GRAPH_ALIGN = _Alignof(vsi_nn_graph_t),
   SF_TENSOR_ALIGN = _Alignof(vsi_nn_tensor_t)
 };
+enum sf_error { SF_INVALID = VX_ERROR_INVALID_PARAMETERS };
 "#;
 
 fn setting(key: &str, ep: &str, soc: bool) -> PathBuf {
@@ -78,16 +92,21 @@ fn main() {
         "RunGraph|AddTensor|GetTensor|AddNode|CopyDataToTensor|ConvertTensorToData|Free|",
         "CreateViewTensor|Float32ToDtype)|vx(GetStatus|IsGraphVerified|",
         "RetainReference|ReleaseTensor|TensorCopyNode|ReleaseNode|",
+        "CreateProgramWithSource|BuildProgram|ReleaseProgram|AllocateUserKernelId|",
+        "AddKernelInProgram|AddParameterToKernel|FinalizeKernel|ReleaseKernel|",
+        "ImportKernelFromURL|QueryKernel|CreateGenericNode|QueryParameter|",
+        "SetParameterByIndex|QueryTensor|SetNodeAttribute|CreateGraph|ReleaseGraph|",
         "GetParameterByIndex|AddParameterToGraph|ReleaseParameter|SetGraphParameterByIndex|",
         "VerifyGraph|ProcessGraph|MapTensorPatch|UnmapTensorPatch)"
       ),
       "--allowlist-type",
       concat!(
-        "(sf_layout|vsi_nn_(nn_param_t|vx_param_t|tensor_attr_t)|",
+        "(sf_layout|sf_error|vx_kernel_execution_parameters_t|",
+        "vsi_nn_(nn_param_t|vx_param_t|tensor_attr_t)|",
         "vx_(accessor|memory_type|convert_policy|round_policy)_e)"
       ),
       "--allowlist-var",
-      "VSI_NN_(OP|VERSION|REDUCE|RELATIONAL_OPS)_.*",
+      "VSI_NN_(OP|VERSION|REDUCE|RELATIONAL_OPS)_.*|VX_LJMICRO_IMPORT_KERNEL_FROM_FILE",
       "--opaque-type",
       "_vsi_nn_(graph|node|tensor)",
       "--no-prepend-enum-name",

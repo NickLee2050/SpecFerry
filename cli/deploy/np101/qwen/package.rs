@@ -10,14 +10,13 @@ use crate::deploy::{
 use clap::Args;
 use serde_json::{json, Value};
 use specferry_inference::{
-  artifacts::{Dtype, Entry, Manifest, Sdk, SCHEMA},
-  text::np101::{validate_manifest, Metadata, Options, Package, PackageSet},
+  artifacts::{Entry, Manifest, Sdk, SCHEMA},
+  text::np101::{packed, validate_manifest, Metadata, Options, Package, PackageSet},
   Result,
 };
 use std::{
   collections::BTreeSet,
   fs::{self, File},
-  io::{Read, Seek, SeekFrom},
   path::{Path, PathBuf},
 };
 
@@ -94,10 +93,14 @@ fn check_sdk(sdk: &Sdk, target: &str) -> Result<()> {
 pub(super) fn copy_block(file: &Path, output: &Path, block: &mut Block) -> Result<()> {
   let layer = block.layer.ok_or("Missing Qwen layer")?;
   block.path = format!("{}{:02}.nb", block.role, layer);
+  copy_file(file, &output.join(&block.path), block.bytes)
+}
+
+fn copy_file(file: &Path, dest: &Path, size: usize) -> Result<()> {
   let mut from = File::open(file)?;
-  let mut to = File::create_new(output.join(&block.path))?;
-  if std::io::copy(&mut from, &mut to)? != block.bytes as u64 {
-    return Err(format!("NBG file length changed for {}", block.path).into());
+  let mut to = File::create_new(dest)?;
+  if std::io::copy(&mut from, &mut to)? != size as u64 {
+    return Err(format!("NBG file length changed for {}", file.display()).into());
   }
   to.sync_all()?;
   Ok(())
@@ -105,6 +108,11 @@ pub(super) fn copy_block(file: &Path, output: &Path, block: &mut Block) -> Resul
 
 fn copy_group(source: &Path, directory: &Path, kind: Package, mut manifest: Group) -> Result<()> {
   let mut files = BTreeSet::new();
+  for (name, size) in packed::attachments(&manifest, source)? {
+    let file = source.join(&name);
+    copy_file(&file, &directory.join(name), size)?;
+    files.insert(file);
+  }
   for block in &mut manifest.graphs {
     let path = block.validate(source)?;
     if !files.insert(path.clone()) {
@@ -143,10 +151,13 @@ fn validate_graphs(m: &Value, package: &Path, dir: &Path, target: &str) -> Resul
   add(Package::FeedForward, &set.feed_forward, "");
   if let Some(group) = &set.prefill {
     add(Package::Prefill, group, "prefill/");
+    for file in &set.prefill_files {
+      files.push(format!("prefill/{file}"));
+    }
   }
   Ok(
     json!({"status":"verified","schema_version":SCHEMA,"pack_id":request.pack_id,
-      "model_id":model_id,
+    "model_id":model_id,"packed_delta_layers":set.packed_layers,
     "target":target,"capacity":c.capacity,"maximum":request.maximum,"repeats":request.repeats,
     "options":options,"sdk":set.mixers.sdk,"constant_bytes":set.constant_bytes,
     "tensor_bytes":set.tensor_bytes,"constant_limit":options.constant_limit(),"files":files}),
@@ -214,40 +225,6 @@ impl Assemble {
   }
 }
 
-// VPMN 1.17 has a 512-byte header followed by fixed-size public tensor descriptors
-// in SDK order. Imported binaries must agree with the typed port contract.
-fn descriptors(path: &Path, graph: &Block) -> Result<()> {
-  let mut file = File::open(path)?;
-  let mut magic = [0; 8];
-  file.read_exact(&mut magic)?;
-  if &magic != b"VPMN\x11\x00\x01\x00" || graph.graph_version != [1, 1, 35] {
-    return Err("Unsupported Qwen resident prefill binary".into());
-  }
-  for (slot, port) in graph.inputs.iter().chain(&graph.outputs).enumerate() {
-    file.seek(SeekFrom::Start(512 + 116 * slot as u64))?;
-    let mut raw = [0; 52];
-    file.read_exact(&mut raw)?;
-    let fields: Vec<_> = raw
-      .chunks_exact(4)
-      .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize)
-      .collect();
-    let rank = fields[0];
-    let dtype = match fields[7] {
-      0 => Dtype::F32,
-      1 => Dtype::F16,
-      _ => return Err("Unexpected VPMN precision".into()),
-    };
-    if !matches!(rank, 2 | 3)
-      || fields[1..=rank] != port.shape
-      || dtype != port.dtype
-      || fields[8] != 0
-    {
-      return Err(format!("Invalid VPMN descriptor for {}", port.name).into());
-    }
-  }
-  Ok(())
-}
-
 impl ImportPrefill {
   pub fn run(&self) -> Result<Value> {
     let m = verify(&self.deployment)?;
@@ -273,7 +250,10 @@ impl ImportPrefill {
       for block in &manifest.graphs {
         let path = block.validate(root)?;
         if kind == Package::Prefill {
-          descriptors(&path, block)?;
+          if block.graph_version != [1, 1, 35] {
+            return Err("Unsupported Qwen resident prefill binary".into());
+          }
+          packed::check_binary(block, &path)?;
         }
       }
     }

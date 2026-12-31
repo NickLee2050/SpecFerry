@@ -5,6 +5,7 @@ mod decoder;
 mod delta;
 mod execution;
 mod model;
+mod packed;
 
 use crate::api::*;
 pub use execution::{execute, Session};

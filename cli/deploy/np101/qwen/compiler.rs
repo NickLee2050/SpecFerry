@@ -163,6 +163,7 @@ impl ExportGraphs {
     Ok((
       role,
       Metadata {
+        implementation: Default::default(),
         batch_tokens: rows,
         includes_input_norm: role != "ffn" && (fused || self.fuse_input_norm),
         outer_product: (role == "delta").then(|| outer.to_owned()),

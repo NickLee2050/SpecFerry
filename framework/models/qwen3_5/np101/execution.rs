@@ -98,6 +98,14 @@ impl Session {
     stats["compiled_input_norm_layers"] = json!(fused);
     stats["compiled_feed_forward"] = json!(artifacts.feed_forward.len());
     stats["compiled_prefill_mixers"] = json!(artifacts.prefill.len());
+    let packed = artifacts
+      .prefill
+      .values()
+      .filter(|m| m.packed_layer.is_some())
+      .count();
+    if packed != 0 {
+      stats["packed_delta_layers"] = json!(packed);
+    }
     if options.delta_batch_tokens == 32 {
       stats["attention_batch_tokens"] = json!(options.mixer_width(Mixer::Attention));
       stats["attention_ffn_batch_tokens"] = json!(options.ffn_width(Mixer::Attention));

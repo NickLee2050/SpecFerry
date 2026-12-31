@@ -118,9 +118,13 @@ impl Model {
     // M1, FFN, normalization and head, retaining the verified allocation order.
     let wide = options.attention_prefill();
     let prefix = if wide { "mixer" } else { "delta" };
+    let mut kernel = None;
     for (&layer, block) in &artifacts.prefill {
       setup(&format!("{prefix}-prefill.layer.{layer}"))?;
-      layers.0[layer].enable_prefill(context, &config, block)?;
+      if block.packed_layer.is_some() && kernel.is_none() {
+        kernel = Some(OpenClKernel::compile::<super::packed::Front>(context)?);
+      }
+      layers.0[layer].enable_prefill(context, &config, block, kernel.as_ref())?;
     }
     if wide && options.ffn_batch_tokens == options.delta_batch_tokens {
       setup("embedding-prefill")?;

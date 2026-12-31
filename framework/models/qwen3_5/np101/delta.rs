@@ -2,6 +2,7 @@ use super::{compiled::Block, Config};
 use crate::api::*;
 
 struct Prefill {
+  hybrid: Option<HybridGraph>,
   graph: GraphBuilder,
   input: Tensor,
   output: Tensor,
@@ -15,8 +16,14 @@ impl Prefill {
     artifact: &Block,
     hidden: usize,
     state: [TensorCopyBinding; 2],
+    kernel: Option<&std::rc::Rc<OpenClKernel>>,
   ) -> Result<Self> {
-    let graph = GraphBuilder::new(context, 16, 1, None)?;
+    let slots = if artifact.packed_layer.is_some() {
+      specferry_inference::text::np101::packed::SLOTS.len()
+    } else {
+      16
+    };
+    let graph = GraphBuilder::new(context, slots, 1, None)?;
     let input = graph.tensor(TensorSpec::new(DataType::Float16, [hidden, artifact.width]))?;
     let current = [
       graph.bind(&state[0].destination, state[0].spec)?,
@@ -29,9 +36,21 @@ impl Prefill {
     let output = graph.tensor(input.spec)?;
     let inputs = [input, current[0], current[1]];
     let outputs = [output, next[0], next[1]];
-    artifact.bind(&graph, &inputs, &outputs)?;
-    graph.compile(&inputs, &outputs)?;
+    let hybrid = if let Some(layer) = artifact.packed_layer {
+      Some(super::packed::compile(
+        &graph,
+        kernel.ok_or("missing DeltaNet kernel")?,
+        layer,
+        &artifact.graph.path,
+        [input, current[0], current[1], output, next[0], next[1]],
+      )?)
+    } else {
+      artifact.bind(&graph, &inputs, &outputs)?;
+      graph.compile(&inputs, &outputs)?;
+      None
+    };
     Ok(Self {
+      hybrid,
       graph,
       input,
       output,
@@ -40,7 +59,10 @@ impl Prefill {
 
   fn run(&self, input: &[u8]) -> Result<Vec<u8>> {
     upload_tensor(&self.graph.graph, self.input.id, input)?;
-    self.graph.graph.run()?;
+    match &self.hybrid {
+      Some(graph) => graph.run()?,
+      None => self.graph.graph.run()?,
+    }
     read_tensor(
       &self.graph.graph,
       self.output.id,
@@ -143,6 +165,7 @@ impl Delta {
     context: &Context,
     artifact: &Block,
     hidden: usize,
+    kernel: Option<&std::rc::Rc<OpenClKernel>>,
   ) -> Result<()> {
     if self.position != 0 || self.prefill.is_some() {
       return Err("DeltaNet prefill must be bound before the first token".into());
@@ -152,6 +175,7 @@ impl Delta {
       artifact,
       hidden,
       self.state_copies()?,
+      kernel,
     )?);
     Ok(())
   }

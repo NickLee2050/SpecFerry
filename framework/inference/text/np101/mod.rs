@@ -245,6 +245,7 @@ fn physical_width(width: usize, mixer: Mixer) -> usize {
 }
 
 mod contracts;
+pub mod packed;
 pub use contracts::*;
 
 #[derive(Clone, Debug)]

@@ -501,6 +501,7 @@ mod tests {
     for rows in [1, 8] {
       let mut g = Graph::new(dir.path(), &manifest)?;
       let meta = Metadata {
+        implementation: Default::default(),
         batch_tokens: rows,
         includes_input_norm: rows > 1,
         outer_product: Some(if rows > 1 { "multiply" } else { "matmul" }.into()),

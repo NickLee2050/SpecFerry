@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub(super) struct Block {
   pub graph: CompiledGraphSpec,
+  pub packed_layer: Option<usize>,
   pub normalized: bool,
   pub width: usize,
   input_order: Vec<usize>,
@@ -21,6 +22,9 @@ impl Block {
     inputs: &[Tensor],
     destinations: &[Tensor],
   ) -> Result<Vec<Tensor>> {
+    if self.packed_layer.is_some() {
+      return Err("packed DeltaNet must bind all three NBGs and its source kernel".into());
+    }
     let reorder = |logical: &[Tensor], order: &[usize]| -> Result<Vec<Tensor>> {
       if logical.len() != order.len() {
         return Err("Qwen NBG binding count differs".into());
@@ -86,10 +90,13 @@ impl Artifacts {
       let mut result = Blocks::new();
       for entry in manifest.graphs {
         let graph = CompiledGraphSpec::from_entry(&entry, root, weights)?;
+        let layer = entry.layer.ok_or("missing Qwen layer")?;
+        let packed = matches!(entry.metadata.implementation, Implementation::Packed { .. });
         result.insert(
-          entry.layer.ok_or("missing Qwen layer")?,
+          layer,
           Block {
             graph,
+            packed_layer: packed.then_some(layer),
             normalized: entry.metadata.includes_input_norm,
             width: entry.metadata.batch_tokens,
             input_order: entry.input_order,
