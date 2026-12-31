@@ -4,37 +4,39 @@
 
 ## 构建与试用
 
-在仓库根目录使用 GNU Make、Bash、Rust ≥1.85 和宿主 C 编译器。首次构建缺少依赖时需访问软件源。
+在Linux主机使用系统级的CMake（至少3.21）、Ninja、Rust及Cargo（建议1.91以上）、Clang和Bash。
+CLI使用CMake预设，Rust依赖、编译并行度及链接由Cargo处理。首次构建可能需要下载锁文件中列出的依赖。
 
 ```sh
-make cli
-make cli-debug
-make test-cli
-make test-cli FILTER=queue_paths
+cmake --preset cli
+cmake --build --preset cli
+./build/specferry help commands
 ```
 
-日常只需第一条。外层 Make 调用独立的 Rust 构建工具和 Cargo，无需已有 CLI、设备 SDK 或任务队列。
-Release 构建并[发布稳定入口](workspace.md#构建目录)，未配置 PATH 时可用 `./build/specferry`。
-Debug 独立存放。测试覆盖 CLI 和构建工具，可按名称子串筛选，零匹配报错。
+平时直接执行第二条。`cmake --build --preset cli-debug`单独构建调试程序。
+`cmake --build --preset test-cli`测试CLI与构建工具，
+`FILTER=workspace_filters_and_format_preview_are_read_only cmake --build --preset test-cli`按名称筛选，零匹配报错。
+只有Release构建成功后才[发布入口](workspace.md#构建目录)，测试和调试均不替换正式程序。
 
-Make 从 PATH 或发行版的 `/usr/lib/rust-*/bin` 找引导工具链。可用 `make cli RUST_BIN=目录` 指定。
-未设置 `CARGO_HOME` 时优先复用已有的 `.cache/specferry/cargo` 仓库缓存。
-构建工具随后读取 `.specferry/local.toml` 的 `[host]`，为 CLI 选用指定的 `rust_bin` 和 `cargo_home`。
+配置时从PATH选择Cargo并优先选用较新版本的系统Clang。保留ccache包装，无需每条命令设置CC或CXX。
+未设置`CARGO_HOME`时可复用已有的`.cache/specferry/cargo/registry`依赖缓存。
+外层构建随后读取`.specferry/local.toml`中的`[host]`，以显式设置优先。
+更换编译器或PATH后重新运行`cmake --preset cli`。在已取得依赖的环境下可设置`CARGO_NET_OFFLINE=true`。
 
 ### RK 交叉编译
 
 在 RK 工作区的 `.specferry/local.toml` 原有 `[rk1828]` 下设置 `compile_host = "fpga03"`。
-未设置时沿用本机编译。显式指定的主机优先，连接失败直接报错。NP101、`make test-cli`、
+未设置时沿用本机编译。显式指定的主机优先，连接失败直接报错。NP101、`cmake --build --preset test-cli`、
 `manage workspace --test` 及模型导出任务不受此选项影响。
 
 | 用途 | 默认入口 | 临时本机对照 |
 |---|---|---|
-| CLI | `make cli` | `make cli COMPILE_HOST=local` |
+| CLI | `cmake --build --preset cli` | `COMPILE_HOST=local cmake --build --preset cli` |
 | RK1828 执行器 | `specferry compile program --name runtime --target rk1828` | 同命令追加 `--compile-host local` |
 
-Make 的小型引导程序在本机运行。编译机使用 `nproc` 给 Cargo 和 Ninja 设置并行上限。
+CMake和Ninja在本机运行。编译机以`nproc`为Cargo设置并行上限。
 SSH 只同步构建输入，排除权重、报告、机器配置及 Git 历史。每个工作区在 fpga03 的
-`/tmp` 单独缓存源码镜像、Cargo 和 CMake 中间文件。服务器重启后首次编译会重建缓存。
+`/tmp` 单独缓存源码镜像和Cargo中间文件。服务器重启后首次编译会重建缓存。
 返回板端先检查 ARM64 文件、构建配置与预期文件，再逐文件替换。使用中的程序须先固定版本。
 
 每次交叉编译在本机 `.cache/reports/cross-<类型>-<模式>-<编号>/` 保存输入源码压缩包、构建类型和日志。
@@ -43,7 +45,7 @@ SSH 只同步构建输入，排除权重、报告、机器配置及 Git 历史�
 `messages.jsonl`。传输中断时先查远端 `result/`，重启前保存所需资料。
 只有本地校验和发布均成功后才自动清理两端暂存目录。
 
-**环境维护**　fpga03 用户目录 `~/.local/share/specferry/rk1828/` 下的 `active/`
+**环境维护**　本机优先使用系统安装。下述是RK远端为匹配目标系统保留的独立交叉环境。fpga03 用户目录 `~/.local/share/specferry/rk1828/` 下的 `active/`
 安装同版 Rust 1.97.1（x86_64 编译器、Cargo、x86_64 和 aarch64 Linux GNU 标准库），
 `tools/bin/` 存放 bindgen 0.66.1。主机使用 Clang、LLD、LLVM ar、CMake、Ninja 与 rsync。
 在 RK 确认 SDK 路径和 Cargo 依赖缓存有效后，首次部署或系统、SDK、依赖升级时，
@@ -103,19 +105,17 @@ specferry help --format man > .cache/build/man/specferry.1
 ```sh
 specferry analyze measurements --location measured.0.json --json
 specferry analyze budget --location observations.json --deployment exact-key --cap 64
-specferry manage artifacts --verify package
-specferry manage artifacts --stage package --output new-copy
 ```
 
-- `analyze measurements` 接收实测 JSON 或含 `measured.*.json` 的目录。跨请求 Decode 用 `post_first_tokens_per_second`，旧间隔速率漏掉记录步骤之间的停顿。
+- `analyze measurements` 接收实测 JSON 或含 `measured.*.json` 的目录。`decode_tokens_per_second`按首词后生成数量与首词后的总历时计算，`interval_tokens_per_second`仅用程序记录的逐词间隔之和。只生成一个词元时两者均为空。
 - `analyze budget` 接收经核对、未开跟踪的观察数组，字段为 `deployment`、`source`、`generated`、`first_seconds`、`total_seconds`。同一部署用（上限−1）/（1.25 × 最快短答 Decode 速率）估算。默认 60 s 筛选不授权执行。[已释放队列](rk1828/performance/context-scaling.md)用 `analyze ledger`。
-- `manage artifacts pack-session` 打包 C2048 M128 的 Gemma4-E4B 或两段有序 Qwen3.5-9B。匹配的 `.weight` 与 `.safetensors` 紧邻模型，程序分割权重并提取分块旋转表。
+- `manage artifacts pack-session` 打包 C2048 M128 的 Gemma4-E4B 或两段有序 Qwen3.5-9B。匹配的 `.weight` 与 `.safetensors` 紧邻模型，程序分割权重并提取分块旋转表。对已支持的原厂包，改用`--vendor`和`--tables`指定系列及来源目录。
 - `manage artifacts pack-gemma` 接收有序 `*_segN.rknn` 及权重、旋转文件。Gemma4-12B 默认容量 1024，用两段 W4 或加 `--middle SEG1 --precision PRECISION` 用三段。确定性排名的 Gemma4-14B-A4B W6 用 `--middle SEG1 SEG2 --capacity 2048`。
-- `--stage` 复制完整目录到新私有位置，验证后发布且不覆盖，预留一整份副本。`--verify` 先按 `SHA256SUMS` 或 NP101 SoC `bundle.json` 验清单及哈希，再写部署元数据。监护仍须查 SDK、部署、程序、内存及设备状态。
+- `manage artifacts`检查文件清单、路径和大小，监护另查SDK、部署记录、程序、内存及设备状态。检查不能证明文件内容逐字节一致。
 
 ## Linux 进程监护
 
-主机原生构建加 `-DSPECFERRY_RUST_SUPERVISOR=ON` 选 Rust 监护，保留就绪管道、独立时限、停止通道、进程组清理及子进程记录。平台负责提供通道并查释放。SoC 包保留 C++ 监护。RK1828 的 `bench requests --supervisor` 必须是完整板端策略适配器，不能传底层进程监护。
+主机和NP101均使用独立的Rust监护程序。就绪管道只切换一次计时，另有停止通道、进程组清理及子进程记录。平台负责提供通道并检查资源释放。RK1828 的 `bench requests --supervisor` 必须是完整板端策略适配器，不能传底层进程监护。
 
 ## 路径与输出
 
@@ -207,8 +207,8 @@ specferry analyze codebase --revision dev/rk1828-optimization --baseline main --
 空文件计一份、零行。占比分母为筛选后的总行数。
 
 `--group-by` 可组合 `language`、`platform`、`module`。识别 Rust、C、C++（含头文件）、
-Python、Shell、CMake 和 Makefile。模块取所在目录前两级，根目录记作 `.`。
-平台按路径中的 `rk1828`、`np101` 分类，历史 `test_qwen_delta_chunk.py` 计入 RK1828。
+Python、Shell和CMake。模块取所在目录前两级，根目录记作 `.`。
+平台按路径中的 `rk1828`、`np101` 分类。
 `shared` 表示无平台标记，不保证代码实际跨平台通用。需要更精确的范围时用 `--module` 选目录。
 
 ## 估计测试工作量
@@ -286,7 +286,7 @@ specferry manage jobs --status --location "$new_run"
 
 缺配置时才复制[示例](../.specferry/local.example.toml)到忽略的 `.specferry/local.toml`。相对路径从仓库起算，只有 `cargo_home`、`rust_bin` 继承 `[host]`。`manage env --paths`、`--exec`、`--shell` 可用 `--set key=path` 临时覆盖一项。
 
-NP101 的 EP、SoC 分开指定 SDK。SoC 可用 `board_root` 指向板端文件系统快照。若交叉工具链未提供 OpenSSL，还需成对指定目标机的 `openssl_include`、`openssl_crypto`。用 `specferry manage workspace --test --target np101-soc --dry-run` 检查 CMake 参数。路径检查通过后仍需在编译机验证链接，不能据此判断设备可用。
+NP101 的 EP、SoC 分开指定 SDK。SoC分别用`toolchain`、`sdk_include`和`sdk_lib`指定交叉工具链、头文件和库目录。用 `specferry manage workspace --test --target np101-soc --dry-run` 预览Cargo交叉编译参数。路径检查通过后仍需在编译机验证链接，不能据此判断设备可用。
 
 ```sh
 specferry manage env --target rk1828 --check
@@ -301,10 +301,10 @@ specferry compile program --name runtime --target rk1828 --dry-run
 | 本机目标 | 检查范围 |
 |---|---|
 | `np101-ep` | 在安装 EP 驱动的 x86_64 主机运行，内核发行号须完整匹配当前 galcore 模块对应的 `5.15.0-67-generic`。不加载驱动，不判断 SDK 可用性。正式构建仍检查链接 |
-| `np101-soc` | 用目标交叉编译器检查 SDK 与 OpenSSL 链接。没有 EP 内核限制，不检查或修改板端镜像 |
+| `np101-soc` | 用Clang和目标系统库检查SDK符号及链接。没有 EP 内核限制，不检查或修改板端镜像 |
 | `rk1828` | 在 ARM64 主机检查 RKNN3 初始化、释放、形状切换、范围同步和 Session 释放符号 |
 
-本地链接检查沿用正式构建的 CMake 配置，临时目录位于 `.cache/build/`，完成后清理，不运行测试程序或打开设备。
+本地链接检查使用目标SDK和Clang，临时目录位于 `.cache/build/`，完成后清理，不运行测试程序或打开设备。
 `--compile-host fpga03 --check` 只查远端存储与传输工具。RK1828 模型导出前另在实际工作进程环境用
 `check_toolchain.sh` 编译并链接 RISC-V 测试文件，本地 ARM64 检查不能替代这一步。
 
@@ -313,10 +313,10 @@ specferry compile program --name runtime --target rk1828 --dry-run
 本机与 RK1828 构建可用 `rust_bin` 固定同时含 Cargo 和 rustc 的目录。否则先查 PATH，再从新到旧查 `/usr/lib/rust-*/bin`，两者均须满足版本。配置时刷新 CMake 缓存路径。更换 Cargo 缓存后先用 `specferry manage env --exec -- cargo fetch --locked` 再离线构建。
 
 本地 `compile program` 和 `manage workspace --test` 默认 Release，Rust 使用 `opt-level = 3`。
-显式 `--debug` 只改变本次构建或测试，CMake 调用的 Cargo 同步使用 Debug。
+显式 `--debug` 只改变本次构建或测试。
 模型量化、图编译配置、SDK 和监护程序选择维持原设置。
 RK1828 执行器位于 `build/runtime/rk1828/rust/release/`。见[板端构建](rk1828/deployment/qwen4.md#board-build)。
-`specferry manage workspace --test` 运行主机测试，SoC 交叉测试需板端监护，主机只预览。
+`specferry manage workspace --test` 运行主机测试，加`--target np101-soc`时只编译交叉测试程序，不在主机执行。
 
 ## 远端模型包
 
@@ -342,17 +342,16 @@ specferry manage queues --location RUN --next grouped-0004
 
 ## RK1828 离线导出与参考
 
-在导出主机（通常为 fpga03）用 `make cli COMPILE_HOST=local` 构建本机可执行的 `build/specferry`。
+在导出主机（通常为 fpga03）用 `COMPILE_HOST=local cmake --build --preset cli` 构建本机可执行的 `build/specferry`。
 RK 板用的 aarch64 程序不能替代 x86 导出工具。按[板端构建说明](rk1828/deployment/qwen4.md#board-build)
 准备稠密模型参考工具。按需使用下列命令。
 
 ```sh
-cargo build --locked --release -p specferry-inference --bin specferry_rk1828_dense_reference
 specferry manage artifacts pack-qwen4-inputs --source CHECKPOINT --rotary TABLES --output NEW_DIR
 ```
 
 `pack-qwen4-inputs` 从验证过的分片提取嵌入，也可指定 `--reuse-assets` 只更新位置表。
-稠密参考的误差平方和按 FP64 累加，容差不变。
+稠密参考已集成到`manage artifacts rk1828`的`oracle/dense`动作。`baseline`读取保存的FP32样本，`capture`在新目录中保留本次用Transformers生成的参考，两者互斥。误差平方和按FP64累加。
 
 ### 本机导出与参考
 
@@ -360,7 +359,7 @@ specferry manage artifacts pack-qwen4-inputs --source CHECKPOINT --rotary TABLES
 路径相对调用目录。Rust 管理参数、图改写、权重切片、编译参数、清单和参考校验。
 Python 仅作库适配及独立数值参考。旧 Python 命令行入口已移除。
 数组按顺序执行，连续同模块、同检查点、同线程设置的请求复用进程。
-数组结果的 index 从 1 开始，adapter_starts 统计主适配器启动次数，不含独立 SDK 进程。
+数组结果的 index 从 1 开始，adapter_starts 统计适配器进程启动次数，包含独立的SDK转换进程。
 失败会记录错误，后续独立项继续。批次有错时退出码非零，禁止发布。相互依赖的任务应分批。
 
 | task | request.action | 参数定义 |

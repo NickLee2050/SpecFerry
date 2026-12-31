@@ -1,388 +1,254 @@
-# Qwen4 phase scaling on RK1828
+<a id="qwen4-phase-scaling-on-rk1828"></a>
 
-> **摘要**　第4至7层的固定历史回放用于拆分因果Prefill、状态交接和Decode用时。四卡部分包含预测值，不能当作完整生成的实测结果。
+# RK1828 的 Qwen4 分阶段扩展
 
-These are the original four-layer experiments. For subsequent work see
-the [evidence map](qwen4-phase-scaling.md) and [live four-card
-comparison](qwen4-phase-handoff.md#live-selective-prefill).
-The two phases have different constraints. Prefill can use the known prompt
-to amortize projections and attention. Decode must finish a single position
-through all layers before it knows the next input.
+> 第 4–7 层固定历史回放分别测量因果预填充、状态交接与解码。四卡预测值不能当作完整生成实测。
 
-## Measurement boundary
+早期四层实验，后续见[证据索引](qwen4-phase-scaling.md)和[四卡实测](qwen4-phase-handoff.md#live-selective-prefill)。
+预填充可利用已知提示分摊投影和注意力成本。解码须完成当前所有层才能得到下一输入。
 
-- Model and placement were Qwen4-9B-A3B W8A16, C512, layers 4–7 on the first
-  RK1828. The two workers used NPU cores 3 and 7, CPU affinity 4–7 and a
-  one-slot queue. In the serial control both stages ran in order. Decode
-  used the original four-thread host team. Each Prefill worker had at most
-  one simultaneous FP32 recurrence. RKNN3 graph durations include SDK waits.
-- The 96-row dinner prompt used the actual W8 output of layer 3. Rebuild
-  history at positions 0–95, then consume 15 recorded inputs at 96–110.
-  The other inputs are prefixes of one 384-row email trajectory with layer-3
-  rows computed by the BF16 reference. They test length, tail behavior and
-  continuation with fixed inputs. They are not separate generated answers.
-- Check the complete layer-7 output against the serial counterpart after
-  every collection. Compare the three convolution and recurrent states and
-  the occupied KV, including the first continuation and the final position.
-  Repack the two heads of the original C128 archive separately when moving
-  them to C512. The unused entries must be zero.
-- Report warm medians. Screening used three uninstrumented collections.
-  Host instrumentation ran between clean collections. Model preparation,
-  reset, tensor audits and file IO were outside timing. The window includes
-  the necessary port transfers, CPU work, graph calls and handoffs.
-  The two-worker timestamps describe host-visible arrivals and completions.
-  They cannot establish device-internal overlap.
+<a id="measurement-boundary"></a>
 
-## Prefill dataflow
+## 测量边界
+
+- Qwen4-9B-A3B W8A16 C512，第 4–7 层在首卡。两个线程用 NPU 核 3、7 和 CPU 4–7，队列单槽。串行对照按序执行两段。
+  解码用原主机四线程。预填充每线程最多一项 FP32 递归。RKNN3 图耗时含 SDK 等待。
+- 晚餐提示用实测 W8 第 3 层输出。恢复 96 行历史（位置 0–95），再消费 96–110 的 15 个记录输入。其余为同一 384 行邮件轨迹的不同前缀，
+  第 3 层取 BF16 参考。只查固定输入的长度、尾部及续写。
+- 每轮核对完整第 7 层输出与串行参考，检查三组卷积、递归状态和有效 KV，含首次续写和末步。C128 归档移至 C512 时分别重排两个头，未使用槽必须为零。
+- 报告热测中位数。初筛三轮无跟踪，主机跟踪插在其中。模型准备、重置、张量核查、文件 IO 单列，计入必要的端口传输、CPU 工作、图调用和交接。
+  线程时间戳只能说明主机可见到达和完成，无法证明设备内部重叠。
+
+<a id="prefill-dataflow"></a>
+
+## 预填充数据流
 
 ```text
-L3 rows --> [ L4 + L5 on core 3 ] --> queue --> [ L6 + L7 on core 7 ] --> L7 rows
-                DeltaNet x 2                       DeltaNet, attention
-DeltaNet       M4/M8 projection --> ordered FP32 update --+
-                                --> 4/8 original M1 gates +--> M4/M8 residual and MoE
-Attention      four causal queries --> read both new K and V --> append --> next group
+L3 行 → [核 3 的 L4 + L5] → 队列 → [核 7 的 L6 + L7] → L7 行
+           两次 DeltaNet               DeltaNet、注意力
+DeltaNet    M4/M8 投影 → 有序 FP32 更新  ─┬→ M4/M8 残差与 MoE
+                       → 4/8 次原 M1 门控 ─┘
+注意力      四行因果查询 → 读完新 K 和 V → 追加 → 下一组
 ```
 
-M is the number of rows in a graph. B is the number released in one
-handoff. With M8, layer 7 processes two M4 groups and the second sees all
-the first group's KV. The CPU helper owns its state, receives a projection
-buffer and returns the mixer output. The graph owner can evaluate the
-independent injection gates during that computation. No device handle
-crosses a thread boundary. All three DeltaNet layers retain the original
-M1 gate arithmetic. The old direct M8 injection and dynamic suffix remain
-excluded.
+M 表示每图行数，B 为一次交接释放的行数。M8 时第 7 层分两个 M4 组，第二组可见第一组全部 KV。CPU 辅助线程持有状态，接收投影缓冲区并返回混合器输出，
+图所属线程可同时计算独立注入门控。设备句柄不跨线程。三个 DeltaNet 层均沿用原 M1 门控算术。旧直接 M8 注入和动态后缀仍停用。
 
-### Why the first M4 result was discarded
+<a id="why-the-first-m4-result-was-discarded"></a>
 
-The first attention core produced a 25.0% relative key error against FP32.
-All 5,719 changed elements against the M1 control were in rotary channels.
-Values were bitwise equal. Reconstructing the rotation was consistent
-with a cosine close to one, while the sine followed the expected angle.
-Explicitly multiplying each rotary half removed the compiled `exRoPE`
-operation and preserved `exSDPAttention`. Key error fell to 0.50%.
-This intervention isolates a problematic lowering without establishing
-its precise cause inside the SDK.
+### 舍弃首次 M4 结果的原因
 
-A device check replaced position 5, 6 or 7 with another real input after
-four rows of history. Each modified row changed its own output. All earlier
-outputs and KV stayed byte-identical. The host mask test also checked all
-509 legal block starts. Reading both K and V before either write is
-required by the bridge.
+首个注意力核心图的键相对 FP32 误差 25.0%。相对 M1 有变化的 5,719 个元素都在旋转通道，值逐位相同。重建旋转符合余弦接近 1、正弦符合预期角度的情况。
+显式分两半相乘后，编译图去除 `exRoPE`、保留 `exSDPAttention`，键误差降至 0.50%。定位到有问题的算子转换，尚不能确认 SDK 内部原因。
 
-## Accuracy and routing
+设备端在四行历史后分别用另一真实输入换位置 5、6 或 7。被换行自身输出都变，较早的输出和 KV 逐字节不变。主机掩码覆盖全部 509 个合法块起点。
+桥接要求写 K 或 V 前先读完两者。
 
-Relative L2 divides the norm of the error by the norm of the reference.
-The 904 tested rows include overlapping prefixes. Every wide result is
-diagnostic. Matching its own serial execution verifies the schedule,
-while agreement with the original M1 path is a separate question.
+<a id="accuracy-and-routing"></a>
 
-| Dinner, 96+15 rows | M1 | M4 | M8 with causal M4 |
+## 正确性与路由
+
+相对 L2 为误差范数除以参考范数。904 个已测行含重复前缀。宽图均只供诊断，与同宽串行一致可验证调度，与原 M1 的一致性另查。
+
+| 晚餐，96+15 行 | M1 | M4 | M8 配因果 M4 |
 | --- | ---: | ---: | ---: |
-| All 111 rows vs FP32 from the same L3 inputs | 1.067% | 1.053% | 1.163% |
-| First 96 rows vs W8 M1 | — | 0.197% | 0.601% |
-| Last 16 rows vs W8 M1 | — | 0.180% | 0.181% |
-| Largest single-row error vs W8 M1 | — | 1.539% at 63 | 3.820% at 18 |
+| 111 行相对同一 L3 输入的 FP32 | 1.067% | 1.053% | 1.163% |
+| 前 96 行相对 W8 M1 | — | 0.197% | 0.601% |
+| 末 16 行相对 W8 M1 | — | 0.180% | 0.181% |
+| 相对 W8 M1 的最大单行误差 | — | 位置 63 为 1.539% | 位置 18 为 3.820% |
 
-For both widths the first DeltaNet layer retained bitwise convolution
-and recurrent states. Differences appeared after the wide suffix.
-At position 63, replacing the eighth expert by the ninth in the FP32
-layer-6 control closely fit the observed difference. At layer 7 the
-difference between widths was concentrated at positions 18, 77 and 82
-(98.84% of squared error). These are indirect fits. Native routing IDs
-were unavailable. The earlier layer-4 tie at 108 did not explain this run.
+两宽度在首个 DeltaNet 层卷积和递归状态均逐位不变，宽后缀后出现差异。位置 63 的 FP32 第 6 层将第八名专家替换成第九名，可拟合实测变化。
+第 7 层宽度差异集中在位置 18、77、82，占平方误差 98.84%。均为间接拟合，未取得原生路由 ID。早期第 4 层位置 108 的平分不能解释本次结果。
 
-The largest M1-relative row error on the long trajectory was 5.46% at
-365, despite an aggregate 0.45% over 399 rows. The 93-row tail required
-one M1 row after M4 or five after M8. The M8 continuation changed most
-at 100. The M4-to-M8 error there grew from 0.028% at layer 5 to 2.986%
-at layer 6 and 4.363% at layer 7. This cannot be attributed solely to KV
-history. Replaying dinner's 15 continuations in FP32 with only the wider
-model's KV substituted changed outputs by 0.060–0.065%. Substituting only
-the recurrent and convolution states changed them by 0.005–0.006%.
+长轨迹 399 行相对 M1 整体误差为 0.45%，位置 365 最大达 5.46%。93 行输入在 M4 后需一行 M1，在 M8 后需五行。
+M8 续写变化最大在位置 100，M4 与 M8 之差从第 5 层 0.028% 增至第 6 层 2.986%、第 7 层 4.363%。不能只用 KV 历史解释。
+FP32 回放晚餐的 15 次续写，仅替换宽图 KV 时输出变化 0.060–0.065%，仅替换递归与卷积状态时为 0.005–0.006%。
 
-The 4,096-way readout probe agreed with M1 on 79/80 and 80/80 checked
-positions for M4 and M8 respectively. It is a restricted proxy. Neither
-the final vocabulary nor layer-39 states were available in this replay.
+在 4,096 维读出探针中，M4、M8 各有 79/80、80/80 个位置与 M1 一致。该替代指标有限，未取得最终词表与第 39 层状态。
 
-## What produced the Prefill speedup
+<a id="what-produced-the-prefill-speedup"></a>
 
-The first comparison is **serial** through the two workers' operations.
-It separates graph width from overlapping different rows between workers.
-The 96-row input and subsequent 15 rows are the same in every comparison.
+## 预填充加速来源
 
-| Serial operations on 96 rows | L4–5 ms | L6–7 ms | Wall ms | Capture + restore ms |
+先**串行**执行两线程的工作，区分图宽与线程间不同行重叠的作用。各组均使用同一 96 行输入及后续 15 行。
+
+| 96 行串行操作 | L4–5 ms | L6–7 ms | 历时 ms | 采集 + 恢复 ms |
 | --- | ---: | ---: | ---: | ---: |
-| M1, paired | 1,403 | 2,141 | 3,553 | 0 |
-| M4 throughout | 1,092 | 915 | 2,015 | 44 |
-| M4, CPU update behind gate calls | 900 | 805 | 1,706 | 42 |
-| M8 and M4 attention | 884 | 805 | 1,688 | 44 |
-| M8, CPU update behind gate calls | 666 | 704 | 1,370 | 42 |
-| As above with grouped gate outputs | 628 | 680 | 1,309 | 41 |
+| M1 配对 | 1,403 | 2,141 | 3,553 | 0 |
+| 全程 M4 | 1,092 | 915 | 2,015 | 44 |
+| M4，门控期间更新 CPU | 900 | 805 | 1,706 | 42 |
+| M8 配 M4 注意力 | 884 | 805 | 1,688 | 44 |
+| M8，门控期间更新 CPU | 666 | 704 | 1,370 | 42 |
+| 上项再合并门控输出 | 628 | 680 | 1,309 | 41 |
 
-Columns are independently calculated medians. Neither switching column
-includes a cold graph reload. The total includes all four layers' work.
-The 93-row control takes an M1 tail after 92 or 88 rows. With overlapping
-CPU work, the tail costs about 36 or 188 ms respectively.
+各列中位数独立计算，切换不含冷重载，总耗时覆盖四层工作。93 行时在 92 或 88 行后用 M1 收尾。CPU 重叠时尾部耗时分别约 36、188 ms。
 
-- Changing only the three projections was insufficient. With equal eight-row
-  messages and the same extra resident graphs, the original stages took
-  about 3.96 s. M8 projections with original gates and M1 suffixes took
-  about 4.31 s. Borrowing the gate output reduced this to about 4.06 s.
-  All three retained the same outputs and state. A layout that still pays
-  the per-row suffix calls forfeits much of the opportunity.
-- Executing the independent CPU update during gate calls preserved all
-  captured tensors of the corresponding width on the five trajectories.
-  With M8 this reduced the measured 96-row time by 19%. The remaining
-  host submit and join times were below 1% of the serial total for the
-  four aligned inputs. The computation still occurs. For comparison,
-  the same native CPU object on 64 consecutive layer-0 rows required
-  4.03 ms per eight updates, or 4.48 ms including FP16 conversions.
-  The four-layer M8 run with intervening gate operations spent 11.3 ms
-  per eight updates per layer. The continuous arithmetic microbenchmark
-  cannot substitute for the latency on this path.
-- Grouping the gates reduced graph calls per 96 rows from 384 to 132.
-  Exposed CPU waits grew as the independent NPU portion shortened.
-  Last-16 error against M1 grew from 0.181% to 0.377%. A prior gate audit
-  found 643/1,152 different scales with all 62 saturated zeros preserved.
-  The extra 4% time reduction does not justify prioritizing this version.
+- 只改三个投影不够。同为八行消息和相同额外常驻图，原段约 3.96 s，M8 投影配原门控和 M1 后缀约 4.31 s，借用门控输出约 4.06 s。输出与状态不变。
+  逐行后缀调用抵消了节省。
+- 门控期间独立更新 CPU 状态，五条轨迹同宽采集张量全部一致。M8 处理 96 行的耗时降低 19%。四条整块输入中，剩余主机提交和汇合低于串行总时间 1%，
+  计算仍在执行。原生 CPU 实现在连续 64 个第 0 层行上每八次更新需 4.03 ms，计 FP16 转换为 4.48 ms。
+  四层 M8 间插门控调用，每层八次更新 11.3 ms。连续算术微基准不能代替该路径计时。
+- 合并门控使每 96 行图调用由 384 降至 132，NPU 独立部分缩短，CPU 等待增加。末 16 行相对 M1 误差从 0.181% 增至 0.377%。
+  先前核查 643/1,152 个系数不同，62 个饱和零值均保留。多省 4% 不足以优先采用。
 
-### Switching banks
+<a id="switching-banks"></a>
 
-See the [resident comparison](qwen4-phase-handoff.md#resident-four-layer-measurements)
-for the subsequent same-card test with disjoint core sets, and the separate
-teardown cost and offline KV layout check.
+### 切换图组
 
-A wide-only bank is about 872 MiB and M1 about 875 MiB when counting graph
-and weight files with a small host allowance. The original diagnostic
-used a 1 GiB constant budget and closed every wide graph before
-loading its M1 counterpart. In the measured four-layer diagnostic this
-added **16.13–16.21 s** once per change, separate from the roughly 40–48 ms
-to capture and restore the state. None of the tested inputs amortizes
-this reload. The resident replay removed it for layers 4–7. The later live pilot also avoided reloading L6–7. Per-core
-placement, card DDR and the factory CMA pool remain separate constraints.
+后续同卡不同核的结果见[常驻对照](qwen4-phase-handoff.md#resident-four-layer-measurements)，
+另查拆卸成本和离线 KV 布局。
 
-A smaller co-resident alternative fits by keeping the original M1 residual
-and MoE graphs. With the unused wider projections present, its control took
-3.84 s. Corrected core-only M4 attention took about 3.27 s plus 35 ms to
-switch. Combining the wider projections and borrowed M1 gates took about
-3.23 s plus 35 ms. The original checkpoints, KV and last 16 outputs matched
-exactly, but 7 of the first 96 rows differed. Full-trajectory relative L2
-was 0.00245%. The first difference at position 23 would escape a test of
-the continuation alone. Compare also to the lighter 3.55 s M1 control.
+计图及权重文件和少量主机余量，宽图约 872 MiB，M1 约 875 MiB。原诊断常量预算 1 GiB，全部关闭宽图后再加载 M1。
+四层每次切换增加 **16.13–16.21 s**，采集及恢复状态另需约 40–48 ms。已测输入均不能摊平重载。
+常驻回放的第 4–7 层及后续实跑 L6–7 避免了重载。单核放置、卡 DDR、出厂 CMA 池仍须分别核算。
 
-The M1 and M8 suffix files for layers 4–6 differ in length and contents.
-See [weight memory limits](qwen4-phase-handoff.md#what-the-previous-switch-measured)
-before assuming any aliasing. The earlier [shared-shape suffix](../deployment/qwen4.md#eight-row-deltanet-prefill-on-w8a16)
-returned nonfinite M1 values and remains on hold.
+保留原 M1 残差与 MoE 图可容纳较小的双组方案。闲置宽投影常驻时对照 3.84 s。仅换修正后的核心 M4 注意力为 3.27 s 加 35 ms 切换。
+再用宽投影和借用的 M1 门控约 3.23 s 加 35 ms。原状态检查点、KV、末 16 行精确匹配，前 96 行却有 7 行不同。
+全轨迹相对 L2 为 0.00245%。只查续写会漏掉位置 23 的首次分歧。另应比较更轻的 3.55 s M1 对照。
 
-## Two actual Prefill workers
+第 4–6 层 M1、M8 后缀文件长度和内容均不同。
+假定共用前先看[权重内存限制](qwen4-phase-handoff.md#what-the-previous-switch-measured)。
+早期[共享形状后缀](../deployment/qwen4.md#eight-row-deltanet-prefill-on-w8a16)的 M1 返回非有限值，
+继续停用。
 
-One worker processes layers 4 and 5. The other processes 6 and 7.
-Both own their graphs. Each receives a host buffer and returns its
-ownership only when its work finishes. Below, **wall** ends when the second
-worker completes the final group. The first release shown is the first
-group at the output of the second worker. Both measures exclude bank changes.
-A speedup against the serial sum would double-count the effect of pipelining.
+<a id="two-actual-prefill-workers"></a>
 
-| 96 inputs, three clean trials | First release ms | Wall ms, median (range) | Relative to M1 B1 |
+## 两个实际预填充线程
+
+两线程分别处理第 4、5 和第 6、7 层。各自持有图，收到主机缓冲区后完成工作才返还所有权。**历时**止于第二线程完成末组，首次释放指第二线程输出首组，均不含图组切换。
+与串行耗时之和比较会重复计入流水线收益。
+
+| 96 输入，三次无跟踪 | 首次释放 ms | 历时 ms，中位数（范围） | 相对 M1 B1 |
 | --- | ---: | ---: | ---: |
 | M1 B1 | 37.5 | 2,370 (2,344–2,423) | 1.00× |
 | M1 B4 | 161.8 | 2,335 (2,335–2,347) | 1.01× |
 | M1 B8 | 317.2 | 2,375 (2,345–2,399) | 1.00× |
-| M4 B4, concurrent state update | 78.9 | 1,011 (1,003–1,037) | 2.34× |
-| M8 B8, concurrent state update | 131.3 | 847 (840–859) | 2.80× |
+| M4 B4，并发更新状态 | 78.9 | 1,011 (1,003–1,037) | 2.34× |
+| M8 B8，并发更新状态 | 131.3 | 847 (840–859) | 2.80× |
 
-Increasing B alone is ineffective. M1 B1 held the right worker busy for
-about 2,355 ms and blocked the producer for about 800 ms in the median
-collection. M4 reduced the right worker's time to 911 ms, moving the
-limiting work to the left at 978 ms. M8 brought them closer at 731 and
-794 ms. Traced wall times differed by −1.55% to +1.53% from the means
-of the neighboring untraced 96-row runs. These are host timers, not an
-unperturbed device trace.
+单增 B 无效。M1 B1 中位轮右侧线程忙约 2,355 ms，生产方阻塞约 800 ms。M4 右侧降至 911 ms，左侧 978 ms 成为限制。
+M8 右、左各为 731、794 ms。96 行跟踪历时相对邻近无跟踪均值差 −1.55% 至 +1.53%。主机计时不能当作无扰动设备跟踪。
 
-| Prompt rows | M1 B1 ms | M4 B4 ms | M8 B8 ms | M8 speedup |
+| 提示行数 | M1 B1 ms | M4 B4 ms | M8 B8 ms | M8 加速比 |
 | ---: | ---: | ---: | ---: | ---: |
 | 64 | 1,601 | 686 | 575 | 2.78× |
 | 96 | 2,370 | 1,011 | 847 | 2.80× |
 | 192 | 4,722 | 2,016 | 1,675 | 2.82× |
 | 384 | 9,350 | 3,957 | 3,268 | 2.86× |
 
-The 64, 192 and 384 branches shared a byte-identical prefix for a given
-width. The two-worker output and final state matched the corresponding
-serial executions. This measurement covers one queue, one card and two
-active workers. The 20-stage pipeline has substantially more contention
-and a longer delay before it can deliver the first result.
+64、192、384 输入同宽前缀逐字节一致。两线程输出和最终状态匹配相应串行执行。本次只测一个队列、一张卡和两个线程。20 段流水线争用更多，交付首个结果更慢。
 
-### Reverse-order qualification
+<a id="reverse-order-qualification"></a>
 
-The decision uses **ten untraced samples per cell**. Run M1, M4, M8,
-then M8, M4, M1, with five clean trials and one trace per load and input.
-Use the median of all ten measurements of a width. In every pass the
-complete output, KV and DeltaNet state matched the corresponding serial
-prefix of that width.
+### 逆序复核
 
-| Inputs | M1 ms (range) | M4 ms (range) | M8 ms (range) | M4 / M8 speedup |
+决策依据为**每项十组无跟踪样本**。先 M1、M4、M8，再 M8、M4、M1。每次加载每输入测五组无跟踪及一次跟踪，每宽度取十组中位数。
+每轮完整输出、KV、DeltaNet 状态均匹配同宽串行前缀。
+
+| 输入 | M1 ms（范围） | M4 ms（范围） | M8 ms（范围） | M4 / M8 加速比 |
 | ---: | ---: | ---: | ---: | ---: |
 | 96 | 2,422 (2,336–2,458) | 1,040 (987–1,071) | 859 (829–881) | 2.33× / 2.82× |
 | 384 | 9,464 (9,348–9,614) | 4,012 (3,968–4,154) | 3,303 (3,244–3,337) | 2.36× / 2.87× |
 
-The exact M1 graph substitutions below also passed the two-worker check
-on all four aligned lengths. In a separate three-clean-trial screen the
-96-row median was 2,135 ms (2,104–2,193), and 384 took 8,543 ms. Relative
-to the pooled M1 controls above these are 1.13× and 1.11×. The graph
-substitution is the fastest **bitwise-matching** two-worker path here.
+下文精确替换 M1 图也在四个整块长度通过双线程核查。另测三次无跟踪初筛，96 行中位数为 2,135 ms（2,104–2,193），384 行为 8,543 ms。
+相对合并 M1 对照加速 1.13、1.11 倍，是本组**逐位匹配**的最快双线程路径。
 
-For 96 rows, sum service across both workers, then divide by 96. The two
-trace means in ms per input position explain the change in work. Their
-sum includes time that overlaps on different workers. The attention column
-includes both mixers and the last MoE on M4 and M8. On M1 these remain in
-the pre and suffix columns. Each DeltaNet M1 gate runs within its projection.
+对 96 行，合计两线程服务时间再除以 96。表中每位置 ms 为两次跟踪均值，和含重叠。M4、M8 的注意力列包含两个混合器与末尾 MoE，M1 分列在前置和后缀。
+各 DeltaNet 的 M1 门控在投影内执行。
 
-| Width | Pre | Extra gates | Suffix | Attention | All graphs | IO | Exposed CPU |
+| 宽度 | 前置 | 额外门控 | 后缀 | 注意力 | 全部图 | IO | 可见 CPU 等待 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | M1 | 6.16 | — | 10.91 | 7.26 | 24.33 | 11.44 | 5.51 |
 | M4 | 1.57 | 2.42 | 3.87 | 2.62 | 10.48 | 10.15 | 0.14 |
 | M8 | 0.84 | 2.24 | 2.36 | 2.62 | 8.05 | 7.80 | 0.06 |
 
-Tracing shifted the observed wall time by −5.30% to +3.96% at 96 rows
-and −1.26% to +1.61% at 384. On M8, 288 of 384 graph calls and 576 of
-1,008 port calls belong to the original injection gates. Each DeltaNet
-layer supplies the hidden input again to the gate and residual. This
-duplicates 96 KiB of logical uploads per row across three layers. Measure
-whether the producer can supply both consumers directly without exposing
-the CPU update. Call counts alone cannot specify time saved.
+跟踪扰动在 96 行为 −5.30% 至 +3.96%，384 行为 −1.26% 至 +1.61%。
+M8 中 384 次图调用的 288 次和 1,008 次端口操作的 576 次属于原注入门控。每个 DeltaNet 层向门控及残差再提供隐藏输入，
+三层每行共重复上传 96 KiB 逻辑数据。应测生产方能否直接供两方使用且不增加 CPU 等待，不能以调用数推断节省。
 
-## Four-card Prefill forecast
+<a id="four-card-prefill-forecast"></a>
 
-**Historical estimate.** This model accelerated both DeltaNet-only
-and mixed workers. The [later screen](qwen4-phase-scaling.md#pipeline-screen)
-changes only the mixed workers on the joined M1 control and prices their
-actual release pattern. The 2× case below requires a different design.
+## 四卡预填充预测
 
-The original 20-stage replay used the original handoff gaps, one-slot
-links, 39 admission credits and separate busy-time ratios for the two
-worker types. The baseline reproduces
-the original 96-row trace. For 384, cycle the ordinary rows and keep the
-final prediction once. The measured 384-input baseline on separate prompts
-was 17.789 s. The table is a **schedule estimate in seconds**, excluding
-any switch. Each pair of values is M4 / M8.
+**历史估计**同时加速纯 DeltaNet 段和混合段。[后续初筛](qwen4-phase-scaling.md#pipeline-screen)仅调整合并 M1
+对照中的混合段并计实际释放节奏。下述 2 倍情景需要其他设计。
 
-| Inputs | M1 replay | Both ends unchanged | Only final head row protected, front intact | Same, front evenly split |
+原 20 段回放采用原交接间隔、单槽连接、39 行准入上限和两类线程各自的忙时比。基线复现原 96 行跟踪。384 行循环普通行，保留末次预测一次。
+另用不同提示实测 384 输入基线为 17.789 s。表内为**调度估计，单位秒**，不含切换，成对数值为 M4 / M8。
+
+| 输入 | M1 回放 | 首尾不变 | 仅保留末行输出头，首段不变 | 同前，首段均分 |
 | ---: | ---: | ---: | ---: | ---: |
 | 96 | 4.952 | 5.266 / 6.130 | 4.734 / 5.451 | 3.204 / 3.968 |
 | 384 | 17.634 | 17.218 / 18.141 | 15.387 / 16.192 | 8.645 / 9.385 |
 
-M8 completes its first group after 130 ms in the real two-worker test,
-versus 79 ms for M4 and 42 ms for M1. Each following worker also needs
-a full group. Under the screening ratios, alternating M8 DeltaNet workers
-with M4 attention workers cost 5.565 s at 96 inputs versus 4.709 s for
-uniform M4. Sending half of each block earlier is ineffective while the
-consumer still needs the other half. A smaller graph must be able to begin
-work on the earlier rows.
+实际双线程试验中 M8 首组在 130 ms 完成，M4、M1 为 79、42 ms。下游也须等齐整组。
+按初筛比值，96 输入时交替 M8 DeltaNet 和 M4 注意力耗时 5.565 s，统一 M4 为 4.709 s。若消费方仍要等另一半，先发半块无效。
+须有能直接计算前半行的小图。
 
-Only the optimistic M4 case at 384 crosses 2×. It requires both halves
-of the input stage to sustain about 19 ms per row, the last worker to
-speed up on all ordinary rows, and the measured ratios to survive under
-load. The two test orders project 8.641 and 8.686 s. The pooled case
-leaves **172 ms** of the 8.817 s half-time budget. One warm transfer
-interval adds about 48 ms. Ten serialized transfers would add about 475 ms
-if charged on the same critical path. The cold load fails by seconds.
-Even if the input stage were free, the screening replay at 96 still took
-about 2.98 s at M4. The two-worker speedup is insufficient on its own.
+只有 384 输入的乐观 M4 估计超过 2 倍，要求首段两半均稳定在约 19 ms/行，末段所有普通行加速且负载下比值不变。两个顺序预测为 8.641、8.686 s。
+合并估计在减半目标 8.817 s 中仅余 **172 ms**。一次热传输约 48 ms，同一关键路径上十次串行约 475 ms。冷加载超出数秒。
+即使首段免费，96 输入的 M4 初筛回放仍需约 2.98 s。仅双线程加速不够。
 
-## Decode with the original arithmetic
+<a id="decode-with-the-original-arithmetic"></a>
 
-The first layer in an adjacent DeltaNet pair already lent its output to
-the next layer. A host round trip was therefore absent in the reference.
-The new graph combines the layer-4 residual and mixture of experts (MoE)
-with the layer-5 projection. It returns the residual, projection and four
-injection scales. Only the residual needs 256 KiB of backing for the
-existing device binding. There are still two ordered FP32 host updates.
+## 保留原算术的解码
 
-The compiler's exported graph has 56 tasks instead of 60. Transposes fell
-from six to three. The 13 matrix products, normalizations, top-eight router,
-selected experts, shared path and reduction remain. Changing just the
-residual shape left its task count unchanged. Adding this shape change to
-the combined graph produced identical compiled files, so there was no
-independent combined layout to benchmark.
+相邻 DeltaNet 对的首层原本就借出输出，无主机往返。新图将第 4 层残差与混合专家（MoE）连到第 5 层投影，返回残差、投影和四个注入系数。
+只有残差须按原设备绑定预留 256 KiB，主机仍顺序执行两次 FP32 更新。
 
-At layer 7 the original graph returned C512 key and value tensors but the
-ranged reader already fetched just two heads of each. The new core returns
-only the current K and V. Useful host data stay at 2,048 bytes, obtained
-in two calls instead of four. Each call covers both heads of one tensor.
-The packed input still needs 16 KiB of stripe updates for the two tensors.
-This counts the explicit write ranges. The SDK can move aligned storage,
-and the graph still computes full attention with the original history.
+编译图任务从 60 降至 56，转置从六次降至三次。13 个矩阵乘、归一化、前八路由、所选专家、共享路径和归约保留。单改残差形状不减少任务，叠加到合并图所得编译文件相同，
+无独立合并布局可测。
 
-### Complete four-layer timing
+第 7 层原图返回 C512 键和值，范围读取已只取各两个头。新核心图只返回当前 K、V。有效主机数据仍为 2,048 字节，由四次改为两次，每次取一个张量的两个头。
+打包输入两张量仍需写 16 KiB 条带。这里只计显式写范围，SDK 可能移动对齐存储，图仍用原历史做完整注意力。
 
-Run control, candidate, candidate, control with a fresh load each time.
-The candidate combines the layer-4/5 graph and the current-row layer-7
-core. Each load had one warmup, five untraced collections and one traced
-collection between clean runs. Build 96 rows and use the resulting state
-for the following 15. No graph switch or history reload is needed.
+<a id="complete-four-layer-timing"></a>
 
-| C512, ms | Original M1 | Combined M1 |
+### 四层完整计时
+
+依次测对照、候选、候选、对照，每次重新加载。候选组合第 4/5 层合并图和第 7 层当前行核心图。每次加载预热一次，采集五轮无跟踪及其间一次跟踪。
+建立 96 行状态后续写 15 次。无需切图或重载历史。
+
+| C512, ms | 原 M1 | 合并 M1 |
 | --- | ---: | ---: |
-| Decode step, forward order | 36.31 (35.24–37.98) | 33.26 (32.90–33.72) |
-| Decode step, reverse order | 36.51 (34.66–37.74) | 33.45 (32.56–35.42) |
-| Decode step, pooled clean collections | 36.41 | **33.34** |
-| First step after Prefill, pooled | 36.57 | 33.36 |
-| Serial Prefill, pooled | 3,582 | 3,292 |
-| Graph calls per step | 9 | 8 |
-| Synchronous graphs, mean of two traces per arm | 23.88 | 21.95 |
-| Explicit IO, same traces | 8.71 | 7.83 |
-| FP32 update and conversion, same traces | 4.08 | 3.60 |
+| 正序解码步 | 36.31 (35.24–37.98) | 33.26 (32.90–33.72) |
+| 逆序解码步 | 36.51 (34.66–37.74) | 33.45 (32.56–35.42) |
+| 合并无跟踪解码步 | 36.41 | **33.34** |
+| 预填充后首步，合并 | 36.57 | 33.36 |
+| 串行预填充，合并 | 3,582 | 3,292 |
+| 每步图调用数 | 9 | 8 |
+| 同步图，每组两次跟踪均值 | 23.88 | 21.95 |
+| 显式 IO，同组跟踪 | 8.71 | 7.83 |
+| FP32 更新与转换，同组跟踪 | 4.08 | 3.60 |
 
-The pooled value is the median of ten **means over 15 steps** per arm.
-The 3.06 ms saving is an 8.4% latency reduction or **1.092×** speedup.
-The two orders agree in direction. Single collection ranges overlap in
-the reverse order. Trace perturbation was −3.72% to +0.19% for Decode.
-Separate tracing includes extra synchronization in the fixture checks.
-Do not sum trace differences to reproduce the untraced saving. The FP32
-update implementation did not change.
+合并值取每配置十个 **15 步均值**的中位数。节省 3.06 ms，延迟降低 8.4%，加速 **1.092 倍**。两顺序方向一致，逆序单轮范围重叠。
+Decode 跟踪扰动 −3.72% 至 +0.19%。单独跟踪在样本核查中有额外同步，不能累加各跟踪差异去重建无跟踪收益。FP32 更新实现未变。
 
-Across five prefix lengths the combined M1 path matched the
-original in all 140 saved tensors, including all 904 forced output rows,
-convolution and FP32 recurrence, both KV heads and continuation checkpoints.
-The 96-row test additionally checked the original W8 fixture on every pass.
-On the other four prefixes the 15-step medians changed from 35.74–37.29
-to 33.35–34.04 ms. Only layer 3 inputs were forced. Changes to layer 7
-would affect the next layer in generation.
+五种前缀共 140 个保存张量，合并 M1 全部匹配原实现，含 904 个强制输入输出行、卷积与 FP32 递归、两个 KV 头和续写检查点。
+96 行每轮另查原 W8 样本。其余四种前缀的 15 步均值中位数从 35.74–37.29 降至 33.35–34.04 ms。
+仅第 3 层输入固定，实际生成中第 7 层变化会影响下层。
 
-### Which operations changed
+<a id="which-operations-changed"></a>
 
-For the ordered graph timers, take each graph's median over five traced
-continuations at 64, 93, 96, 192 and 384 inputs. The two middle graphs
-took 2.747 + 1.495 ms separately and 3.754 ms after joining. The layer-7
-core fell from 7.104 to 5.860 ms. The other three residual/MoE graphs
-still occupied about 8.18 ms, and the other pre graphs about 4.12 ms.
-These are whole calls, including SDK waits. They do not time individual
-expert matrix multiplications.
+### 操作耗时变化
 
-The initial single-change controls used the same 96+15 trajectory.
-Starting from a matched **frozen** prefix, the original control took
-36.80 ms/step, the joined pair 35.08, current KV 34.58 and both 33.88.
-With native history, these screening medians were 36.23, 33.67, 34.24
-and 33.93 ms. The studies used three to five clean repetitions and
-different loads. The combined result above has stronger order controls.
-There is no evidence for adding the two isolated savings.
+每张图按 64、93、96、192、384 输入的五次续写跟踪取中位数。中间两图分开为 2.747 + 1.495 ms，合并为 3.754 ms。
+第 7 层核心图从 7.104 降至 5.860 ms。另三张残差/MoE 图仍约 8.18 ms，其余前置图约 4.12 ms。
+均为含 SDK 等待的整体调用，未独立测单个专家矩阵乘。
 
-Joining both layer-7 mixers and MoE to attention as well reduced the
-screening median to **31.34 ms/step**, with a 0.172% difference over the
-last 16 hidden rows. The original and optimized schedules must agree
-on more than timings. This faster version stays diagnostic.
+单项初筛用同一 96+15 轨迹。从匹配的**冻结前缀**开始，原对照每步 36.80 ms，合并图对 35.08，当前 KV 34.58，两项合计 33.88。
+使用自身历史时中位数依次为 36.23、33.67、34.24、33.93 ms。各测三至五次无跟踪，加载情况不同。上文组合实验的顺序对照更充分，不能将单项节省相加。
 
-## Carrying wider history into the faster M1 pair
+若再把第 7 层两个混合器及 MoE 并入注意力，初筛中位数降至 **31.34 ms/步**，但末 16 个隐藏行相差 0.172%，只作诊断。
 
-Apply both exact M1 changes after the M4 or M8 run. Compare each case
-against the original M1 consumer of **the same wider prefix and state**.
-For each width, 159 saved tensors across the five inputs matched bitwise.
-This includes the M1 remainder at 93 rows. The comparison isolates what
-the Decode changes add. It does not remove the earlier wide arithmetic
-differences.
+<a id="carrying-wider-history-into-the-faster-m1-pair"></a>
 
-| Rows | Serial prefix | Capture + restore ms | M1 remainder ms | First Decode ms | Mean step median ms | Window excluding reload s | With one measured reload s |
+## 宽图历史交给更快的 M1 图对
+
+M4 或 M8 后启用两项精确 M1 改动，与接收**相同宽图前缀和状态**的原 M1 比较。每宽度五种输入保存的 159 个张量全部逐位匹配，含 93 行的 M1 尾部。
+此项只隔离 Decode 改动，早期宽图算术差异仍在。
+
+| 行数 | 串行前缀 | 采集 + 恢复 ms | M1 剩余 ms | 首步解码 ms | 平均步时的中位数 ms | 不含重载窗口 s | 计一次实测重载 s |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 93 | M1 | 0 | 0 | 34.27 | 33.35 | 3.676 | 3.676 |
 | 93 | M4 | 40.27 | 35.93 | 34.29 | 32.97 | 2.248 | 17.289 |
@@ -394,81 +260,56 @@ differences.
 | 384 | M4 | 42.24 | 0 | 34.90 | 33.48 | 7.517 | 22.557 |
 | 384 | M8 | 42.42 | 0 | 32.39 | 33.85 | 6.112 | 21.281 |
 
-The last two columns are **estimates from measured segments**. For the
-measured cost of an idle second bank, use the [resident results](qwen4-phase-handoff.md#resident-four-layer-measurements).
-The estimates combine serial Prefill, state transfer, any real tail and all 15 ordered
-Decode steps, with the first step counted once. Each process built all
-prefixes before switching, then used each saved history for its own
-continuation. Match samples by pass index before taking the median.
-Only the last column charges a full bank change to each independent
-request. The faster M1 bank loaded in 15.04–15.17 s after releasing the
-wide graphs. This still exceeds the entire saving. For example, the
-384-row M8 window can afford at most 7.56 s of extra loading to break
-even. With complete groups the switch may follow the first prediction.
-For a 93-row prefix it must occur before the final prompt row.
+后两列为**用实测分段估算**。闲置第二组的实测代价见[常驻结果](qwen4-phase-handoff.md#resident-four-layer-measurements)。
+估算含串行预填充、状态传输、实际尾部和 15 个顺序 Decode 步，首步只计一次。每进程先构造全部前缀再切换，各自用对应历史续写。按轮次配对后取中位数。
+仅末列每独立请求计一次完整切换。释放宽图后，较快 M1 图组加载耗时 15.04–15.17 s，仍超过全部节省。384 行 M8 最多容纳额外加载 7.56 s。
+整块可以在首次预测后切换，93 行必须在提示末行前切换。
 
-The co-resident control with joined M1 and only a wider attention core
-used 946,964,880 bytes of constants including the conservative allowance.
-In five clean trials its matched M1 control took 3.305 s for 96 rows and
-33.50 ms per Decode step. M4 attention took 2.992 s plus 35 ms to switch
-and 34.54 ms per step. It reproduced the seven differing rows at
-23, 33, 39, 62, 63, 83 and 91. Keeping the smaller attention graph ready
-eliminated the cold load, but the remaining benefit and accuracy did not
-qualify this path for generation.
+合并 M1 仅与宽注意力核心图常驻时，含保守余量的常量为 946,964,880 字节。五次无跟踪中，同条件 M1 对照 96 行用 3.305 s，
+Decode 每步 33.50 ms。M4 注意力用 2.992 s 加 35 ms 切换，每步 34.54 ms。
+复现七行差异，位置为 23、33、39、62、63、83、91。小图常驻消除了冷加载，剩余收益和精度仍不足以用于生成。
 
-## Four-card Decode budget
+<a id="four-card-decode-budget"></a>
 
-These thresholds use the original paired C512 trace. The [joined and
-compact profile](qwen4-phase-handoff.md#optimized-worker-profile)
-has a different step cost and endpoint budget.
+## 四卡解码预算
 
-The [complete C512 baseline](../performance/context-scaling.md#four-card-capacity-cost)
-was 4.865 s TTFT and 397.67 ms per step (2.515 tok/s) on 96/16.
-Those historical untraced controls bracketed a 398.33 ms step trace.
-Extrapolating the 1.92 ms graph-only saving to nine eligible interior
-groups gives 380.35 ms, or **2.63 tok/s**. Repeating the entire 3.06 ms
-saving gives 370.10 ms, or **2.70 tok/s**. These are sensitivity cases,
-not confidence limits or measured full-model rates.
+门槛依据原配对 C512 跟踪。[合并及紧凑配置](qwen4-phase-handoff.md#optimized-worker-profile)的步时和首尾预算不同。
 
-The first and last two-layer stages plus non-stage time account for
-59.59 ms in the trace. The remaining nine four-layer equivalents
-have 15.47 ms each for 2×, or just 4.49 ms for 10 tok/s. For 10×, the
-endpoints alone already exceed the 39.77 ms step budget. Making all
-visible IO free would leave 311.01 ms, at most 1.28× under unchanged
-execution. Holding endpoints and other work fixed, the original interior
-graph and IO time must fall from 308.10 to 108.61 ms for 2×. Even the
-new block takes 33.34 ms versus its 15.47 ms allowance.
+[完整 C512 基线](../performance/context-scaling.md#four-card-capacity-cost)在 96/16 下 TTFT
+4.865 s，步时 397.67 ms（2.515 tok/s）。历史无跟踪对照之间的跟踪步时为 398.33 ms。九个可改中段组若各节省纯图 1.92 ms，
+估计为 380.35 ms，即 **2.63 tok/s**。若各节省完整 3.06 ms，则为 370.10 ms，即 **2.70 tok/s**。
+两者均为敏感性分析，不代表置信限或实测整模速率。
 
-The next Decode comparison should time the same attention core and
-residual/MoE calls with fewer host round trips and more useful work per
-call. Preserve the linked residual and expert accumulation order. Judge
-the complete four-layer step and then the endpoints. Eliminating just the
-three remaining standalone residual/MoE calls would save only about
-8.18 ms in this block, short of the 17.87 ms required.
+跟踪首尾两个双层段及段外耗时共 59.59 ms。剩余九个四层等效块要达 2 倍速度，每块只余 15.47 ms。要达 10 tok/s，每块只余 4.49 ms。
+若要求 10 倍，首尾本身已超出 39.77 ms 步预算。即使可见 IO 免费，仍需 311.01 ms，其他不变时最多 1.28 倍。
+固定首尾和其他工作，达到 2 倍需把内部图与 IO 从 308.10 降至 108.61 ms。新块仍需 33.34 ms，超过 15.47 ms 额度。
 
-## Reproduce the exact block control
+后续应对照同一注意力核心和残差/MoE 调用，减少主机往返，增加单次有效工作，保留相连残差和专家累加顺序。先看完整四层步时，再看首尾。
+只消除剩余三次独立残差/MoE 调用约省 8.18 ms，不及所需 17.87 ms。
 
-Use the existing [build and deployment checks](../deployment/qwen4.md#board-build)
-and [device gates](../deployment/inference-roadmap.md#before-any-future-board-work).
-The following are argument templates for a **fresh supervised run**.
-Do not restart past queues. The archived compiled files are sufficient
-to repeat the measurements.
+<a id="reproduce-the-exact-block-control"></a>
 
-On the x86 host with the SpecFerry environment and matching compiler, the
-optional export commands take a verified two-graph DeltaNet tree, a
-checkpoint and separate fresh output directories.
+## 精确块对照的复现
 
-```bash
-mod=tools.deploy.export.rk1828.qwen4
-python -m "$mod.delta_pair" "$delta_source" "$out/pair" --layer 4 --compile
-python -m "$mod.causal_attention" "$checkpoint" "$out/core" --layer 7 --rows 1 --compile
+遵守[构建与部署核查](../deployment/qwen4.md#board-build)和[设备准入要求](../deployment/inference-roadmap.md#before-any-future-board-work)。
+下文是**新建受监护运行**的参数模板，不得重启旧队列。可用归档编译文件重复测量。
+
+如需重新导出，在规定的 x86 编译机上使用匹配环境、已核验的两图 DeltaNet 目录、检查点和独立新输出目录。
+
+```sh
+specferry manage artifacts rk1828 --json <<'JSON'
+[
+  {"task":"qwen","request":{"action":"delta-pair","source":"DELTA_SOURCE",
+    "output":"OUT/pair","layer":4,"compile":true}},
+  {"task":"qwen","request":{"action":"causal-attention","checkpoint":"CHECKPOINT",
+    "output":"OUT/core","layer":7,"rows":1,"compile":true}}
+]
+JSON
 ```
 
-After verification, use the respective `w8a16/` outputs as the
-`post4-pre5/` and `current-kv/` subdirectories of the replacement
-directory, each with `model.rknn` and `model.weight`. The row directory
-holds `layer-03.f16` and `layer-07.f16`, each 111 × 8,192 FP16 values
-ordered by position. Preserve the original 15-row fixture and dinner IDs.
+核验后将两个 `w8a16/` 输出分别作为替换目录的 `post4-pre5/` 和 `current-kv/` 子目录，各含 `model.rknn`、
+`model.weight`。行目录含 `layer-03.f16`、`layer-07.f16`，各为按位置排列的 111 × 8,192 个 FP16 值。
+保留原 15 行样本与晚餐 ID。
 
 ```bash
 control=("$package512/package.tsv" "$dinner_ids" 16 --replay-block "$fixture"
@@ -478,18 +319,9 @@ control=("$package512/package.tsv" "$dinner_ids" 16 --replay-block "$fixture"
 candidate=("${control[@]}" --joined-graphs "$replacement")
 ```
 
-Run the release generator with one argument array at a time. The four-worker
-option selects the existing block diagnostic entry. Inside this replay the
-two adjacent pairs use their placement from the 20-stage plan. The exact
-window runs the pairs serially. It deliberately excludes wider graphs
-and normal generation. The new flags do not select a different model by
-default.
+Release 生成器每次使用一个参数数组。四线程选项选择已有的分块诊断入口。这里相邻两对按 20 段方案放置，在精确窗口内串行执行，排除宽图和普通生成。
+新选项不改变默认模型。
 
-Local evidence is indexed in `.cache/rk1828/phase-scaling-G99uYSNj/README.md`.
-It includes the exploratory Rust runner, graph exports, fpga02 preparation,
-the clock and deployment checks, all timing logs and state comparisons.
-One early attention run was rejected by the host readiness check. A later
-host script edit interrupted a delayed check after an M1 process exited.
-A separate locked observation verified release. A new frozen controller
-repeated that control and all qualified runs completed their delayed
-checks. Keep the original stop markers. Neither incident is a timing sample.
+本地证据索引 `.cache/rk1828/phase-scaling-G99uYSNj/README.md`，含探索用 Rust 执行器、图导出、历史 fpga02
+准备、时钟和部署检查、全部计时及状态比较。早期一次注意力运行被主机就绪检查拒绝。另一次 M1 进程退出后，修改主机脚本打断了延迟检查，独立加锁观察确认释放。
+新固定控制器重测该对照，全部合格运行均完成延迟检查。保留原停机标记，两次事件均不计作样本。

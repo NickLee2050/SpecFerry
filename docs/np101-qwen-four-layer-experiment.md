@@ -1,97 +1,76 @@
-# Qwen four-layer decoder graphs on NP101 SoC
+<a id="qwen-four-layer-decoder-graphs-on-np101-soc"></a>
 
-## Question
+# NP101 SoC 上的 Qwen 四层解码器图
 
-On NP101 SoC, does compiling four consecutive **complete decoder layers** into one
-device graph improve single-request Qwen3.5-0.8B inference over SpecFerry's accepted
-layer-internal graphs? Measure single-token decode first. Report prompt processing
-separately. The experiment runs on NP101 SoC using fpga02 as the development host.
+<a id="question"></a>
+
+## 实验问题
+
+在 NP101 SoC 上，将连续四个**完整解码层**编译成一张设备图，与 SpecFerry 已验收的层内分图方案相比，能否加快 Qwen3.5-0.8B 的单请求推理？
+先测单 token 解码，提示词处理时间单列。实验在 NP101 SoC 上运行，开发主机为 fpga02。
 
 ```text
-Existing NP101, first four layers, one decode step
+现有 NP101 路径，前四层的一步解码
   L0 DeltaNet -> FFN -> L1 DeltaNet -> FFN -> L2 DeltaNet -> FFN
-  -> L3 attention projections -> KV update -> attention read/output -> FFN
+  -> L3 注意力投影 -> 更新 KV -> 读取注意力数据并输出 -> FFN
 
-Candidate, same layers and state transitions
-  [ L0 complete | L1 complete | L2 complete | L3 complete ]   one graph submission
-  Repeat for L4–7, L8–11, L12–15, L16–19, L20–23.
+候选路径，层及状态转换相同
+  [ 完整 L0 | 完整 L1 | 完整 L2 | 完整 L3 ]   提交一张图
+  L4–7、L8–11、L12–15、L16–19、L20–23 依此分组。
 ```
 
-Keep embedding and the final normalization, vocabulary head and greedy selection on
-the same paths in both arms. Preserve residuals, layer order, FP32 recurrent-state
-contract and valid KV contents. The RK implementation supplies the grouping design.
-Use NP101 weights, arithmetic and buffer bindings; copying RK's host round trips or
-its reduced-precision state arithmetic would change the comparison. Four layers is a
-depth boundary. M1 and M8 refer to the number of token positions processed per call.
+两组使用相同的嵌入、最终归一化、词表输出头和贪心选词路径。保留残差连接、层序、递归状态的 FP32 精度要求及有效 KV 内容。
+分组方式参考 RK 实现，权重、运算和缓冲区绑定沿用 NP101 方案。照搬 RK 与主机之间的数据往返或低精度状态运算会改变比较条件。
+四层指图的深度，M1 和 M8 表示每次调用处理的 token 位置数。
 
-## Inputs on fpga02
+<a id="inputs-on-fpga02"></a>
 
-Start in `/home/lishuhan/code/SpecFerry`. These paths were checked on 2026-11-26.
+## fpga02 上的输入
 
-| Item | Location |
+从 `/home/lishuhan/code/SpecFerry` 开始。下列路径已于 2026-11-26 核查。
+
+| 项目 | 位置 |
 | --- | --- |
-| Accepted NP101 complete-block replay, bundle, numerical comparison and timings | `.cache/runs/qwen-full-block-replay-20261113/` |
-| Complete-block exporter and per-layer artifacts | `.cache/runs/qwen-full-block-coverage-20261113/` |
-| Longer-run and reset evidence | `.cache/runs/qwen-complete-block-sessions-20261114/` |
-| Existing layer loop, state commit and attention boundaries | `framework/models/qwen3_5/model.cpp`, `decoder.cpp` and `attention.cpp` in the same directory |
-| RK grouping reference and 96-token dinner request | `/tmp/specferry-rk1828-qwen-generation-TMw6tuAk/export.py`, `stage0/model.onnx` through `stage5/model.onnx`, and `dinner.ids` under that temporary directory |
+| 已验收的 NP101 完整块回放、部署包、数值比较和计时 | `.cache/runs/qwen-full-block-replay-20261113/` |
+| 完整块导出器及各层产物 | `.cache/runs/qwen-full-block-coverage-20261113/` |
+| 较长运行及重置记录 | `.cache/runs/qwen-complete-block-sessions-20261114/` |
+| 当前逐层循环、状态提交和注意力边界 | [模型入口](../framework/models/qwen3_5/np101/model.rs)及同目录的`decoder.rs`和`attention.rs`（Rust迁移后） |
+| RK 分组参考及 96 token 的晚餐请求 | `/tmp/specferry-rk1828-qwen-generation-TMw6tuAk/export.py`，以及该临时目录下的 `stage0/model.onnx` 至 `stage5/model.onnx` 和 `dinner.ids` |
 
-Use the exact token IDs and greedy policy from the accepted NP101 request. Cross-check
-them with the RK dinner fixture if available. The accepted C128, 96-input, 16-output
-control recorded 39.610 s to first token, 56.326 s generation wall time, 0.2841
-actual output tokens/s and 0.8973 post-first tokens/s. Use those figures to identify
-the workload and use a fresh control to judge speed. See the
-[accepted profiles](np101-status.md#complete-block-qwen-prefill).
+严格沿用已验收 NP101 请求的 token ID 和贪心策略。若能取得 RK 晚餐样例，交叉核对两者。
+已验收的 C128 对照输入 96 个、输出 16 个 token，首 token 等待 39.610 s，生成总耗时 56.326 s，实际输出 0.2841 tokens/s，
+首 token 后为 0.8973 tokens/s。这些数据用于确认负载，判断速度需新测对照。
+参见[已验收配置](np101-status.md#complete-block-qwen-prefill)。
 
-## Execution
+<a id="execution"></a>
 
-1. **Establish feasibility offline.** Keep the accepted runner and deployments intact.
-   Start with layers 0–3 (three DeltaNet layers and one full-attention layer). Compile
-   one M1 graph. Inventory its actual inputs, outputs, embedded weights, device
-   operations and peak const/nonconst payload. Check whether six such groups plus the
-   unchanged embedding/head and state can fit. Record any compiler rejection with the
-   operator, shape, SDK version and diagnostic.
-2. **Replay the first group on the SoC.** Feed the grouped and existing paths identical
-   real hidden vectors, positions, masks and nonzero history from the held-out dinner
-   request. Compare the outgoing hidden vector, all three recurrent and convolution
-   histories, and the attention layer's valid KV and write position against the
-   existing path and locked reference tolerances. Check unwritten KV where applicable.
-   Time repeated collections of the same positions. Include required state and hidden
-   handoffs in the group-boundary wall time; record synchronous graph time separately.
-   Count actual SDK graph submissions and verify hardware execution. A wrapper that
-   still submits the original subgraphs is a distinct diagnostic.
-3. **Measure the six-group decoder.** Once the first group passes and the full profile
-   fits, build the six groups and run the same C128 96→16 request. Prefer identical
-   accepted M8 prefill in both arms and change only M1 decode when feasible within
-   budget. If both M1/M8 weight sets cannot coexist, use the same M1 prompt handling
-   in both arms, or replay identical reference prefill state for a decode-only
-   comparison. Label replay timing separately. If comparing an all-M1 candidate to the
-   accepted M8-prefill path, identify the different prefill policies in the results.
-4. **Check repeatability and attribution.** Compare fresh control, candidate and control
-   again under the same SDK, clocks, request, reset policy and timing boundaries when
-   board health permits. Retain per-run timings, actual IDs, first divergent position,
-   final hidden/logit/state/KV checks and release evidence. If outputs diverge, record
-   the numerical error and compare identical forced token histories for timing.
-   Qualify any advantage by run-to-run variation and any change in arithmetic or
-   operator selection. A first-group result alone supports only a first-group conclusion.
+## 执行步骤
 
-Follow the applicable project instructions, [SoC recovery guide](np101-recovery.md)
-and current local `.cache/recovery/incidents.md` including its relevant archive before
-board execution. Use the supervised entry and applicable deadlines. Apply the ordinary
-1 GiB const and 1 GiB nonconst limits to the new profile; the documented 1408 MiB const
-exception belongs to the explicitly selected accepted complete-M8 profile. Preserve
-failed compilations, timed-out trials and device markers. A compile, memory or device
-blocker is a feasibility result; it provides no throughput measurement.
+1. **离线确认可行性。** 保持已验收的执行器和部署不变。从第 0–3 层开始，包含三个 DeltaNet 层和一个全注意力层。
+   编译一张 M1 图，清点实际输入、输出、内嵌权重、设备算子及常量和非常量张量的载荷峰值。核算六组图加上原有嵌入、输出头和状态能否满足预算。
+   若编译器拒绝，记录算子、形状、SDK 版本和诊断信息。
+2. **在 SoC 上回放第一组。** 向分组路径和现有路径送入相同的真实隐藏向量、位置、掩码和非零历史，取自预留的晚餐请求。
+   以现有路径和预先固定的参考容差核对输出隐藏向量、三个 DeltaNet 层各自的递归状态和卷积历史，以及注意力层的有效 KV 和写入位置。适用时检查未写入的 KV。
+   重复测量同一组位置。组边界的实际耗时计入必要的状态和隐藏向量交接，同步执行图的时间单列。统计 SDK 实际提交的图数，核实硬件执行情况。如果封装后仍提交原有子图，另列为诊断。
+3. **测量六组解码器。** 第一组通过且完整配置符合预算后，构建全部六组，运行相同的 C128 96→16 请求。预算允许时，两组都使用已验收的 M8 预填充，只改 M1 解码。
+   若 M1/M8 两套权重无法共存，两组都用 M1 处理提示词，或回放相同的参考预填充状态，仅比较解码。单列回放计时。
+   若比较全 M1 候选与已验收的 M8 预填充路径，在结果中标明预填充策略的差异。
+4. **检查可重复性及影响因素。** 板卡健康允许时，在相同 SDK、时钟、请求、重置策略和计时边界下依次测量新对照、候选、再测对照。
+   保留逐次计时、实际 ID、首个分歧位置、最终隐藏向量、logit、状态和 KV 检查结果及释放证据。若输出不一致，记录数值误差，强制使用相同的 token 历史进行计时比较。
+   判断收益时考虑各次运行的波动以及运算或算子选择的变化。仅测第一组时，结论限于该组。
 
-## Result to return
+上板前遵循适用的项目规范、[SoC 恢复指南](np101-recovery.md)及本机最新的 `.cache/recovery/incidents.md` 和相关归档。
+使用受监护入口，遵守相应时限。新配置适用常量 1 GiB、非常量 1 GiB 的普通上限。文档中的 1408 MiB 常量例外仅适用于显式选用且已验收的完整 M8 配置。
+保留失败编译、超时试验记录和设备标记。编译、内存或设备限制只能说明可行性，不能据此报告吞吐。
 
-| NP101 configuration and prefill policy | Actual input/output | First token (s) | Generation wall (s) | Output tokens/s | Post-first tokens/s | Decoder submissions per M1 step | Peak const/nonconst | Numerical and release checks |
+<a id="result-to-return"></a>
+
+## 结果报告
+
+| NP101 配置及预填充策略 | 实际输入/输出 | 首 token（s） | 生成总耗时（s） | 输出 tokens/s | 首 token 后 tokens/s | 每个 M1 步的解码器图提交数 | 常量/非常量峰值 | 数值和释放检查 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Current layer-internal graphs | | | | | | | | |
-| Six four-layer graphs | | | | | | | | |
+| 现有层内分图 | | | | | | | | |
+| 六张四层图 | | | | | | | | |
 
-Compute output rate from actual generated tokens divided by generation wall time
-after preparation. For 16 outputs the post-first rate covers 15 intervals. Report
-one-time preparation separately. For a partial run, give matched group time in
-ms per position, scope, and the exact obstacle to full generation. Conclude whether
-the grouping improves decode, prefill or the complete request on this SoC.
+输出速率按实际生成的 token 数除以准备结束后的生成总耗时计算。输出 16 个 token 时，首 token 后的速率覆盖 15 个间隔。单列一次性准备耗时。
+若只完成部分实验，报告同条件下各组每个位置的耗时（ms）、测量范围及阻碍完整生成的具体原因。分别判断分组能否加快该 SoC 上的解码、预填充或完整请求。

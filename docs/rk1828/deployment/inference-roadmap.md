@@ -1,173 +1,148 @@
-# Inference on RK1828
+<a id="inference-on-rk1828"></a>
 
-> **摘要**　先核对设备停机标记和测量口径，再选择对应的模型、精度与对照。历史成功记录不能解除当前设备限制。
+# RK1828 推理
 
-Use this page to find controls, evidence and [board holds](#before-any-future-board-work).
-[Qwen3.5 tasks](../../../TODO.md#rk1828-qwen35-08b-decode-gap) and
-[Qwen4 tasks](../../../TODO.md#rk1828-four-card-qwen4) track priorities separately.
-The [length study](../performance/context-scaling.md) covers matched prompts and EOS.
-Choose a [test tier](../performance/benchmark-turnaround.md#choose-a-test-tier) for each
-change. Use the [portfolio](../models/model-portfolio.md#coverage) to select controls
-and the [release matrix](../models/whole-model-coverage.md#workload-matrix) for publication.
-A completed run does not clear a hardware hold.
+先读[上板限制](#before-any-future-board-work)。单次运行结束不能解除设备停机。
+[Qwen3.5 待办](../../../TODO.md#rk1828-qwen35-08b-decode-gap)与
+[Qwen4 待办](../../../TODO.md#rk1828-four-card-qwen4)分别记录优先级。
+[长度研究](../performance/context-scaling.md)说明如何匹配提示和处理序列结束标记（EOS）。
+每次修改先选[测试层级](../performance/benchmark-turnaround.md#choose-a-test-tier)，
+按[模型覆盖情况](../models/model-portfolio.md#coverage)选对照，发布时按
+[负载矩阵](../models/whole-model-coverage.md#workload-matrix)核对。
 
-| Workload | Best evidence to start from | Open question |
+| 负载 | 可复用的证据 | 待查问题 |
 | --- | --- | --- |
-| [Qwen3.5-0.8B, one card](../performance/qwen35-performance.md) | Start with the [C512 packed and Session controls](../performance/context-scaling.md#measurements). The faster C128 mixed-width Prefill remains a diagnostic. | Can layer 21 reproduce its state before widening Prefill? What drives the packed decoder cost? |
-| [Qwen4-9B-A3B, four cards](qwen4.md) | Keep [C512 joined M1](../experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank) as the W8 control. Use [matched C128 packages](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories) for the first precision comparison. | [Compare W4 and W8 schedules](../../../TODO.md#rk1828-four-card-qwen4) and measure whether removing a resident graph helps neighboring workers. |
-| Historical baselines | [Qwen3.5 packages, precision and Session](../performance/qwen.md), [Qwen4 capacity](../experiments/qwen4-capacity.md), [OPT](../../archive/rk1828-opt-comparison.md) | Reuse controls only when model, shape, history and timing scope match. OPT is archived. |
+| [单卡 Qwen3.5-0.8B](../performance/qwen35-performance.md) | 先用 [C512 打包图与 Session 对照](../performance/context-scaling.md#measurements)。更快的 C128 混合宽度预填充（Prefill）仅供诊断。 | 第 21 层状态能否复现，打包解码图的主要开销在哪里？ |
+| [四卡 Qwen4-9B-A3B](qwen4.md) | W8 对照保留 [C512 合并 M1 图](../experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank)。首次精度比较用[条件匹配的 C128 包](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)。 | [对比 W4、W8 调度](../../../TODO.md#rk1828-four-card-qwen4)，测量移除一张常驻图对相邻工作进程的影响。 |
+| 历史基线 | [Qwen3.5 包、精度和 Session](../performance/qwen.md)、[Qwen4 容量](../experiments/qwen4-capacity.md)、[OPT](../../archive/rk1828-opt-comparison.md) | 只复用模型、形状、历史和计时范围均匹配的对照。OPT 已归档。 |
 
-## Offline compilation on fpga03
+<a id="offline-compilation-on-fpga03"></a>
 
-Keep the verified checkpoint and completed deployments under
-`~/models/SpecFerry/`. Use private NVMe scratch for per-process RKNN3
-build directories. Once a layer is closed, publish its compiled files,
-placement report and metadata to a fresh staging directory on the home
-filesystem, then rename that directory into place. The NVMe copy can
-supply an untimed transfer while the persistent copy finishes. Validate
-the complete deployment before opening it. Never time a request during
-a transfer to the board.
+## 在 fpga03 离线编译
 
-The 2026-12-18 RKNN3 1.2.0 conversion used the existing GCC Toolset 13
-in the build process only. The SDK rejects the RHEL 8 default GCC 8.5.
-An execution trace showed that its generated makefile already invokes
-16 parallel jobs and targets `riscv32-rknrv-unknown-elf` using the bundled
-Clang 23.1. The host compiler version check and device code generation
-are separate. Changing the host compiler does not select a new NPU backend.
+已验证检查点和完整部署包保存在 `~/models/SpecFerry/`。每个 RKNN3 进程在
+独立的 NVMe 临时目录构建。一层编译完成并关闭后，将产物、放置报告和元数据
+写入家目录文件系统的新暂存目录，最后重命名发布。持久副本写完前可用 NVMe
+副本做计时外传输。打开部署前验证完整包，向板卡传输期间不得计时。
 
-The bundled Clang and LLVM library require GLIBC_2.29. The system has
-2.28. The isolated build uses a private copy of the SDK toolchain, a
-matching user-space loader and libraries from fpga02 (glibc 2.31), and
-local interpreter and library search paths for the copied executables
-and LLVM library. Keep the system loader and the vendor originals unchanged.
-Use `control/env` from the fpga03 work directory `width-reuse-mzFvK5x2`
-in a subshell with a fresh scratch directory. Keep the private toolchain
-home distinct from the absolute checkpoint path.
+2026-12-18 的 RKNN3 1.2.0 转换仅在构建进程中使用已有的 GCC Toolset 13，
+因 SDK 拒绝 RHEL 8 默认的 GCC 8.5。执行跟踪显示，生成的 makefile 已并行启动
+16 个任务，使用随附的 Clang 23.1 为 `riscv32-rknrv-unknown-elf` 生成代码。
+主机编译器版本检查和设备代码生成相互独立。更换主机编译器不会改变 NPU 后端。
 
-Start with four independent converter processes per large model. On
-Gemma4-12B W8 an eight-worker conversion hit SIGSEGV at layer 10 and
-a four-worker continuation hit it at layer 45. Both stopped during SDK
-memory optimization, before target code generation. Each affected layer
-compiled successfully alone. The ECC counters remained zero. This does
-not identify parallelism or hardware as the cause. Preserve failed attempts,
-validate finished layers and retry missing ones in a new output tree.
-Reusing the 17 and then 47 completed layers produced a full W8 package.
-Both E4B M128 banks completed with four workers each, including all
-42 decoder layers and the per-layer embedding graph at each precision.
+随附的 Clang 和 LLVM 库要求 GLIBC_2.29，系统版本为 2.28。隔离环境包含
+SDK 工具链的私有副本、从 fpga02 取得的配套加载器和库（glibc 2.31），
+并为副本中的可执行文件和 LLVM 库设置独立解释器和库搜索路径。
+保留系统加载器和厂商原件。用 fpga03 工作目录 `width-reuse-mzFvK5x2`
+里的 `control/env`，在子 Shell 中配合全新临时目录使用。私有工具链的家目录
+与检查点绝对路径分开。
 
-## Measurement contract
+每个大模型先用 4 个独立转换进程。Gemma4-12B W8 用 8 个进程转换时第 10 层
+收到 SIGSEGV，改用 4 个进程续编时第 45 层也收到该信号。两次均发生在 SDK
+优化内存期间，尚未生成目标代码。两层单独编译都成功，ECC 计数一直为零，
+现有证据无法确定是否与并行或硬件有关。保留失败记录，验证已完成的层，在新目录
+只重试缺失层。先后复用 17 层和 47 层的结果后取得完整 W8 包。E4B 两种精度的
+M128 图组各用 4 个进程，均完成全部 42 个解码层和逐层嵌入图。
 
-One model, one autoregressive request. Count the first prediction in time to first
-token (TTFT). For N actual outputs, report generation wall time, N / wall and
-(N − 1) / (wall − TTFT) in tok/s. Keep setup and reset separate. Include all
-state changes, waits and necessary IO in request latency. For a phase switch
-after the first prediction, report both the one-time cost and steady Decode.
-Report prompt processing separately. Never turn replay rates into generation claims.
+<a id="measurement-contract"></a>
 
-Use a warm, uninstrumented control before and after new tracing. Compare repeated
-collections and reverse the order for promising changes. Record inputs, actual
-lengths, quantization, compiler/runtime versions, placement, memory peaks, raw
-samples, medians and ranges. Compare states on identical histories. Require
-bitwise equality for unchanged execution contracts. For changed arithmetic record
-relative L2, peak error, first divergent token and answer text. Keep candidates
-diagnostic until they meet the model's acceptance criteria. Reject improvements
-smaller than control variability.
+## 测量约定
 
-## Qwen3.5 comparisons
+一次测一个模型的一个自回归请求。首个 token 等待时间（TTFT）包含首次预测。
+实际生成 N 个 token 时，记录生成历时、总吞吐 N / 历时和首个 token 后的解码
+（Decode）吞吐 (N − 1) / (历时 − TTFT)，单位 tok/s。N ≤ 1 时无 Decode 吞吐。
+准备和重置分列，请求计时涵盖所有必要状态变化、等待与输入输出。首次预测后切换
+阶段时，分别报告一次性开销和稳态 Decode。提示处理单列。回放速度不能当作生成速度。
 
-### Resolve repeatability before widening Prefill
+新增跟踪前后均做无跟踪热对照，重复采集。有希望的修改须交换测试顺序。记录输入、
+实际长度、量化、编译器和运行时版本、放置、内存峰值、原始样本、中位数和范围。
+相同历史下比较状态。执行约定不变时逐位一致，改变算术时记录相对 L2、最大误差、
+首个分歧 token 和回答文本。未达到模型验收条件前只作诊断。小于对照波动的改善不计收益。
 
-The [matched length controls](../performance/context-scaling.md#workload) use fixed
-C512 attention and independent prompts. Keep 96/16 as a separate comparison
-with C128. The full-capacity 512/1 boundary cannot measure Decode. Running
-512/16 requires at least 527 consumed positions in the SpecFerry scheduler,
-and 528 slots under a runtime that reserves one per output.
+<a id="qwen35-comparisons"></a>
 
-1. Isolate the [layer 21 discrepancy](../performance/qwen35-performance.md#repeatability).
-   Capture the exact input, live convolution history and padding. Reproduce
-   the original graph before exposing extra outputs. Check reset, retained
-   history, the first continuation and final state.
-2. After qualification, compare packed M1, serial M16, parallel M16 with
-   layer 8 fallback, balanced M64 and candidate M128 against the Session.
-   M denotes rows processed together. Keep precision, valid prompt IDs,
-   output limit and capacity fixed. Report core placement, reset costs,
-   TTFT, output rate, Decode, transfer, peak memory and padded rows.
-3. Check partial chunks and multiple chunks with retained state. A 96-row
-   prompt in a 128-row block leaves 25% unused. Longer inputs can amortize
-   padding while increasing attention and state costs.
+## Qwen3.5 对比
 
-### Separate the three Prefill decisions
+<a id="resolve-repeatability-before-widening-prefill"></a>
 
-| Variable | First comparison | What to hold fixed |
+### 扩大 Prefill 前先验证可重复性
+
+[等条件长度对照](../performance/context-scaling.md#workload)使用固定 C512 注意力
+和独立提示。96 输入、16 输出另与 C128 比较。512/1 满容量边界无法测 Decode。
+测 512/16 时 SpecFerry 调度器至少消费 527 个位置，每个输出预留一个槽的运行时
+需要 528 个槽。
+
+1. 隔离[第 21 层差异](../performance/qwen35-performance.md#repeatability)。
+   保存确切输入、有效卷积历史及填充。先复现原图，再增加输出。检查重置、保留历史、
+   第一次续接和最终状态。
+2. 通过后比较打包 M1、串行 M16、第 8 层回退的并行 M16、均衡 M64、候选 M128 和
+   Session。M 表示一次处理的行数。固定精度、有效输入 ID、输出上限与容量，记录
+   核分配、重置成本、TTFT、总吞吐、Decode、传输、内存峰值和填充行数。
+3. 验证不足一块和多块输入保留状态的情况。96 行提示放入 128 行块，25% 的行闲置。
+   长输入可摊薄填充成本，也会增加注意力和状态开销。
+
+<a id="separate-the-three-prefill-decisions"></a>
+
+### 分别考察 Prefill 的三个变量
+
+| 变量 | 首轮比较 | 固定条件 |
 | --- | --- | --- |
-| Token chunk length B | 16, 32, 64, 128 | Solver, core count, total valid rows, initial and carried state |
-| Inverse base block b | 1, 4, 8, 16 at B=64 | Same precision and algebra. Solve the small diagonal blocks directly before merging. |
-| Core count and head placement | 1, 2, 4, 8 on selected widths | Same graph boundary, input, precision and output contract |
+| token 块长 B | 16、32、64、128 | 求解器、核数、有效总行数、初态与传递状态 |
+| 求逆基础块长 b | B=64 时比较 1、4、8、16 | 精度与代数等价，先直接求解小对角块，再合并 |
+| 核数和头分配 | 选定宽度下比较 1、2、4、8 核 | 图边界、输入、精度和输出约定 |
 
-Screen one variable at a time, then cross only the winners. The current solver
-doubles from scalar blocks. A larger base block needs a real small-block solve.
-Skipping inverse levels changes the mathematics. Compare masked full products
-against compact block products, counting actual compiled shapes, extra slices,
-workspace and calls. Zero entries in an ONNX mask do not prove skipped work.
-Validate block ends against serial FP64, then validate the full trajectory.
+先逐项筛选，再交叉比较胜出的设置。当前求解器从标量块开始逐次加倍。增大基础块
+需实现小块求解，跳过求逆层级会改变数学含义。比较掩码全矩阵乘法和紧凑块乘法，
+计入实际编译形状、额外切片、工作区和调用次数。ONNX 掩码中的零值不能证明跳过了计算。
+先以串行 FP64 检查各块末端，再验证完整轨迹。
 
-Measure attention, embedding, projections, FFN, recurrence and transitions in
-the current mixed graph. At 96 tokens, a 10× TTFT target is about 115 ms.
-The six attention layers alone took 133 ms. Accelerating recurrence alone
-cannot reach that target with all other costs unchanged. Retest multicore
-Prefill independently of the single-row results.
+分别测现有混合图的注意力、嵌入、投影、前馈网络（FFN）、递归和切换开销。
+96 个 token 下，TTFT 加速 10 倍的目标约为 115 ms，仅 6 层注意力就耗时 133 ms。
+其他开销不变时，单独加速递归达不到目标。多核 Prefill 需独立复测，不能从单行结果外推。
 
-### Explain the Decode gap
+<a id="explain-the-decode-gap"></a>
 
-- **State handling.** Extend the [three-layer ablation](../performance/qwen35-performance.md#recurrent-state-ablation).
-  Compare read-only, pass-through, layout changes and updates consumed inside
-  the graph. Check compiled nodes for eliminated work. FP16 storage with FP32
-  arithmetic is a diagnostic requiring long feedback validation.
-- **Dense execution.** Hold weight bytes and operations fixed. Compare a large
-  matrix-vector product, several smaller products, then add normalization and
-  state operations. Measure the cost per call and per byte, with the same
-  placements. File bytes divided by time are not measured DRAM bandwidth.
-- **Head parallelism.** Keep each DeltaNet head's projections, history and
-  state on its assigned core through the output projection. Count the initial
-  distribution, final reduction and full layer time. Compare with the joined
-  single-core graph. Preserve accumulation order or report numerical drift.
-  Require a full request win before transferring this design to Qwen4.
+### 排查 Decode 差距
 
-For planning only, the mixed request took about 2.435 s versus about 0.197 s
-for the historical Session. TTFT accounts for about 1.082 s of that 2.238 s
-gap. The rest occurs after the first prediction. With longer answers the
-one-time handoff amortizes, while each Decode step repeats. No long-context
-speedup has been established.
+- **状态处理**。扩展[三层消融实验](../performance/qwen35-performance.md#recurrent-state-ablation)，
+  比较只读、透传、布局变化和图内消费的状态更新。检查编译节点有无消除工作。
+  FP16 存储配 FP32 运算只作诊断，须验证长期反馈。
+- **稠密计算**。固定权重字节数、运算量和放置。比较一个大矩阵向量乘法、
+  多个小乘法，再逐步加入归一化和状态操作。测每次调用和每字节开销。
+  文件大小除以时间不能代表实测 DRAM 带宽。
+- **按头并行**。每个 DeltaNet 头的投影、历史和状态留在所属核，直到输出投影。
+  统计初始分发、最终归约和整层耗时，与单核合并图比较。保持累加次序，
+  或报告数值漂移。完整请求有收益后再移植到 Qwen4。
 
-## Four-card controls
+仅供规划，混合请求约 2.435 s，历史 Session 约 0.197 s，差约 2.238 s，
+其中 TTFT 相差约 1.082 s，其余出现在首次预测之后。长回答可摊薄一次性交接成本，
+每步 Decode 仍重复执行。尚无长上下文加速证据。
 
-See the [performance history](../performance/qwen4-history.md) for comparable
-generation results and the most informative layer tests.
-Use the [build and package guide](qwen4.md) for the runner and
-the [evidence map](../experiments/qwen4-phase-scaling.md) for C512. The original
-[paired comparison](../experiments/qwen4-decode-investigation-results.md#reproduction)
-used C128.
-The [pipeline](../experiments/qwen4-pipeline-results.md), [precision and placement
-tests](../experiments/qwen4-decode-results.md), [overlap study](../experiments/qwen4-decode-followup-results.md)
-and [critical path](../performance/qwen4-decode-gap.md) answer different questions.
-The [two-card screen](../performance/qwen4-decode-gap.md#two-card-screen) bounds the
-next hybrid experiment. Pipeline placement supplies capacity. Independent
-requests, known future positions and speculative decoding are separate workloads.
+<a id="four-card-controls"></a>
 
-## Before any future board work
+## 四卡对照
 
-Read [AGENTS.md](../../../AGENTS.md), [storage rules](storage.md), the local
-incident ledger and all relevant markers. Keep factory CMA and the primary
-RK3588 device path. Never restart archived queues. Use a fresh supervised
-plan with one board owner, predeclared budgets, verified deployment and
-per-core headroom, kernel monitoring and delayed release. Verify the boot,
-proxy identities and mappings, owners, thermals, DDR, kernel timeline, PCIe
-and storage. Follow [cold proxy and warm-run rules](../../../AGENTS.md#rk3588-and-rk1828)
-after reboot or proxy changes. Stop on new faults, stuck processes or
-failed release. Do not infer recovery from an application exit.
+[性能记录](../performance/qwen4-history.md)汇总可比的生成结果和有价值的层测试。
+[构建与打包指南](qwen4.md)说明执行程序，[证据索引](../experiments/qwen4-phase-scaling.md)
+说明 C512，最初的[配对比较](../experiments/qwen4-decode-investigation-results.md#reproduction)
+使用 C128。[流水线](../experiments/qwen4-pipeline-results.md)、
+[精度和放置](../experiments/qwen4-decode-results.md)、
+[重叠研究](../experiments/qwen4-decode-followup-results.md)与
+[关键路径](../performance/qwen4-decode-gap.md)各有不同目标。
+[双卡筛选](../performance/qwen4-decode-gap.md#two-card-screen)限定下一个混合方案的范围。
+流水线放置用于容纳更大模型。独立请求、已知未来位置和推测解码是不同负载。
 
-Preserve all holds, including direct fusion, the combined single-core head
-graph, failed wide Prefill runs and the repeated two-layer Qwen4 Session.
-The [joint W8 check](../performance/context-scaling.md#qualification) is specific to
-its boot, graph set and placement. Individual card checks alone do not qualify
-joint generation. Keep defaults unchanged.
+<a id="before-any-future-board-work"></a>
+
+## 后续上板前
+
+先读 [AGENTS.md](../../../AGENTS.md)、[存储规则](storage.md)、本机事故台账和相关标记。
+保持出厂 CMA 与主 RK3588 设备路径，禁止重启归档队列。使用新的受监护方案，明确唯一板卡
+使用者，预先确定预算，验证部署及各核余量，监控内核并检查延迟释放。核对启动记录、
+代理身份和映射、占用者、温度、DDR、内核时间线、PCIe 与存储。重启或更换代理后遵循
+[冷启代理和热测规则](../../../AGENTS.md#rk3588-and-rk1828)。
+新故障、进程卡住或释放失败时立即停机。应用退出不能证明设备已恢复。
+
+保留全部停机限制，包括直接融合、合并单核头图、失败的宽 Prefill 和重复两层的
+Qwen4 Session。[W8 联合检查](../performance/context-scaling.md#qualification)
+仅覆盖当次启动、图集合和放置。单卡分别通过不能证明联合生成合格。默认设置保持不变。

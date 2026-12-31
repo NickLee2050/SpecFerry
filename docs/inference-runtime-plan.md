@@ -1,157 +1,127 @@
-# Configurable inference runtime plan
+<a id="configurable-inference-runtime-plan"></a>
 
-Updated: 2026-11-11. Directory migration, initial configuration contracts and loading/runtime
-extraction are complete; native process supervision passed scoped SoC hardware acceptance.
-SoC OPT/Qwen whole-model regressions passed. EP acceptance for this migration is compilation-only
-at the user's request; hardware regression remains pending.
+# 统一推理框架与迁移取舍
 
-## Scope
+<a id="scope"></a>
 
-Build a lightweight C++ inference runtime around the existing OPT and Qwen implementations.
-Models supply explicit configuration and packages; shared code handles loading, generation,
-timing and resource ownership. Keep model state semantics, NP101 operators and execution-mode
-policies separate. This is not an arbitrary-model compiler.
+NP101与RK1828的主机工具、模型准备和执行流程已改用Rust。
+[开发指南](development.md)说明模块分工，[迁移记录](persistent-mode-migration.md)列出实测范围。
+此前C++执行器的板测成绩只用作历史对照。新执行器还需实机验收。
 
-Graph construction, Setup/Verify, RunGraph and token loops already run mainly in C++. Moving more
-logic from Python improves structure, dependencies and consistency; it does not by itself improve
-NPU throughput. Readability and acceptance matter more than line count.
+<a id="organization-and-dependencies"></a>
+<a id="python-and-c-responsibilities"></a>
+<a id="rk-reuse"></a>
 
-## Organization and dependencies
+## 公共逻辑与设备差异
 
-The [README](../README.md#repository-layout) shows the current tree and the
-[development guide](development.md) defines current responsibilities. Do not maintain a second
-copy of that tree here. The following rules govern further changes:
-
-- Root directories describe responsibilities: `framework`, `tools`, `tests`, `docs`, `cmake`.
-  Siblings use one classification axis; file suffixes identify languages.
-- Product modules use nouns: `cli`, `inference`, `models`, `devices`; add `io` only for real
-  shared file/package code. Avoid an unbounded `utils` or `common` module.
-- Operational tools use short verbs: `deploy/{export,pack,execute}`, `benchmark`, `validate`,
-  `format`. Keep `reference` for independent CPU implementations. There is no extra
-  `specferry_tools` package layer or parallel `scripts` tree.
-- Tests use `unit`, `integration`, `device`, with responsibility-based subdivisions;
-  `fixtures` and `support` hold small data and test-only helpers. Unit/integration checks do not
-  open the board; hardware tests remain explicitly enabled. Product code must not depend on helpers.
-- `cmake/targets.cmake` defines build relationships; `cmake/devices/np101` owns SDK/target
-  selection, and `cmake/toolchains` selects cross compilers and system-library roots.
-  Build configuration need not mirror every source directory.
-- Keep small command entries beside their tools. Update imports, build targets, formatting,
-  editor settings, tests and examples together when moving code. Do not retain duplicate imports.
-
-EP and SoC share model/operator code. CMake selects source files through `SPECFERRY_TARGET`,
-without preprocessor branches duplicating computation. Current API-specific differences live in
-`framework/devices/np101/api/{ep,soc}`; there is no separate `platform` directory. Runtime profiles still
-include model choices such as convolution coverage and embedding block size; move those into named
-execution plans later, without changing their behavior during a structural move.
-
-Future NP101 intermediate representation (IR) support starts separately under
-`framework/devices/np101/ir`, likely for SoC only. Do not create it before the vendor interface exists,
-assume it reuses API tensor ownership, or advertise every API/IR × EP/SoC combination. Existing
-Network Binary Graph (NBG) imports belong to the API implementation because they still execute
-through that SDK. Extract common code only after actual semantics and ownership agree.
-
-```text
-CLI → inference runtime → model adapter → NP101 operators/resources → vendor SDK
-                 ↘ file/package IO          API build selects EP or SoC
-
-independent supervisor → inference child process
-Python offline tools → exported packages
-Python deployment tools → C++ command entries
-```
-
-Models own network structure, weight names, precision and state semantics. Shared operators take
-explicit dimensions and tensor contracts. Do not force OPT attention KV and Qwen recurrent state
-into a universal state class. No empty directories or `.gitkeep` architecture placeholders.
-
-## Configuration boundaries
-
-| Category | Contents | Contract |
-|---|---|---|
-| Model specification | Family, layers, dimensions, vocabulary, precision, generation defaults | Derived from checkpoint/model adapter; retain supported-range checks. |
-| Package | Weight/NBG identities, ports, layout, shapes, source and SDK | Bound to real artifacts; configuration cannot change a fixed graph's meaning. |
-| Execution plan | Context capacity, prefill width, operator choices, state commit | Only implemented combinations; distinguish valid configuration from hardware acceptance. |
-| Request | Input, output limit, end-of-sequence behavior, supported generation policy, reset | Cannot restart a workload deadline; reject unsupported settings explicitly. |
-| Runtime policy | Preparation/execution budgets, observation, retries, memory margins | Constrained by device policy and authorization, with no general bypass switch. |
-
-Reuse manifests/JSON with versioned structures and explicit defaults. Model dimensions, SDK
-constants and runtime-policy limits belong to their respective modules; equal numbers do not
-justify a shared constant. Avoid a giant constants file. Separate options, artifact references
-and resource ownership.
-
-## Python and C++ responsibilities
-
-| Work | Destination | Boundary |
-|---|---|---|
-| Request parsing, execution options, results | C++ | Thin CLI; reusable validation in the runtime. |
-| Package structure, ports, budgets, SDK compatibility | C++ authoritative at execution | Exporters retain independent checks at their own trust boundary; share formats and tests. |
-| Loading, generation, lifecycle | C++ | Reuse validated operators and ownership; unify orchestration. |
-| Tokenization and text decoding | Existing implementation initially | Token-ID input is sufficient for the first step; assess native tokenizer compatibility separately. |
-| Process groups, readiness, timeouts, termination | Independent C++ supervisor | A stuck inference process must not supervise itself; blocked policy IO cannot delay its deadline. |
-| Deployment identity, kernel sampling, recovery/release acceptance | Existing independent Python policy adapter | Preserve audited device semantics and failure records; host numerical acceptance still required. |
-| Checkpoint processing, model interchange/graph export, CPU reference | Python | Preserve existing tooling and the independent numerical oracle. |
-| SSH deployment and experiment orchestration | Thin Python tools | Organize calls without duplicating model execution policy. |
-
-The long-term aim is a board inference path without Python, while retaining Python offline.
-Do not introduce another primary language without a concrete capability/toolchain benefit.
-The native watchdog is separate from the Python 3.9 standard-library policy adapter. Removing all
-board Python dependencies is a future scope, not a prerequisite for independent native supervision.
-
-## Refactoring targets
-
-| Target | Change |
+| 代码位置 | 共同约定和设备特例 |
 |---|---|
-| Shared IO | Extract named atomic-JSON and file-digest helpers; preserve different rules for ordinary files and deployment files that forbid symbolic links. |
-| Configuration | Follow Qwen `ModelOptions`; replace long positional OPT/layer arguments. |
-| Thin commands | Separate parsing, validation, preparation, execution and result handling; share execution contracts. |
-| Package loading | Reuse shape/type/port parsing; adapters retain layer order, tensor names and model-specific constraints. |
-| Results | Share timing definitions, atomic publication and release records; preserve model fields and consumer compatibility. |
-| Large modules | Separate OPT loading, prefill, decode and state management; keep model selection out of SDK profiles. |
-| Build/tests | Keep source-based EP/SoC selection and explicit dependencies; gradually free independent CPU contract tests from SDK dependencies. |
-| Comments/errors | Explain non-obvious SDK limits, commits and ownership. Errors identify stage/object and whether continued use is valid. |
+| [主机命令](../cli/) | 复用RK的命令解析、配置、任务调度、报告和分词框架。主机内直接调用库函数。远程边界、厂商工具和独立参考才用子进程 |
+| [推理逻辑](../framework/inference/) | 共享生成策略、历史检查、首词和解码计时。NP101按设备所需的方式拆分预填充、提交状态和重放历史 |
+| [模型](../framework/models/) | 按模型定义维度、精度、图顺序及端口。OPT和Qwen的主机准备与设备端读取使用相同的配置约束 |
+| [设备](../framework/devices/) | RK调用RKNN3。NP101对接SDK，区分EP的主机调用和SoC的本地内存与部署。张量、上下文与图的释放顺序由适配器管理 |
+| [监护](../framework/supervision/) | 进程和时限控制独立于推理。各平台单独判断健康、资源释放和恢复条件 |
 
-## Delivery order
+保留的Python只负责调用厂商工具、上游模型或独立数值参考。使用独立计算路径可以发现导出与执行共同犯的错误。
+C接口通过SDK头文件生成绑定，少量编译探针验证布局和链接。工具选择见[第三方库](library-reuse.md)。
 
-| Stage | Deliverable | Minimal acceptance |
-|---|---|---|
-| 0. Directory migration | ✅ Sources, tools, tests, imports, build, editor and documentation paths migrated; ignores updated | 142 Python tests, four C++ CPU tests, 18 command entries, both builds and SoC OPT/Qwen whole-model regressions passed. EP hardware pending. |
-| 1. Configuration/contracts | ✅ OPT execution/artifact objects, shared Qwen preparation options and optional JSON recipe; ownership and version boundaries documented | Offline CLI equivalence/rejection tests and both builds. Native formats unchanged; extracting standalone IO waits for loader/supervisor work. |
-| 2. Loading/thin entries | ✅ Shared C++ token/options parsing and reports, model-specific validated requests, thin command entries; unchanged native command/package contracts | Five CPU tests, 48 Python compatibility tests and both builds passed. |
-| 3. Shared runtime | ✅ Model execution sessions reuse token scheduling/reporting; graph construction split from state/runtime; no universal state abstraction | Unchanged model bodies/storage order; one OPT and Qwen SoC request passed numerics, bitwise snapshot comparison, timing, memory and release. See status for scope. |
-| 4. Supervisor/deployment | ✅ Scoped SoC acceptance: native process supervision and verified companion deployment; Python device policy retained explicitly | 54 Python tests, five C++ tests and both builds pass. OPT/Qwen regressions preserve tokens/state bitwise and sampled pool peaks; no new faults. EP hardware pending. |
+<a id="configuration-boundaries"></a>
+<a id="current-format-only"></a>
+<a id="no-sha256"></a>
 
-Each stage must be independently reviewable and committable. Do not mix directory moves with
-operator/performance changes. Audit/configuration/IO work can proceed independently once interfaces
-are settled; do not simultaneously refactor all callers of an unsettled interface. Keep model/state
-splits separate from supervisor migration to make regressions diagnosable.
+## 当前格式和验证边界
 
-## Main-branch and documentation policy
+- 主机生成模型与请求清单，设备执行器读取同一套字段。NP101共享清单见[产物](../framework/inference/artifacts.rs)。
+  请求、部署和输出各自有独立版本。旧包按其来源重新准备，不自动猜测缺失字段。
+- RK清单用`payload.tsv`记录文件长度和相对路径。Qwen4的`package.tsv`统一显式携带容量，
+  短上下文与长上下文共用第二版表头。只替换部分文件的补丁需与完整基包配合核验。
+- 按[长期规则](../AGENTS.md#no-sha256)移除项目中的SHA-256实现、调用、字段及兼容解析。
+  保留第三方工具固有的安全检查。拒绝缺失、多余、重复或越界的文件，核对来源、长度、形状、精度及版本。
+  标识符只区分发布实例。即使长度和格式均正确，仍可能发生同长度的数据损坏。
+- 推理前核对请求与参考的输入，续写时检查实际输出历史。状态失效后拒绝续接。涉及设备时，
+  还要核实SDK、内存、设备独占、内核、时限和资源释放。
 
-Include `docs/`, `AGENTS.md` and `TODO.md` in the main branch. Use English technical text and Chinese summaries per AGENTS.md. Preserve vendor originals and immutable historical evidence in their original language.
+<a id="host-parallelism"></a>
 
-| Material | Policy |
+## 计算与构建并行
+
+fpga02当前有40个物理核、80个逻辑CPU，支持AVX-512F。新主机按实际可用CPU决定并行度。
+不按单机核数写死参数，不为增加占用而并行有先后依赖的设备调用。
+
+| 工作 | 实现与限制 |
 |---|---|
-| README, usage, architecture, tests | Keep concise supported behavior, prerequisites and working entry points. |
-| AGENTS.md | Keep shared coding, acceptance and device-safety rules. Read operator-specific host and access settings from the ignored local instructions. |
-| TODO.md | Keep unfinished deliverables, dependencies, acceptance and reopening conditions; do not present plans as capabilities. |
-| This plan | Mark implementation status; fold completed architectural decisions into the development guide rather than maintaining duplicates forever. |
-| Status and incident records | Keep decision-relevant conclusions, limits and traceable evidence. Original incident narratives may be archived unchanged with an English operational index. |
-| Weights, SDKs, raw logs, deployment cache | Keep outside source control; document production/acquisition and identity checks. |
-| Editor configuration | Team-shared settings only; local interpreter preferences are not runtime requirements. |
-| Credentials and local assistant/proxy state | Keep out of main; use precise ignores rather than ignoring all dotfiles. |
+| [权重转换](../cli/deploy/weights.rs) | Rayon把互不重叠的输出分给不同任务，分段读写，保留向量尾部和特殊值检查 |
+| [CPU参考投影](../cli/deploy/reference.rs) | 单行输入按输出通道并行，支持时用AVX-512F。多行和通用路径交由faer。避免外层任务各开满线程 |
+| [NP101离线编译](../cli/deploy/np101/compiled.rs) | 独立层分目录，单进程使用两个数学库线程。进程数同时受CPU、实际可用内存和待处理层数限制。每进程预算3 GiB，保留2 GiB给系统 |
+| CLI与执行器 | CMake使用Ninja，Rust由Cargo默认并行编译。同一输出目录共享增量缓存。编译并行不代表设备可以并行验图 |
 
-`.cache`, `.ruff_cache`, `build` and `demo` are ignored; exact ignores were added for `.agents`,
-`.codex`. The unused `tests/repro` directory was removed. The user removed the empty `.aws`
-directory; no ignore rule remains for it. Shared `.vscode` files remain tracked. Adding an
-ignore does not untrack files or remove secrets from history. No license or secrets audit is claimed;
-review personal paths, network details and vendor redistribution rights before external publication.
+不以占满CPU作为测试结果。端到端收益需在相同环境、输入和精度下测量。
 
-## Preservation requirements
+<a id="refactoring-targets"></a>
+<a id="cleanup-inventory"></a>
+<a id="cleanup-by-module"></a>
+<a id="cli-simplification"></a>
 
-- Keep accepted operator selection, construction order, tensor bindings, state commits and SDK release order.
-- Preserve deployment hashes, runtime metadata, recovery gates and deadlines; AGENTS and the ledger remain authoritative.
-- Rebuild deployment records when source/binary identities change; never edit frozen evidence to avoid verification.
-- Do not prebuild thread pools, parallel Verify, RPC, graph languages or plugin loaders.
-- Keep current model command behavior initially. Any CLI consolidation needs explicit migration instructions.
-- Before each later stage, settle option granularity, native tokenizer scope, package compatibility and supervisor ownership; do not create speculative scaffolding.
+## 整理与统计
 
-The primary benefit is maintainability. Runtime speed claims still require separate whole-model evidence.
+移除旧Make入口、独立C/C++执行器和监护、旧Python包与转发脚本。常用命令保留
+`compile`、`bench`、`analyze`、`manage`和`help`。当前调用方式见[工作流](cli/workflows.md)。
+清理优先消除重复行为和无人调用的兼容路径。统计源文件、行数、删除的重复职责和保留理由时分别记录。
+“减少约一半冗余”只用于选择整理范围，不能将语言替换、删除测试或缩减文档直接计为消除冗余。
+
+<a id="test-review"></a>
+<a id="test-interface"></a>
+<a id="minimal-verification"></a>
+
+## 测试取舍与最小验证
+
+| 风险 | 保留的证据 |
+|---|---|
+| 旧入口消失后调用错误 | 删除只检查旧脚本路径或构造参数的测试。CLI测试核对帮助、退出码、文件和报告，纯逻辑直接调用Rust库 |
+| 错误接受输入 | 有效样本和能命中特定错误的反例。包括截短文件、等长错误提示、错误容量、非法精度、重复路径和无效部署 |
+| 历史或缓存错位 | 续写和重放、已有末词只消费一次、失效后拒绝续接、重置。K与V使用不同内容，保留单侧交换的反例 |
+| 设备输出读取 | 复用原有请求和CPU参考。完整模型检查可同时核对最后一次词表分数和两份KV。独立图与整模各自检查端口和状态 |
+| 超时及误放行 | 用真实本地子进程测就绪、超时和退出。用保存的日志或合成状态检查故障策略。普通测试不得接触设备 |
+| 计算错误 | 以标量参考核对向量结果，以独立ONNX参考核对连续块和状态。离线通过不推断SDK执行和板卡性能 |
+
+Rust测试自动发现。设备检查需明确选择并由监护程序执行，不能让本地测试调度器同时操作设备。
+见[测试入口](../tests/README.md)和[工具分工](library-reuse.md#testing)。
+
+<a id="delivery-order"></a>
+<a id="migration-sequence"></a>
+
+## 交付顺序
+
+顺序和暂停条件见[施工记录](persistent-mode-migration.md#stages)。先确认当前格式及离线证据，
+再用获准的设备单独验收。更新设备程序后重建相应部署，不改动旧实验记录。
+
+<a id="main-branch-and-documentation-policy"></a>
+
+## 主分支与文档规则
+
+主分支包含 `docs/`、`AGENTS.md` 和 `TODO.md`。按 AGENTS.md 使用简体中文维护项目文档。
+厂商原件和不可变历史证据保留原文。
+
+| 材料 | 规则 |
+|---|---|
+| README、用法、架构和测试 | 简明说明已支持的行为、前提条件和可用入口。 |
+| AGENTS.md | 保留共用编码、验收和设备安全规则。操作人员专用的主机和访问设置从未纳入版本控制的本机说明读取。 |
+| TODO.md | 记录未完成的交付、依赖、验收和重启条件。计划中的能力不得写成已实现。 |
+| 本计划 | 标注实施状态。已确定的架构决策并入开发指南，避免长期重复维护。 |
+| 状态和事故记录 | 保留影响决策的结论、限制和可追溯证据。事故原文可原样归档，另附中文操作索引。 |
+| 权重、SDK、原始日志和部署缓存 | 不纳入源码管理。说明生成或获取方法及身份核验步骤。 |
+| 编辑器配置 | 仅保留团队共用设置。本机解释器偏好不构成运行时要求。 |
+| 凭据和本机助手或代理状态 | 不放入主分支。添加精确的忽略规则，避免忽略全部点文件。 |
+
+<a id="preservation-requirements"></a>
+
+## 必须保留的约定
+
+- 保留已验收的算子选择、构建顺序、张量绑定、状态提交及 SDK 释放顺序。
+- 保留部署结构检查、运行时元数据、恢复前提和时限。所有路径遵守长期禁用规则。
+- 源码或二进制身份变更后，待允许正式部署时重新生成部署记录。不得修改冻结证据规避验证。
+- 主机并行资源按任务创建和释放。板端不预建线程池、不并行 Verify，不引入无需求的 RPC 或插件加载器。
+- 两平台只维护现行命令与格式，说明新调用方式及按需处理旧资料的方法。
+- 选项划分、原生分词器范围、设备格式和监护职责按实际需求确定。
+
+主要收益是提高可维护性。若要说明运行速度有改善，仍需单独的整模证据。

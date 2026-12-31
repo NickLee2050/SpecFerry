@@ -1,83 +1,191 @@
-# NP101 device recovery
+<a id="np101-device-recovery"></a>
 
-Use this guide before board execution. EP (PCIe endpoint) runs on the host; SoC
-(system on chip) runs on the board. See [getting started](getting-started.md) for
-supported commands and [validation status](np101-status.md) for accepted configurations.
-Past successes and automatic driver recovery do not establish current device health.
+# NP101设备恢复
 
-## Before and after execution
+EP模式由主机通过PCIe控制，SoC模式在板上运行。上板前核对[操作步骤](getting-started.md)
+和[已验证配置](np101-status.md)。以本次检查判断设备状态，过往成功记录仅供参考。
 
-- Read the complete boot kernel log, board boot identity, recovery marker and device
-  ownership. Confirm that the previous process exited and driver memory allocations
-  returned to their recorded baseline. A clean log tail alone is insufficient.
-- Use fixed binary, compiled graph and SDK identities. A changed deployment requires
-  full payload verification; deployment records do not certify device health.
-- Run serially through the supervised entry points with a fixed deadline. Bare native
-  binaries do not provide the complete fault gate. Terminate a failed child and preserve
-  its marker, logs and incomplete deployment before considering another attempt.
-- Require numerical, execution and resource-release checks, then delayed kernel
-  observation. Correct tokens alone do not establish successful acceptance.
+<a id="before-and-after-execution"></a>
 
-## Fault handling
+## 运行前后检查
 
-| Observation | Required action |
+- 读取本次启动的完整内核日志、启动ID、恢复标记和设备持有者。确认旧进程已退出，
+  驱动内存占用已恢复到记录的基线。
+- 固定可执行文件、编译图和SDK版本。部署变更后重新完整校验文件，并单独检查设备健康。
+- 经监督器串行运行，预设时限。不要绕过监督器直接运行模型程序。
+  出错时终止失败进程，保留标记、日志和未完成的部署。
+- 核验数值、执行和资源释放，再观察延迟出现的内核错误。仅选词正确不足以通过验收。
+
+### Rust 监护程序的检查范围
+
+- EP 用 `specferry bench np101 ep` 或 `specferry bench np101 check`。两者从预检到
+  退出后的延迟检查全程持锁。主机须能读取本次启动的完整内核日志，并用 `fuser` 查清
+  `/dev/galcore` 的持有者。经授权的 `--sudo-read-only` 仅用于 `journalctl`。
+  `--prepare-only` 只预览命令和检查相应输入，不检查当前硬件，也不启动监护进程。
+- SoC 用 `specferry bench np101 deploy`、`run` 和 `collect`。
+  主机要能用 `sudo -n journalctl` 读取本次启动的内核日志，并确认未启用 EP 驱动。
+  板端要有从启动首行起完整的 `dmesg`、`/dev/kmsg`、驱动内存计数及可读的块设备状态。
+  初次部署和看门狗还需可写可执行的 tmpfs。设备检查或日志读取失败时停止操作。
+- 板上监护进程独立于 SSH 连接，持锁管理子进程组、就绪信号和时限。若连接中断，
+  用 `specferry bench np101 collect BUNDLE --output RUN` 继续取回同一次运行的证据。
+  保留原目录、会话、未完成传输和两端标记。禁止在运行状态未知时重发 `run`。
+  只有部署、运行和证据编号吻合，板端退出、资源释放、延迟日志、主机检查、
+  数值及两端验收均通过后，才能结束本次监护。不得据此自动解除此前的停机。
+
+<a id="fault-handling"></a>
+
+## 故障处理
+
+| 现象 | 处理方式 |
 |---|---|
-| NP hang (accelerator execution stall) | Stop the run; assess the bounded SoC retry conditions below. |
-| EDMA (direct-memory-access) timeout, kernel BUG/Oops, page fault, watchdog or driver stop/dump | Stop board work and investigate; these are not isolated-hang retry cases. |
-| SDHCI (SD-card host controller) timeout, EXT4 filesystem error or block IO error | Stop board work, preserve incomplete deployments and establish storage integrity before resuming. |
-| Stuck process, remaining device owner or unreleased memory | Stop board work; do not launch another process over unresolved resources. |
-| Software or numerical failure without a device fault | Preserve the failed result and marker; correct the specific issue and use an explicitly scoped diagnostic retry. |
+| NPU卡死（NP hang） | 立即停止故障负载，暂停该板队列。区分[SoC自主恢复](#soc-watchdog)和[EP人工恢复](#retry-and-recovery)。 |
+| EDMA超时、内核BUG或Oops、页错误、意外看门狗事件、驱动停机或故障转储 | 停止板上任务，查明原因。不能按单独的NPU卡死直接复位续测。 |
+| TF卡控制器（SDHCI）超时、EXT4文件系统或块IO错误 | 暂停负载和部署，保留未完成的文件和标记，按[存储恢复检查](#tf-recovery)处理。 |
+| 进程阻塞、设备仍被占用或内存未释放 | 暂停该板，先核对进程和资源，禁止叠加新负载。 |
+| 仅软件或数值检查失败 | 保留失败结果和标记，修复后按授权范围进行诊断复测。无需因此复位。 |
 
-`Waiting for HDMA Transfer...` alone is not a timeout. With driver fault dumping enabled,
-`GPU DRV CONFIG` and `Stop driver to keep scene` are fault signatures. Do not ignore an
-entire error class: an accepted baseline may acknowledge only exact recorded occurrences.
+仅出现`Waiting for HDMA Transfer...`不能判定超时。开启驱动故障转储时，
+`GPU DRV CONFIG`和`Stop driver to keep scene`是故障信号。
+仅可识别已确认的、与记录精确匹配的历史事件，不能忽略整类错误。
 
-## Deadlines
+<a id="tf-recovery"></a>
 
-| Scope | Preparation | Execution | Post-exit observation |
+### TF卡恢复检查
+
+仅出现存储故障时，先保存完整内核日志、启动标识、挂载状态、块设备统计和文件系统错误计数。
+在有限时间内等待自然恢复，再复查上述记录及进程、设备资源的释放情况。
+不要直接复位、重跑模型或用写入压测探测恢复。同时发生NPU卡死时，先停负载并留证，
+存储安全未确认前不触发看门狗。
+
+单次SDHCI超时可能自行恢复。确认没有新增异常后，可对已知文件做小范围只读核验。
+恢复执行前须重新完整核验受影响的部署并遵守原有故障标记要求。
+出现EXT4或块IO错误时，还要单独确认文件系统和数据完整性。
+持续超时、只读挂载、校验失败或证据不足时，保持停测并通知用户。
+存储恢复不能解除其他故障的停机限制。
+
+部署时检查根分区可写和可用空间，并要求
+`/sys/fs/ext4/mmcblk0p2/errors_count` 为零。板端接收载荷时分块写入，
+每块至多 1 MiB，写入前复查内核。新故障会中断传输，保留已写数据。
+`specferry bench np101 deploy BUNDLE --verify-only` 可复核已传完的文件清单、
+字节数、权限、格式和 SDK，不能证明内容逐字节相同。本次启动的故障仍在日志中时，
+该命令也会拒绝通过。诊断参数不能代替受影响文件的完整性检查。
+
+<a id="deadlines"></a>
+
+## 固定时限
+
+| 适用范围 | 准备 | 执行 | 退出后观察 |
 |---|---:|---:|---:|
-| Formal SoC OPT | ≤240 s | ≤300 s | ≥10 s |
-| Formal SoC Qwen | ≤240 s | Default 300 s; explicitly selected limit up to 600 s | ≥10 s |
-| EP / unphased diagnostics | Combined child lifetime ≤300 s | Included in combined limit | EP ≥45 s; SoC ≥10 s |
+| SoC正式OPT | ≤240 s | ≤300 s | ≥10 s |
+| SoC正式Qwen | ≤240 s | 默认300 s，启动前可明确选择至多600 s | ≥10 s |
+| EP及不分阶段的诊断 | 子进程合计≤300 s | 计入合计时限 | EP ≥45 s，SoC ≥10 s |
 
-The readiness signal starts the execution budget once for the entire workload; requests
-cannot restart it. Never extend a running deadline. Deployment verification is separate
-from model preparation. After timeout, terminate and preserve evidence before retrying.
+部署校验与模型准备分开。就绪信号只启动一次执行计时，所有请求共用。运行中不得延期。
+超时后终止进程并保留证据。SoC曾在退出约33 s后出现内核Oops，下一次启动前仍须重读完整内核日志。
 
-The shorter SoC observation can miss a previously observed recovery Oops about 33 s after
-exit. Read the complete kernel again before the next run, even after a clean observation.
+<a id="retry-and-recovery"></a>
 
-## Retry and recovery
+## 复位与续测
 
-SoC may retry an isolated NP hang only after the failed process exits, device owners and
-memory allocations are released, and delayed observation finds no further fault. Preserve
-all incident markers. This exception neither clears the recovery gate nor applies to EP,
-storage errors, other kernel faults or stuck processes.
+每次启动负载前检查硬件。新发卡死或前次卡死尚未确认恢复时，停止该板负载和队列。
+保存完整内核日志、启动ID、故障标记、最后完成的调用、在途操作和资源状态。
+后台和持续运行的实验也遵循此流程。驱动报告自动恢复、SSH重新连通或进程退出都不能单独证明恢复。
 
-Stop after three consecutive hang failures of the same experiment, counting the first.
-Renaming or shortening it does not reset the count. Only complete acceptance resets the
-consecutive failure count; it never erases incident history. Investigate offline after the limit.
+EP模式仍须通知用户给板卡断电重启，确认后再做恢复对照。无需重启主机。
+不可恢复已退役的卷积检查或擅换厂商卷积、旧模型。更换对照须事先约定。
+EP恢复对照失败先查原因。故意复现卡死仍须明确授权并提前告知可能需要断电。
 
-Clearing a gate requires confirmed board power cycling, agreed recovery controls, numerical
-and execution acceptance, resource release and the delayed checks above. A host cold restart
-is not required, and a changed host boot ID or a soft restart alone is not proof of recovery.
-Explicit diagnostic exceptions apply only to their recorded scope and do not clear old gates.
-Archive markers only after all recovery conditions pass. If local evidence is missing, do not
-infer a clean device or invent an exception; establish a new recovery baseline with the operator.
+### 有保留标记时的诊断
 
-Do not restore retired convolution controls or silently substitute vendor convolution or
-frozen model tests. Both have failed on confirmed cold boots. Replacement controls need
-operator agreement; an EP control that fails after recovery needs new analysis before retrying.
-Intentional hang reproduction requires explicit authorization and a board power-cycle reminder.
+- EP 仅在用户确认已给板卡断电重启后，才能为约定的独立对照选择
+  `bench np101 ep --board-power-cycled`。不要求主机启动 ID 改变。
+  `--numerical-diagnostic` 仅用于同一启动、已完整释放、进程和内核检查正常的
+  单纯数值失败，诊断成功仍保留原标记。两选项互斥，均须预先准备独立参考。
+  常驻 OPT 和 `check` 探针不提供这两种恢复入口。
+- SoC 的 `bench np101 run --diagnostic-baseline FILE` 只用于明确授权的诊断。
+  文件须记录授权说明、当前板端启动 ID、本次部署编号、两段时限、内核事件和两端原标记。
+  主机须有对应的待处理记录，进程命名空间和标记须匹配。板端有旧标记时须已释放资源，
+  同一启动不能残留未解决的故障。当前内核记录只接受无故障，或与已复核的单次历史
+  `mmc0: Timeout waiting for hardware cmd interrupt.` 连时间戳完全匹配。
+  不允许豁免 NPU 卡死、其他故障或新增事件。诊断通过仍保留原标记。
 
-## Incident evidence
+<a id="soc-watchdog"></a>
 
-Keep local incident records and raw logs outside published source, separately from runtime
-markers. Record each event's boot and artifact identities, input/graph configuration, last
-completed and outstanding SDK calls, kernel timestamps, exit/release checks, recovery decision
-and evidence locations. Distinguish observed facts from hypotheses. A later passing run does
-not turn an earlier failure into acceptance.
+### SoC看门狗复位与续测
 
-Detailed local records are not a runtime dependency. The runner enforces machine-readable
-markers and health checks, not the existence of a Markdown file. Maintain published findings
-in [SDK and driver findings](np101-sdk-driver-validation-report.md), without per-run diaries.
+1. **先判断能否安全复位。** 用户允许对单独的NPU卡死使用已验证的板载硬件看门狗，
+   无需逐次确认。先确认板卡独占、负载安全退出、无其他使用者，核对内核、存储和设备状态。
+   用户要求保留现场、故障混杂或证据不足时，不触发复位。
+2. **只复位目标板。** 核对当前启动ID、硬件身份和看门狗初始状态。
+   单次工具须绑定当次启动，禁止重放旧命令或绕过检查。先完成文件系统同步和根分区只读重挂载，
+   再触发一次复位。限定重连时间，结果不明时不得重复触发。
+3. **验证恢复。** 确认板端进入新启动，核对根分区读写状态、完整内核、内存布局、驱动、
+   存储、设备持有者和资源基线。沿用约定的已知正常对照，检查执行、数值、释放及至少10 s
+   的延迟日志。正式续测前再查完整内核。对照失败或无法确认硬件恢复时，停板留证并通知用户。
+4. **按故障范围继续。** 恢复通过后保留已完成结果，从完整初态重做中断项或继续独立任务。
+   同一负载或同类故障复发时，暂停原样重跑，先定位、修复或绕开，再验证受影响的最小负载。
+   问题仅限某项且暂时无法解决时，停该项及其依赖，确认板卡健康后继续其他任务。
+   不同负载反复触发故障、无法排除设备异常时，停板排查，禁止循环复位。
+
+未满足全部恢复条件前保留故障标记。明确授权的诊断例外只覆盖指定范围。
+本机证据缺失时先确认恢复基准，不能推定设备正常。一次对照仅覆盖所测范围。
+
+<a id="watchdog-tool"></a>
+
+### 使用看门狗工具
+
+仅适用于已验证的NP101 SoC镜像、已固定主机密钥的SSH别名`np101`和配套RISC-V工具链。
+在主机仓库根目录构建SoC运行时。先用新的记录目录执行只读检查。
+迁移后的Rust程序已通过交叉链接和离线策略检查。尚未在板上验证，不能把离线检查
+当作本次设备健康或复位成功的证据。
+
+```sh
+specferry compile program --name runtime --target np101-soc
+record=".cache/reports/np101-watchdog-$(date +%Y%m%d-%H%M%S)"
+specferry bench np101 watchdog inspect "$record"
+```
+
+检查使用主机交叉编译的 `specferry_supervise`。主机检查程序的ELF架构、长度和执行权限，
+板端在可执行的内存文件系统（tmpfs）中接收程序，打开后先删除目录项，再通过文件描述符执行。
+若没有可用的tmpfs、缺少板端工具或程序身份不符，停止操作，不在TF卡上安装替代程序。
+[寄存器检查](../framework/supervision/np101/watchdog_mmio.rs)核对板型、设备树地址、
+看门狗型号及禁用状态。
+检查通过只能说明当时可读取寄存器。**仅当已按上节判定为单独的NPU卡死且允许复位时**，
+在检查后的120 s内使用相同记录目录单独执行下列命令。
+
+```sh
+specferry bench np101 watchdog reset-once "$record"
+```
+
+[主机工具](../cli/np101/watchdog.rs)要求两端故障标记、启动ID、部署编号、
+内核时间戳、资源释放和只读检查结果一致。[板端检查](../framework/supervision/np101/watchdog.rs)
+还会拒绝额外登录、其他使用者、阻塞进程和异常文件系统。已核验恢复的单次历史存储超时
+须在本次负载启动前就有完整记录，不能豁免新增错误。
+
+空闲检查发现进程处于不可中断等待（D状态）时，原快照额外包含 `blocked_details`。
+按PID记录进程名、首次读到的 `stat`、等待位置和可用的内核栈，同时记录启动后时间、
+TF卡块设备统计和中断计数。可选文件无法读取时对应字段为 `null`，仍停止操作。
+查看主机上的 `board.json` 或实验的 `*.idle.json`，结合原有的完整内核日志判断。
+复位前复查若阻塞，另存 `blocked-before-reset-*.json`。若只在板端持锁复查时发现，
+快照随操作日志返回。此检查不写TF卡，不在推理中增加采样，也不凭一次D状态判定NPU卡死。
+
+首次检查需保留从本次启动到负载运行前、退出观察结束及当前时刻的完整内核记录。
+板端在最后一次读取内核日志之前打开 `/dev/kmsg`，将同一读取位置交给复位程序。
+同步、只读重挂和启用前若发现新故障或日志丢失，停止复位。部署和仅校验部署的命令
+都与看门狗共用主机设备锁。其他主机或手工访问仍须单独排除。
+
+每次板端启动最多尝试一次。触发后主机限时检查新启动，保留尝试记录和故障标记。
+即使 SSH 超时，也会保存已收到的程序输出。超时本身不能说明复位是否成功。
+未能确认重启时禁止再次触发。看门狗启用后如系统仍运行，根分区可能保持只读。
+工具不会加载驱动、清除标记或自动重跑模型。先完成上节规定的恢复对照。
+
+<a id="incident-evidence"></a>
+
+## 故障记录
+
+本地台账、原始日志与运行标记分开保存，不提交到公开源码。记录每次故障的启动和产物标识、
+输入与图配置、最后完成和未完成的SDK调用、内核时间线、退出与释放检查、处理决定及证据位置。
+区分事实和推测，后续通过不改变此前的失败记录。
+
+监督器检查机器可读的标记与设备状态，不依赖本地台账文件。
+仅将可复用的结论写入[SDK和驱动记录](np101-sdk-driver-validation-report.md)。
