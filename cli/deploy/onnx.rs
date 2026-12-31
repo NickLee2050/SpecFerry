@@ -349,7 +349,7 @@ fn infer(
     "Where" | "ScatterND" => 3,
     "Add" | "Sub" | "Mul" | "Div" | "Equal" | "MatMul" | "Gemm" | "Reshape" | "Gather"
     | "GatherND" | "TopK" => 2,
-    "ReduceSum" if inputs.len() == 2 => 2,
+    "ReduceSum" | "Unsqueeze" if inputs.len() == 2 => 2,
     "Slice" if inputs.len() == 4 => 4,
     "Slice" => 5,
     "Concat" => inputs.len(),
@@ -494,7 +494,15 @@ fn infer(
       return Ok(outputs);
     }
     "Unsqueeze" => {
-      let [a] = attr("axes")?.ints.as_slice() else {
+      let axes = if inputs.len() == 2 {
+        if inputs[1].0 != I64 || attr("axes").is_ok() {
+          return Err("Expected one INT64 axes input".into());
+        }
+        index(1)?
+      } else {
+        attr("axes")?.ints.as_slice()
+      };
+      let [a] = axes else {
         return Err("Expected one new axis".into());
       };
       out.1.insert(axis(*a, rank + 1)?, 1);
@@ -594,6 +602,22 @@ pub fn validate(graph: &GraphProto) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn unsqueeze_accepts_one_axis_source() -> Result<()> {
+    let mut g = Graph::default();
+    g.input("rows", F32, &[1, 8, 32]);
+    let axes = g.integers("axis", &[1]);
+    g.node("Unsqueeze", &["rows", &axes], "mask", &[]);
+    g.output("mask", F32, &[1, 1, 8, 32]);
+    let mut model = g.finish("mask")?;
+    model.opset_import[0].version = 17;
+    model.graph.mut_or_insert_default().node[0]
+      .attribute
+      .push(ints("axes", &[1]));
+    assert!(validate(&model.graph).is_err());
+    Ok(())
+  }
+
   #[test]
   fn graph_keeps_source_axes_and_checks_inferred_ports() -> Result<()> {
     let dir = tempfile::tempdir()?;
