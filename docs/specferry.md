@@ -18,7 +18,7 @@ cmake --build --preset cli
 `FILTER=workspace_filters_and_format_preview_are_read_only cmake --build --preset test-cli`按名称筛选，零匹配报错。
 只有Release构建成功后才[发布入口](workspace.md#构建目录)，测试和调试均不替换正式程序。
 
-配置时从PATH选择Cargo并优先选用较新版本的系统Clang。保留ccache包装，无需每条命令设置CC或CXX。
+配置时按 PATH 顺序查找同目录的 Cargo 和 rustc，缺少合适版本时按版本从高到低查找 `/usr/lib/rust-*/bin`。两者都须满足 `cli/Cargo.toml` 的最低要求。优先选用较新版本的系统 Clang。保留ccache包装，无需每条命令设置CC或CXX。
 未设置`CARGO_HOME`时可复用已有的`.cache/specferry/cargo/registry`依赖缓存。
 外层构建随后读取`.specferry/local.toml`中的`[host]`，以显式设置优先。
 更换编译器或PATH后重新运行`cmake --preset cli`。在已取得依赖的环境下可设置`CARGO_NET_OFFLINE=true`。
