@@ -7,6 +7,15 @@ publish = false
 [lib]
 path = "lib.rs"
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+rstest.workspace = true
+proptest.workspace = true
+
 # Offline tools consume the CPU contracts without linking a board SDK.
 [[bin]]
 name = "specferry_rk1828_qwen4_state"

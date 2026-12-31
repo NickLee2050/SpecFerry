@@ -93,6 +93,13 @@ impl<'a> GenerationPolicy<'a> {
     })
   }
 
+  pub(crate) fn valid(self, id: u32) -> bool {
+    id < self.vocabulary
+  }
+  pub(crate) fn is_stop(self, id: u32) -> bool {
+    self.stop_ids.contains(&id)
+  }
+
   pub fn capacity(self) -> usize {
     self.capacity
   }
