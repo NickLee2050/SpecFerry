@@ -5,8 +5,8 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use tempfile::tempdir;
 
-#[path = "../../../support/np101/mod.rs"]
-mod support;
+#[path = "../../../support/np101/fixture.rs"]
+mod fixture;
 
 const ID: &str = "a00102030405060708090a0b0c0d0e0f";
 
@@ -68,10 +68,10 @@ fn binary_fixtures_preserve_nontext_bytes_and_fail_truncation() -> Result<()> {
     .collect();
   fs::write(dir.path().join("bits.bin"), &data)?;
   assert_eq!(
-    support::read_bytes(dir.path(), "bits.bin", data.len())?,
+    fixture::read_bytes(dir.path(), "bits.bin", data.len())?,
     data
   );
-  assert!(support::read_bytes(dir.path(), "bits.bin", data.len() + 1).is_err());
+  assert!(fixture::read_bytes(dir.path(), "bits.bin", data.len() + 1).is_err());
   assert!(fs::write(dir.path(), data).is_err());
   Ok(())
 }

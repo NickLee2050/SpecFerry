@@ -34,6 +34,16 @@ CLI 测试可用 `FILTER` 按名称筛选，覆盖打包、来源和端口、CPU
 NP101 目标另需匹配的 SDK。EP 在主机测试模型与数据约定，SoC 只交叉编译测试。
 这些命令均不打开 NP101。
 
+检查可选探针时也要编译测试目标，避免条件编译隐藏设备程序共用的函数。
+在 NP101 开发主机上分别检查 EP 和 SoC，以下命令只做静态检查，不启动探针。
+
+```sh
+specferry manage env --target np101-ep --exec -- cargo check -p specferry-np101 \
+  --release --locked --all-targets --features device-checks
+specferry manage env --target np101-soc --exec -- cargo check -p specferry-np101 \
+  --release --locked --all-targets --features device-checks --target riscv64gc-unknown-linux-gnu
+```
+
 ### 独立的分块递归检查
 
 在含ONNX和NumPy的参考环境中运行`python -I -B tests/integration/onnx_reference.py`。

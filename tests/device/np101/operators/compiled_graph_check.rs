@@ -131,7 +131,7 @@ impl Fixture {
           .iter()
           .map(|port| {
             let name = format!("{prefix}.{}.bin", port.name);
-            support::read_bytes(&directory, name, port.spec.bytes()?)
+            support::fixture::read_bytes(&directory, name, port.spec.bytes()?)
           })
           .collect()
       };
