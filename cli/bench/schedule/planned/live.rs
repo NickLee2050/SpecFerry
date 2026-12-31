@@ -436,7 +436,7 @@ prefill_seconds=10
       let caps = worker.join().unwrap();
       assert_eq!(caps.get(1).copied(), expect);
       assert_eq!(result.skipped.len() + caps.len(), 2);
-      assert_eq!(caps.first().is_none(), seconds == 1);
+      assert_eq!(caps.is_empty(), seconds == 1);
       assert!(!root.join("output/accepted.json").exists());
       fs::remove_dir_all(&root).unwrap();
     }

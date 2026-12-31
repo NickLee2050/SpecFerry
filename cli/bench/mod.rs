@@ -9,7 +9,7 @@ mod schedule;
 pub(crate) use schedule::experiment::legacy_trim;
 pub(crate) use schedule::order::{edit, next_job};
 pub(crate) use schedule::prefill::expert as measure_expert;
-pub(crate) use schedule::{binding, input_files, preview, supervised};
+pub(crate) use schedule::{binding, input_files, preview, SupervisedRun};
 
 use crate::common::{Query, Report};
 use clap::Subcommand;

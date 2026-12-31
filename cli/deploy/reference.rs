@@ -1,5 +1,6 @@
 //! CPU projection for independent host-side references. Weights are [out, in] row-major.
 use faer::{ColRef, MatRef};
+#[cfg(target_arch = "x86_64")]
 use rayon::prelude::*;
 use specferry_inference::Result;
 #[cfg(target_arch = "x86_64")]
@@ -21,7 +22,7 @@ unsafe fn dot_wide(x: &[f32], w: &[f32]) -> f32 {
 
 pub fn project(input: &[f32], weight: &[f32]) -> Result<Vec<f32>> {
   let columns = input.len();
-  if columns == 0 || weight.is_empty() || weight.len() % columns != 0 {
+  if columns == 0 || weight.is_empty() || !weight.len().is_multiple_of(columns) {
     return Err("Invalid reference projection shape".into());
   }
   #[cfg(target_arch = "x86_64")]
@@ -46,11 +47,11 @@ pub fn project(input: &[f32], weight: &[f32]) -> Result<Vec<f32>> {
 
 /// Matrix projections for a row-major block. Each column of the product is one output row.
 pub fn project_rows(input: &[f32], rows: usize, weight: &[f32]) -> Result<Vec<f32>> {
-  if rows == 0 || input.is_empty() || input.len() % rows != 0 {
+  if rows == 0 || input.is_empty() || !input.len().is_multiple_of(rows) {
     return Err("Invalid CPU reference input block".into());
   }
   let k = input.len() / rows;
-  if weight.is_empty() || weight.len() % k != 0 {
+  if weight.is_empty() || !weight.len().is_multiple_of(k) {
     return Err("Invalid CPU reference weight shape".into());
   }
   if rows == 1 {

@@ -99,7 +99,7 @@ fn row_replay(line: &str, key: &str) -> Query<Value> {
     || !raw["identical"].is_boolean()
     || ["width", "repeat"]
       .iter()
-      .any(|k| !raw[k].as_u64().is_some_and(|n| n > 0))
+      .any(|k| raw[k].as_u64().unwrap_or_default() == 0)
     || ["prefill_s", "append_s"]
       .iter()
       .any(|k| !raw[k].as_f64().is_some_and(|n| n > 0.))

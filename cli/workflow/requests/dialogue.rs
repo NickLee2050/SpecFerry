@@ -52,6 +52,9 @@ struct Turn {
   cap: usize,
 }
 
+/// Initial prompt IDs, then (framing cost, output cap) for each turn.
+type Preview = (Vec<u32>, Vec<(usize, usize)>);
+
 #[derive(Default)]
 struct Rendered {
   prompt: Option<Vec<u32>>,
@@ -137,7 +140,7 @@ impl Dialogue {
   }
 
   /// Build the real first prompt and compute framing costs in a single pass.
-  pub(crate) fn preview(&self, tok: &TextTokenizer) -> Query<(Vec<u32>, Vec<(usize, usize)>)> {
+  pub(crate) fn preview(&self, tok: &TextTokenizer) -> Query<Preview> {
     let mut rows = self.render(tok, &[], false)?;
     let first = rows[0].prompt.take().ok_or("Missing initial prompt")?;
     let costs = rows

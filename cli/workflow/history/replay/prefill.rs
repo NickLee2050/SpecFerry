@@ -255,7 +255,7 @@ fn compare(
   if pairs.iter().any(|r| {
     r["tag"] != job
       || r["reference"] != reference
-      || !r["elements"].as_u64().is_some_and(|n| n > 0)
+      || r["elements"].as_u64().unwrap_or_default() == 0
       || !r["passed"].is_boolean()
       || !r["identical"].is_boolean()
       || !r["max_abs_error"].as_f64().is_some_and(|n| n >= 0.)

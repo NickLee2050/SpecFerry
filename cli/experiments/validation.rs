@@ -110,12 +110,12 @@ fn stage(row: &Value) -> &str {
 fn missing_identity(row: &Value) -> Vec<&'static str> {
   let mut missing = Vec::new();
   for key in IDENTITY {
-    if !row[key].as_str().is_some_and(|s| !s.trim().is_empty()) {
+    if row[key].as_str().is_none_or(|s| s.trim().is_empty()) {
       missing.push(key);
     }
   }
   for key in SIZES {
-    if !row[key].as_u64().is_some_and(|n| n > 0) {
+    if row[key].as_u64().unwrap_or_default() == 0 {
       missing.push(key);
     }
   }

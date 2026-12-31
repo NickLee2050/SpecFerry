@@ -13,6 +13,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use specferry_inference::text::QWEN35_9B;
 use std::{
   collections::HashSet,
   fs,
@@ -209,7 +210,7 @@ impl Plan {
         }
       }
       if r.ids.is_empty()
-        || r.ids.iter().any(|v| *v >= 248320)
+        || r.ids.iter().any(|v| *v >= QWEN35_9B.vocabulary)
         || r.ids.len() + r.cap as usize > 2048
       {
         return Err(format!(

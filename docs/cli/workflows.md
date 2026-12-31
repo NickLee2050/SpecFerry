@@ -320,6 +320,7 @@ TTFT 和首个 token 后的吞吐。每份真实回答只列一次，冻结对�
 `specferry analyze performance --view compare --in-queue A,B --vary width,schedule`
 按请求标签比较两队列，允许列出的条件有变化。只改图宽时只写 `--vary width`。
 权重、实际输入、历史、生成设置、放置、输出和跟踪方式等仍须匹配。
+图宽、容量、输出上限和实际输出数必须为正整数，复用的 token 数不得超过该轮输入长度。
 仅已核实释放、质量和数值的纯 SpecFerry 请求可算收益。先配对再按两侧耗时之和
 算倍率。旧记录缺少证据时列原因，不补写通过标记。
 

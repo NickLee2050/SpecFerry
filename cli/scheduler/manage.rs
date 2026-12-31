@@ -271,8 +271,7 @@ impl Queues {
         .iter()
         .map(|id| &state.jobs[id])
         .find(|j| {
-          !q.paused
-            && !(state.stop.is_some() && j.task.uses_board())
+          !(q.paused || state.stop.is_some() && j.task.uses_board())
             && j
               .task
               .dependencies

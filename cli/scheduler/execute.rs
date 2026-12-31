@@ -306,17 +306,16 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         let lock = storage::lock(&board.join("board.lock"), false).map_err(error)?;
         let run = dir.join("supervised");
         safety = true;
-        let mut r = crate::bench::supervised(
+        let mut r = crate::bench::SupervisedRun {
           profile,
-          s.mode.as_deref().unwrap_or("grouped"),
+          mode: s.mode.as_deref().unwrap_or("grouped"),
           supervisor,
-          root,
-          requests,
-          &run,
+          output: &run,
           deployment,
           lock,
-          job.attempts.len(),
-        )?;
+          attempt: job.attempts.len(),
+        }
+        .execute(root, requests)?;
         safety = false;
         if r.summary["measurement"]["invalid_groups"]
           .as_u64()

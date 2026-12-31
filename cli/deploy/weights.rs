@@ -132,14 +132,14 @@ unsafe fn bf16_wide(data: &mut [u8]) -> usize {
 fn convert(data: &mut [u8], source: &str) -> Result<()> {
   match source {
     "F32"
-      if data.len() % 4 == 0
+      if data.len().is_multiple_of(4)
         && data
           .chunks_exact(4)
           .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()) =>
     {
       return Ok(())
     }
-    "BF16" if data.len() % 2 == 0 => {
+    "BF16" if data.len().is_multiple_of(2) => {
       #[cfg(target_arch = "x86_64")]
       let start = if is_x86_feature_detected!("avx512f") {
         unsafe { bf16_wide(data) }

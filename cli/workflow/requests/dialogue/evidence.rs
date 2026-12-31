@@ -72,7 +72,7 @@ impl Record {
     if current == 0 {
       return !restored && save_s == 0.0;
     }
-    if self.width == 0 || current >= self.input_ids.len() || current % self.width != 0 {
+    if self.width == 0 || current >= self.input_ids.len() || !current.is_multiple_of(self.width) {
       return false;
     }
     // A saved point can survive a short continuation without a second copy.

@@ -286,7 +286,7 @@ pub struct Prefixes {
 
 impl Prefixes {
   fn file_len(self, logical: u64) -> Result<u64> {
-    if self.visible == 0 || self.visible > self.stride || logical % self.visible != 0 {
+    if self.visible == 0 || self.visible > self.stride || !logical.is_multiple_of(self.visible) {
       return Err("Invalid tensor record size".into());
     }
     (logical / self.visible)
@@ -360,7 +360,7 @@ impl Validate {
   ) -> Result<Report> {
     let width = self.dtype.width();
     if remaining == 0
-      || remaining % width as u64 != 0
+      || !remaining.is_multiple_of(width as u64)
       || self.elements.is_some_and(|n| n != remaining / width as u64)
     {
       return Err("Empty, truncated or mismatched tensor sizes".into());
@@ -375,7 +375,7 @@ impl Validate {
     let mut row = TensorErrors::default();
     let mut report = Report::new(&[]);
     if let Some(n) = self.row_elements {
-      if n == 0 || remaining / width as u64 % n != 0 {
+      if n == 0 || !(remaining / width as u64).is_multiple_of(n) {
         return Err("Row length must divide the tensor element count".into());
       }
       report = Report::new(&[
