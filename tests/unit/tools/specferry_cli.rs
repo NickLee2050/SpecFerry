@@ -1,5 +1,11 @@
+use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::{json, Value};
 use specferry::common::{locate, Options, Report};
+use specferry_supervise::np101::{identity, package::PROGRAM, save, SUPERVISOR};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+mod np101_fixture;
 
 #[test]
 fn location_and_truncation() {
@@ -24,10 +30,6 @@ fn location_and_truncation() {
   assert_eq!(parsed["rows"], json!([{"case":null}]));
 }
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
 fn root() -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR"))
     .parent()
@@ -36,14 +38,14 @@ fn root() -> PathBuf {
 }
 
 fn query(path: &Path, args: &[&str], exit: i32) -> Value {
-  let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
+  let result = cargo_bin_cmd!()
     .args(args)
     .arg("--location")
     .arg(path)
     .arg("--json")
-    .output()
-    .unwrap();
-  assert_eq!(output.status.code(), Some(exit), "{:?}", output);
+    .assert()
+    .code(exit);
+  let output = result.get_output();
   if output.stdout.is_empty() {
     assert_ne!(exit, 0);
     return Value::Null;
@@ -51,12 +53,15 @@ fn query(path: &Path, args: &[&str], exit: i32) -> Value {
   serde_json::from_slice(&output.stdout).unwrap()
 }
 
-struct Scratch(PathBuf);
+struct Scratch(PathBuf, Option<tempfile::TempDir>);
 impl Scratch {
   fn new(name: &str) -> Self {
-    let path = std::env::temp_dir().join(format!("sf fixture {name} {}", std::process::id()));
-    fs::create_dir(&path).unwrap();
-    Self(path)
+    // Exercise paths with spaces even when the host's temporary root has none.
+    let dir = tempfile::Builder::new()
+      .prefix(&format!("sf fixture {name} "))
+      .tempdir()
+      .unwrap();
+    Self(dir.path().to_owned(), Some(dir))
   }
   fn write(&self, name: &str, data: &str) {
     let file = self.0.join(name);
@@ -66,15 +71,16 @@ impl Scratch {
 }
 impl Drop for Scratch {
   fn drop(&mut self) {
-    fs::remove_dir_all(&self.0).unwrap();
+    // A cleanup failure must fail this test, including when the runner reuses the process.
+    self.1.take().unwrap().close().unwrap();
   }
 }
 
 #[test]
 fn jobs_across_queues_are_read_only_and_count_matches_before_limits() {
   let tree = Scratch::new("job-sources");
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   let run = |args: &[&str], code| query(&tree.0, args, code);
   run(
     &[
@@ -149,8 +155,8 @@ fn jobs_across_queues_are_read_only_and_count_matches_before_limits() {
 #[test]
 fn shell_settings_are_optional_and_quote_local_paths() {
   let tree = Scratch::new("shell");
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   let defaults = query(&tree.0, &["manage", "env", "--paths"], 0);
   tree.write(
     ".specferry/local.toml",
@@ -158,7 +164,7 @@ fn shell_settings_are_optional_and_quote_local_paths() {
   );
   assert_eq!(defaults, query(&tree.0, &["manage", "env", "--paths"], 0));
   let value = "rust's $(exit 1) $HOME";
-  let exports = Command::new(env!("CARGO_BIN_EXE_specferry"))
+  let exports = cargo_bin_cmd!()
     .current_dir(&tree.0)
     .args([
       "manage",
@@ -167,11 +173,10 @@ fn shell_settings_are_optional_and_quote_local_paths() {
       "--set",
       &format!("cargo_home={value}"),
     ])
-    .output()
-    .unwrap();
-  assert!(exports.status.success());
-  let script = String::from_utf8(exports.stdout).unwrap();
-  let status = Command::new("sh")
+    .assert()
+    .success();
+  let script = std::str::from_utf8(&exports.get_output().stdout).unwrap();
+  assert_cmd::Command::new("sh")
     .arg("-c")
     .arg(format!(
       r#"{script}test "$CARGO_HOME" = "$1" && case "$PATH" in
@@ -182,26 +187,21 @@ fn shell_settings_are_optional_and_quote_local_paths() {
     .arg("sh")
     .arg(tree.0.join(value))
     .arg(&tree.0)
-    .status()
-    .unwrap();
-  assert!(status.success());
+    .assert()
+    .success();
   query(&tree.0, &["manage", "env", "--shell"], 2);
 }
 
 #[test]
 fn layout_reports_loose_files_without_scanning_evidence() {
   let tree = Scratch::new("layout");
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   tree.write(".cache/rk1828/check/halt", "keep");
   tree.write(".cache/work/loose.md", "");
   tree.write("build/runtime/host/default/release/test", "");
-  tree.write("build/intermediate/cargo/release/specferry", "");
-  std::os::unix::fs::symlink(
-    "intermediate/cargo/release/specferry",
-    tree.0.join("build/specferry"),
-  )
-  .unwrap();
+  tree.write("build/intermediate/specferry", "");
+  std::os::unix::fs::symlink("intermediate/specferry", tree.0.join("build/specferry")).unwrap();
   tree.write(".cache/build/workflow/job/specferry", "");
   tree.write("build/experiment/test", "");
   tree.write("build/tmp.log", "");
@@ -252,13 +252,9 @@ fn cli_usage_and_discovery() {
       "w6,W6A16",
     ],
   ] {
-    let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
-      .args(args)
-      .output()
-      .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    cargo_bin_cmd!().args(args).assert().code(2);
   }
-  let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
+  let result = cargo_bin_cmd!()
     .current_dir(root().join("docs"))
     .args([
       "analyze",
@@ -269,10 +265,9 @@ fn cli_usage_and_discovery() {
       "99999",
       "--json",
     ])
-    .output()
-    .unwrap();
-  assert!(output.status.success());
-  let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    .assert()
+    .success();
+  let value: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
   assert_eq!(value["total"], 0);
   let unknown_model = query(
     &root(),
@@ -321,28 +316,30 @@ fn published_ledger() {
   assert!(long["reason"].is_string());
 }
 
-#[test]
-fn real_np101_timings() {
-  for (mode, n, ttft, decode) in [
-    ("soc", 64, 39.00670531, 0.9073105339550418),
-    ("ep", 16, 6.971383371, 2.2719253749796136),
-  ] {
-    let path = root().join("tests/fixtures/specferry").join(mode);
-    let report = query(&path, &["analyze", "performance"], 0);
-    let target = format!("np101-{mode}");
-    let measured = query(&path, &["analyze", "performance", "--target", &target], 0);
-    assert_eq!(measured["rows"][0]["target"], target);
-    assert_eq!(measured["rows"][0]["ttft_s"], report["rows"][0]["ttft_s"]);
-    assert_eq!(
-      measured["rows"][0]["decode_tok_s"],
-      report["rows"][0]["decode_tok_s"]
-    );
-    let row = &report["rows"][0];
-    assert_eq!(row["backend"], mode);
-    assert_eq!(row["output"], n);
-    assert_eq!(row["ttft_s"], ttft);
-    assert!((row["decode_tok_s"].as_f64().unwrap() - decode).abs() < 1e-6);
-  }
+#[rstest::rstest]
+#[case::soc("soc", 64, 39.00670531, 0.9073105339550418)]
+#[case::ep("ep", 16, 6.971383371, 2.2719253749796136)]
+fn real_np101_timings(
+  #[case] mode: &str,
+  #[case] n: usize,
+  #[case] ttft: f64,
+  #[case] decode: f64,
+) {
+  let path = root().join("tests/fixtures/specferry").join(mode);
+  let report = query(&path, &["analyze", "performance"], 0);
+  let target = format!("np101-{mode}");
+  let measured = query(&path, &["analyze", "performance", "--target", &target], 0);
+  assert_eq!(measured["rows"][0]["target"], target);
+  assert_eq!(measured["rows"][0]["ttft_s"], report["rows"][0]["ttft_s"]);
+  assert_eq!(
+    measured["rows"][0]["decode_tok_s"],
+    report["rows"][0]["decode_tok_s"]
+  );
+  let row = &report["rows"][0];
+  assert_eq!(row["backend"], mode);
+  assert_eq!(row["output"], n);
+  assert_eq!(row["ttft_s"], ttft);
+  assert!((row["decode_tok_s"].as_f64().unwrap() - decode).abs() < 1e-6);
 }
 
 #[test]
@@ -605,8 +602,8 @@ fn cross_platform_requires_same_request_and_timing() {
 #[test]
 fn repository_requires_explicit_queue_when_ambiguous() {
   let d = Scratch::new("ambiguous");
-  d.write("CMakeLists.txt", "");
-  d.write("tools/benchmark/marker", "");
+  d.write("Cargo.toml", "");
+  d.write("framework/inference/marker", "");
   for q in ["one", "two"] {
     d.write(&format!(".cache/rk1828/{q}/control/jobs"), "a build\n");
     d.write(&format!(".cache/rk1828/{q}/evidence/tasks.tsv"), "");
@@ -716,21 +713,8 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
     include_str!("../../fixtures/specferry/schedule/supervisor.sh"),
   );
   fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o700)).unwrap();
-  let mut cmd = Command::new(env!("CARGO_BIN_EXE_specferry"));
-  cmd
-    .args([
-      "bench",
-      "requests",
-      "--mode",
-      "compare",
-      "--profile",
-      "qwen4-w6",
-      "--location",
-    ])
-    .arg(&table)
-    .arg("--json");
   let preview = |profile: &str, budget: &str| {
-    let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
+    let result = cargo_bin_cmd!()
       .args([
         "bench",
         "requests",
@@ -742,34 +726,39 @@ fn supervised_schedule_preserves_controls_and_rejects_cross_request_leaks() {
         "--location",
       ])
       .arg(&table)
-      .output()
-      .unwrap();
-    serde_json::from_slice::<Value>(&output.stdout).unwrap()["rows"]
+      .assert()
+      .success();
+    serde_json::from_slice::<Value>(&result.get_output().stdout).unwrap()["rows"]
       .as_array()
       .unwrap()
       .len()
   };
   assert_eq!(preview("gemma12-w4", "30"), 4);
   assert_eq!(preview("qwen4-w6", "20"), 3);
-  cmd
-    .arg("--supervisor")
-    .arg(&supervisor)
-    .arg("--output")
-    .current_dir(dir);
   let run = |bad: bool| {
-    let output = Command::new(cmd.get_program())
-      .args(cmd.get_args())
+    let result = cargo_bin_cmd!()
+      .args([
+        "bench",
+        "requests",
+        "--mode",
+        "compare",
+        "--profile",
+        "qwen4-w6",
+        "--location",
+      ])
+      .arg(&table)
+      .args(["--json", "--supervisor"])
+      .arg(&supervisor)
+      .arg("--output")
       .current_dir(dir)
       .env("CORRUPT", if bad { "1" } else { "" })
       .arg(if bad { "bad" } else { "good" })
-      .output()
-      .unwrap();
-    assert_ne!(
-      output.status.success(),
-      bad,
-      "{}",
-      String::from_utf8_lossy(&output.stderr)
-    );
+      .assert();
+    if bad {
+      result.failure();
+    } else {
+      result.success();
+    }
   };
   run(false);
   run(true);
@@ -818,15 +807,14 @@ fn deployment_is_complete_and_never_overwrites() {
   let src = dir.0.join("source");
   let dst = dir.0.join("copy");
   let (from, to) = (src.to_str().unwrap(), dst.to_str().unwrap());
-  let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
   dir.write("source/model/data", "abc");
-  dir.write("source/SHA256SUMS", &format!("{sha}  model/data\n"));
+  dir.write("source/payload.tsv", "3\tmodel/data\n");
   let stage = ["manage", "artifacts", "--stage", from, "--output", to];
   assert_eq!(query(&dir.0, &stage, 0)["summary"]["payload_files"], 1);
   query(&dir.0, &stage, 1);
-  dir.write("copy/model/data", "bad");
+  dir.write("copy/model/data", "xx");
   query(&dir.0, &["manage", "artifacts", "--verify", to], 1);
-  dir.write("source/SHA256SUMS", &format!("{sha}  ../copy/model/data\n"));
+  dir.write("source/payload.tsv", "3\t../copy/model/data\n");
   let bad = dir.0.join("bad");
   query(
     &dir.0,
@@ -841,18 +829,67 @@ fn deployment_is_complete_and_never_overwrites() {
     1,
   );
   assert!(!bad.exists());
-  dir.write("soc/model/data", "abc");
-  dir.write(
-    "soc/bundle.json",
-    &json!({"schema_version":1,"target":"np101-soc-riscv64",
-    "payload_bytes":3,"files":{"model/data":{"bytes":3,"sha256":sha,"executable":false}}})
-    .to_string(),
-  );
+}
+
+#[test]
+fn artifact_commands_require_an_identified_np101_bundle() -> specferry_inference::Result<()> {
+  let dir = Scratch::new("soc-publication");
   let soc = dir.0.join("soc");
+  let doc = np101_fixture::fixture(&soc, np101_fixture::MODEL, 1)?;
   let verify = ["manage", "artifacts", "--verify", soc.to_str().unwrap()];
+  let stage = |to: &Path, code| {
+    query(
+      &dir.0,
+      &[
+        "manage",
+        "artifacts",
+        "--stage",
+        soc.to_str().unwrap(),
+        "--output",
+        to.to_str().unwrap(),
+      ],
+      code,
+    )
+  };
+  let count = doc["files"].as_object().unwrap().len();
+  assert_eq!(query(&dir.0, &verify, 0)["summary"]["payload_files"], count);
+  assert_eq!(
+    stage(&dir.0.join("copy"), 0)["summary"]["payload_files"],
+    count
+  );
+  let rejected = || {
+    let bad = dir.0.join("bad");
+    query(&dir.0, &verify, 1);
+    stage(&bad, 1);
+    assert!(!bad.exists());
+  };
+  let manifest = soc.join("bundle.json");
+  for family in [None, Some("opt"), Some("unknown")] {
+    let mut wrong = doc.clone();
+    if let Some(family) = family {
+      wrong["model_family"] = json!(family);
+    } else {
+      wrong.as_object_mut().unwrap().remove("model_family");
+    }
+    save(&manifest, &wrong)?;
+    rejected();
+  }
+  save(&manifest, &doc)?;
+  let request = soc.join("request/request.json");
+  let mut changed = specferry_inference::artifacts::read_json(&request)?;
+  let original = changed.clone();
+  changed["target"] = json!("bad");
+  save(&request, &changed)?;
+  assert_eq!(
+    doc["files"]["request/request.json"]["bytes"],
+    request.metadata()?.len()
+  );
+  rejected();
+  save(&request, &original)?;
   query(&dir.0, &verify, 0);
-  std::os::unix::fs::symlink(&src, soc.join("alias")).unwrap();
+  std::os::unix::fs::symlink(dir.0.join("copy"), soc.join("alias"))?;
   query(&dir.0, &verify, 1);
+  Ok(())
 }
 
 #[test]
@@ -1082,14 +1119,14 @@ fn tensor_batch_requires_unambiguous_inputs_and_preserves_diagnostic_exits() {
 
 #[test]
 fn discover_offline_without_checkout() {
+  let outside = tempfile::tempdir().unwrap();
   let invoke = |args: &[&str]| {
-    let output = Command::new(env!("CARGO_BIN_EXE_specferry"))
-      .current_dir(std::env::temp_dir())
+    let result = cargo_bin_cmd!()
+      .current_dir(outside.path())
       .args(args)
-      .output()
-      .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
+      .assert()
+      .success();
+    String::from_utf8(result.get_output().stdout.clone()).unwrap()
   };
   let page = invoke(&[]);
   assert!(page.contains("np101-ep") && page.contains("np101-soc"));

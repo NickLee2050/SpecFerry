@@ -1,6 +1,6 @@
 //! Model-specific topology, placement defaults and checkpoint policy.
 use super::Result;
-use specferry_rk1828::qwen4_attention_graph::{validate_capacity, CAPACITY};
+use specferry_rk1828::qwen4_attention_graph::validate_capacity;
 use specferry_rk1828::qwen4_output::LOGIT_BYTES;
 use specferry_rk1828::runtime::generation::GenerationPolicy;
 use std::collections::HashSet;
@@ -79,11 +79,10 @@ impl<'manifest> Package<'manifest> {
       .lines()
       .map(|line| line.split('\t').collect::<Vec<_>>());
     let header = lines.next().ok_or("Empty Qwen4 package manifest")?;
-    let (precision, capacity) = match header.as_slice() {
-      ["specferry-qwen4-c128-v1", precision] => (*precision, CAPACITY as usize),
-      ["specferry-qwen4-v2", precision, rows] => (*precision, rows.parse::<usize>()?),
-      _ => return Err("Expected a Qwen4 C128 v1 or capacity-tagged v2 manifest".into()),
+    let &["specferry-qwen4-v2", precision, rows] = header.as_slice() else {
+      return Err("Expected a Qwen4 v2 manifest with precision and capacity".into());
     };
+    let capacity = rows.parse::<usize>()?;
     if !matches!(precision, "W8A16" | "W6A16" | "W4A16") {
       return Err(format!("Unsupported Qwen4 precision {precision}").into());
     }
@@ -151,7 +150,11 @@ pub(super) mod tests {
   use super::*;
 
   pub(crate) fn test_manifest() -> String {
-    let mut manifest = String::from("specferry-qwen4-c128-v1\tW8A16\n");
+    manifest_for("W8A16", "128")
+  }
+
+  pub(crate) fn manifest_for(precision: &str, rows: &str) -> String {
+    let mut manifest = format!("specferry-qwen4-v2\t{precision}\t{rows}\n");
     for index in 0..40 {
       let layer = if index % 4 == 3 { "attention" } else { "delta" };
       manifest.push_str(&format!(
@@ -178,18 +181,9 @@ pub(super) mod tests {
 
   #[test]
   fn capacity_is_explicit_and_unrecognized_layouts_fail_closed() {
-    let legacy = test_manifest();
-    let v2 = |precision: &str, rows: &str| {
-      legacy.replacen(
-        "specferry-qwen4-c128-v1\tW8A16",
-        &format!("specferry-qwen4-v2\t{precision}\t{rows}"),
-        1,
-      )
-    };
-    assert_eq!(Package::parse(&legacy).unwrap().policy.capacity(), 128);
     for precision in ["W4A16", "W6A16", "W8A16"] {
       for capacity in [128, 512, 1024, 2048] {
-        let manifest = v2(precision, &capacity.to_string());
+        let manifest = manifest_for(precision, &capacity.to_string());
         let package = Package::parse(&manifest).unwrap();
         assert_eq!(package.policy.capacity(), capacity);
         assert_eq!(package.precision, precision);
@@ -199,9 +193,12 @@ pub(super) mod tests {
         );
       }
     }
-    for capacity in ["0", "4096", "512\t128", "C512"] {
-      assert!(Package::parse(&v2("W8A16", capacity)).is_err());
+    for capacity in ["", "0", "4096", "512\t128", "C512"] {
+      assert!(Package::parse(&manifest_for("W8A16", capacity)).is_err());
     }
-    assert!(Package::parse(&v2("W5A16", "512")).is_err());
+    assert!(Package::parse(&manifest_for("W5A16", "512")).is_err());
+    let manifest = test_manifest();
+    assert!(Package::parse(&manifest.replacen("\t128\n", "\n", 1)).is_err());
+    assert!(Package::parse(&manifest.replacen("-v2\t", "-v3\t", 1)).is_err());
   }
 }

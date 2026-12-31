@@ -78,7 +78,7 @@ fn run(root: &Path, mut cmd: Command, action: &str) -> Query<()> {
   let mode = match action {
     "cli" | "test-cli" => Mode::Release,
     "cli-debug" => Mode::Debug,
-    _ => return Err("Use make cli, make cli-debug or make test-cli".into()),
+    _ => return Err("Use cmake --build --preset cli, cli-debug or test-cli".into()),
   };
   let _lock = publish::lock(root).map_err(|e| e.to_string())?;
   publish::check_build(root, mode)?;
@@ -176,24 +176,32 @@ fn main() -> Query<()> {
 
 #[test]
 fn cli_build_failure_or_debug_never_switches_release() {
-  use std::os::unix::fs::{symlink, PermissionsExt};
+  use std::os::unix::fs::PermissionsExt;
   let root = env::temp_dir().join(format!("sf-external-build-{}", std::process::id()));
   fs::create_dir(&root).unwrap();
   let executable = Mode::Release.cli_path(&root);
   fs::create_dir_all(executable.parent().unwrap()).unwrap();
   let entry = root.join("build/specferry");
-  symlink(Mode::Release.cli_link(), &entry).unwrap();
   fs::write(&executable, "previous version").unwrap();
+  fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+  publish::publish(&root).unwrap();
   let stub = root.join("cargo");
-  fs::write(&stub, "#!/bin/sh\nexit 8\n").unwrap();
+  fs::write(
+    &stub,
+    "#!/bin/sh\nprintf broken > build/intermediate/cargo/release/specferry\nexit 8\n",
+  )
+  .unwrap();
   fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
   let command = || {
     let mut command = Command::new(&stub);
     command.current_dir(&root);
     command
   };
-  assert!(run(&root, command(), "cli").is_err());
-  assert_eq!(fs::read_to_string(&entry).unwrap(), "previous version");
+  for action in ["cli", "test-cli"] {
+    assert!(run(&root, command(), action).is_err());
+    assert_eq!(fs::read_to_string(&executable).unwrap(), "broken");
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "previous version");
+  }
   fs::write(
     &stub,
     r#"#!/bin/sh

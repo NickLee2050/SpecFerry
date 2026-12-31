@@ -1,2 +1,7 @@
 [build]
 target-dir = "build/intermediate/cargo"
+
+[env]
+CC = "clang"
+CXX = "clang++"
+CCACHE_DIR = { value = "build/intermediate/ccache", relative = true }

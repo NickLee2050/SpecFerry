@@ -1,5 +1,9 @@
 //! Gemma4-12B wide layers, with either separate M1 graphs or shared M128/M1 shapes.
 use super::*;
+use specferry_inference::text::{
+  rk1828::{TextModel, TextProfile, M1_HEADS, UNIFIED_SPLIT_HEADS},
+  Family, GEMMA4_12B,
+};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -40,47 +44,37 @@ pub struct PackUnifiedBank {
   rotary: Option<PathBuf>,
 }
 
-fn geometry(index: usize) -> (u64, u64) {
-  if index % 6 == 5 {
-    (1, 512)
-  } else {
-    (8, 256)
-  }
-}
-
 fn check_layer(info: &Value, i: usize, rows: u64, packed: bool) -> Result<()> {
-  let (heads, width) = geometry(i);
+  let layer = Family::Unified.layer(i)?;
+  let (heads, width, hidden) = (layer.heads, layer.width, GEMMA4_12B.hidden);
   let cache = json!([1, heads, 512 - rows, width]);
   let inputs = if packed {
-    json!({"bundle":[1,rows,3840+2*width+512],"history":[1,2*heads,512-rows,width]})
+    json!({"bundle":[1,rows,hidden+2*width+512],"history":[1,2*heads,512-rows,width]})
   } else {
-    json!({"hidden":[1,rows,3840],"cos":[1,rows,width],"sin":[1,rows,width],
+    json!({"hidden":[1,rows,hidden],"cos":[1,rows,width],"sin":[1,rows,width],
       "key":cache,"value":cache,"mask":[1,1,rows,512]})
   };
   let ports = if packed { PACKED } else { ATTENTION };
-  let kind = if width == 256 {
-    "sliding_attention"
-  } else {
-    "full_attention"
-  };
   require(
     info,
-    json!({"model":"gemma4_unified_text","layer":i,"kind":kind,"cache_owner":i,
+    json!({"model":"gemma4_unified_text","layer":i,"kind":layer.kind,"cache_owner":layer.owner,
     "cache_shape":cache,"cores":1,"fixture":false,"precision":"w4a16","packed":packed,
     "capacity":512,"rows":rows,"inputs":inputs,"outputs":ports.1}),
     &format!("Gemma4-12B layer {i}"),
   )
 }
 
-fn shape_pair(index: usize, capacity: u64) -> Layout {
-  let (heads, width) = geometry(index);
-  Layout::Pair([128u64, 1].map(|rows| {
+fn shape_pair(index: usize, capacity: u64) -> Result<Layout> {
+  let layer = Family::Unified.layer(index)?;
+  let (heads, width) = (layer.heads as u64, layer.width as u64);
+  let hidden = GEMMA4_12B.hidden as u64;
+  Ok(Layout::Pair([128u64, 1].map(|rows| {
     [
-      json!([1, rows, 3840 + 2 * width + capacity]),
+      json!([1, rows, hidden + 2 * width + capacity]),
       json!([1, 1, capacity - rows, width, 16]),
-      json!([1, rows, 3840 + 2 * heads * width]),
+      json!([1, rows, hidden + 2 * heads * width]),
     ]
-  }))
+  })))
 }
 
 impl PackUnifiedBank {
@@ -93,23 +87,23 @@ impl PackUnifiedBank {
     self.paths.package(&inputs, |stage| self.build(stage))
   }
 
-  fn selected(&self) -> Result<BTreeSet<usize>> {
+  fn selected(&self, deployment: TextProfile) -> Result<BTreeSet<usize>> {
     let pair = self.pair_precision.is_some();
-    if !matches!(self.capacity, 512 | 1024 | 2048)
-      || (self.capacity > 512 && (!pair || self.rotary.is_none()))
-    {
+    if !deployment.supports_unified(self.rows.try_into()?, pair) {
+      return Err("Unsupported Gemma4-12B width, precision or capacity".into());
+    }
+    if self.capacity > 512 && (!pair || self.rotary.is_none()) {
       return Err("Long contexts require shape pairs and matching rotary tables".into());
     }
     let layers: BTreeSet<_> = if self.layers.is_empty() {
-      (0..48).collect()
+      (0..GEMMA4_12B.layers).collect()
     } else {
       self.layers.iter().copied().collect()
     };
-    if !matches!(self.rows, 64 | 128)
-      || layers.iter().any(|&i| i >= 48)
+    if layers.iter().any(|&i| i >= GEMMA4_12B.layers)
       || (!self.layers.is_empty() && layers.len() != self.layers.len())
     {
-      return Err("Expected distinct Gemma4-12B layers and M64 or M128".into());
+      return Err("Expected distinct Gemma4-12B layer indices".into());
     }
     if self.resident {
       let n = if pair || self.split_heads.is_some() {
@@ -129,9 +123,11 @@ impl PackUnifiedBank {
   }
 
   fn build(&self, stage: &mut Stage) -> Result<()> {
-    let selected = self.selected()?;
     let precision = self.pair_precision.as_deref().unwrap_or("w4a16");
-    let identity = format!("specferry-gemma4-12b-c512-{precision}-v1");
+    let model = TextModel::Gemma4Unified;
+    let deployment = TextProfile::new(model, self.capacity.try_into()?, precision)?;
+    let selected = self.selected(deployment)?;
+    let identity = TextProfile::new(model, 512, precision)?.header();
     let base = Base::open(&self.base, |header, fixed| {
       if !fixed && header == identity {
         Ok(DEFAULT_LIMITS)
@@ -146,13 +142,15 @@ impl PackUnifiedBank {
     })?;
     let mut costs = Costs::default();
     if let Some(heads) = &self.split_heads {
-      for i in 0..8 {
+      let hidden = GEMMA4_12B.hidden;
+      let slice = model.head_width(hidden, UNIFIED_SPLIT_HEADS)? as usize;
+      for i in 0..UNIFIED_SPLIT_HEADS {
         let name = format!("head{i}");
         let path = heads.join(&name);
         require(
           &metadata(&path.join("part.json"))?,
-          json!({"model":"gemma4_unified_text","part":name,"hidden_size":3840,
-            "precision":"w4a16","cores":1,"fixture":false,"start":i*32768,"stop":(i+1)*32768}),
+          json!({"model":"gemma4_unified_text","part":name,"hidden_size":hidden,
+            "precision":"w4a16","cores":1,"fixture":false,"start":i*slice,"stop":(i+1)*slice}),
           &name,
         )?;
         costs.add(
@@ -162,13 +160,13 @@ impl PackUnifiedBank {
         );
       }
     } else {
-      for card in 0..4 {
+      for card in 0..M1_HEADS {
         let name = format!("head{card}");
         costs.add(card, &name, base.graph(stage, card, &name)?);
       }
     }
 
-    for i in 0..48 {
+    for i in 0..GEMMA4_12B.layers {
       let card = i / 12;
       let layer = format!("layer-{i:02}");
       let name = format!("{layer}/attention");
@@ -179,7 +177,7 @@ impl PackUnifiedBank {
         if metadata(&path.join("pair.json"))? != expected {
           return Err(format!("Wrong dual-shape layer at {}", path.display()).into());
         }
-        let layout = shape_pair(i, self.capacity);
+        let layout = shape_pair(i, self.capacity)?;
         costs.add(card, &name, stage.compiled(&path, &name, PACKED, layout)?);
         continue;
       }
@@ -221,8 +219,9 @@ impl PackUnifiedBank {
       ""
     };
     let mut text = format!(
-      "specferry-gemma4-12b-c{}-{precision}-v1 {mode} {} {packing}{profile}\n",
-      self.capacity, self.rows
+      "{} {mode} {} {packing}{profile}\n",
+      deployment.header(),
+      self.rows
     );
     for (name, (card, core)) in bindings {
       let (_, cost) = plan.bytes_by_graph.0[card]
@@ -237,12 +236,23 @@ impl PackUnifiedBank {
       writeln!(text, "{name}\t{card}\t{core}\t{cost}\t{weight}")?;
     }
     stage.text("placement.tsv", text)?;
-    base.link(stage, "tables/embed_tokens.bf16", 262144 * 3840 * 2)?;
+    base.link(
+      stage,
+      "tables/embed_tokens.bf16",
+      u64::from(GEMMA4_12B.vocabulary) * GEMMA4_12B.hidden as u64 * 2,
+    )?;
     if let Some(dir) = &self.rotary {
       stage.rotary(dir, self.capacity, false)?;
     } else {
-      for (name, width) in [("full_attention.f16", 512), ("sliding_attention.f16", 256)] {
-        base.link(stage, &format!("tables/{name}"), self.capacity * width * 4)?;
+      for (name, width) in [
+        ("full_attention.f16", GEMMA4_FULL_WIDTH),
+        ("sliding_attention.f16", GEMMA4_SLIDING_WIDTH),
+      ] {
+        base.link(
+          stage,
+          &format!("tables/{name}"),
+          self.capacity * width as u64 * 4,
+        )?;
       }
     }
     stage.plan(plan.bytes_by_core, plan)
@@ -307,7 +317,7 @@ mod tests {
         64,
         PACKED.0,
         PACKED.1,
-        shape_pair(0, 512),
+        shape_pair(0, 512).unwrap(),
       )
     };
     assert_eq!(

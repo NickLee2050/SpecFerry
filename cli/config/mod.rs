@@ -30,15 +30,8 @@ impl Target {
     let specific: &[&str] = match self {
       Self::Host => &[],
       Self::Rk1828 => &["sdk_include", "sdk_lib", "bindgen", "libclang"],
-      Self::Np101Ep => &["sdk_include", "sdk_lib"],
-      Self::Np101Soc => &[
-        "sdk_include",
-        "sdk_lib",
-        "toolchain",
-        "board_root",
-        "openssl_include",
-        "openssl_crypto",
-      ],
+      Self::Np101Ep => &["sdk_include", "sdk_lib", "bindgen", "libclang"],
+      Self::Np101Soc => &["sdk_include", "sdk_lib", "toolchain", "bindgen", "libclang"],
     };
     SHARED_PATHS.iter().chain(specific).copied()
   }
@@ -115,6 +108,21 @@ fn binary(path: &Path, name: &str) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+// Distributions may install versioned Clang pairs without an unversioned alias.
+fn system_clang() -> Option<u32> {
+  fs::read_dir("/usr/bin")
+    .ok()?
+    .flatten()
+    .filter_map(|file| {
+      let name = file.file_name();
+      let version: u32 = name.to_str()?.strip_prefix("clang-")?.parse().ok()?;
+      Path::new(&format!("/usr/bin/clang++-{version}"))
+        .is_file()
+        .then_some(version)
+    })
+    .max()
+}
+
 impl TargetArgs {
   pub fn resolve(&self, root: &Path) -> Query<Environment> {
     use Target::*;
@@ -160,7 +168,7 @@ impl TargetArgs {
     let old = env::var_os("PATH");
     let inherited_path = Path::new(old.as_deref().unwrap_or_default());
     let mut rust = path("rust_bin")?;
-    if rust.is_none() && matches!(self.target, Host | Rk1828) {
+    if rust.is_none() {
       rust = rust_tools::discover(inherited_path, Path::new("/usr/lib"));
       if rust.is_none() {
         missing.push(format!("rustc and cargo >= {}", rust_tools::MINIMUM));
@@ -187,12 +195,32 @@ impl TargetArgs {
     let search =
       env::join_paths(dirs.iter().cloned().chain(inherited)).map_err(|e| e.to_string())?;
     let search = PathBuf::from(search);
-    for tool in ["cmake", "ninja"] {
-      if binary(&search, tool).is_none() {
-        missing.push(tool.to_owned());
+    // Keep the compiler names on PATH so a system ccache wrapper stays active.
+    let clang = system_clang();
+    vars.insert(
+      "CCACHE_DIR",
+      env::var_os("CCACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("build/intermediate/ccache")),
+    );
+    for (key, executable) in [("CC", "clang"), ("CXX", "clang++")] {
+      let default =
+        clang.and_then(|version| binary(inherited_path, &format!("{executable}-{version}")));
+      if let Some(tool) = env::var_os(key)
+        .map(PathBuf::from)
+        .or(default)
+        .or_else(|| binary(inherited_path, executable))
+      {
+        vars.insert(key, tool);
+      } else {
+        missing.push(executable.into());
       }
     }
-    if let Some(home) = path("cargo_home")? {
+    let cache = root.join(".cache/specferry/cargo");
+    if let Some(home) = path("cargo_home")?
+      .or_else(|| env::var_os("CARGO_HOME").map(PathBuf::from))
+      .or_else(|| cache.join("registry").is_dir().then_some(cache))
+    {
       vars.insert("CARGO_HOME", home);
     }
     enum Required {
@@ -236,27 +264,17 @@ impl TargetArgs {
           Some("/usr/lib/librknn3_api.so".into()),
           File,
         )?;
-        add("BINDGEN", "bindgen", binary(&search, "bindgen"), File)?;
-        if let Some(p) = path("libclang")? {
-          if !p.exists() {
-            missing.push("libclang".into());
-          }
-          vars.insert("LIBCLANG_PATH", p);
-        }
-        if env::consts::ARCH != "aarch64" {
-          missing.push("ARM64 host".into());
-        }
       }
       Np101Soc | Np101Ep => {
         let ep = self.target == Np101Ep;
         add(
-          "LJMICRO_SDK_INCLUDE_DIR",
+          "NP101_SDK_INCLUDE_DIR",
           "sdk_include",
           ep.then(|| "/usr/inc".into()),
           Contains("acuity-ovxlib-dev/vsi_nn_pub.h"),
         )?;
         add(
-          "LJMICRO_SDK_LIBRARY_DIR",
+          "NP101_SDK_LIBRARY_DIR",
           "sdk_lib",
           ep.then(|| "/usr/lib/ljmicro".into()),
           Directory,
@@ -266,26 +284,29 @@ impl TargetArgs {
             "NP101_TOOLCHAIN_ROOT",
             "toolchain",
             None,
-            Contains("bin/riscv64-unknown-linux-gnu-g++"),
+            Contains("bin/riscv64-unknown-linux-gnu-gcc"),
           )?;
-          // The vendor sysroot can provide OpenSSL. Allow explicit target paths if it does not.
-          if table.contains_key("board_root") {
-            add("NP101_BOARD_ROOT", "board_root", None, Directory)?;
-          }
-          if table.contains_key("openssl_include") || table.contains_key("openssl_crypto") {
-            add(
-              "NP101_OPENSSL_INCLUDE",
-              "openssl_include",
-              None,
-              Contains("openssl/evp.h"),
-            )?;
-            add("NP101_OPENSSL_CRYPTO", "openssl_crypto", None, File)?;
-          }
-        }
-        if ep && env::consts::ARCH != "x86_64" {
-          missing.push("x86_64 host".into());
         }
       }
+    }
+    if self.target != Host {
+      add("BINDGEN", "bindgen", binary(&search, "bindgen"), File)?;
+      if let Some(p) = path("libclang")? {
+        if !p.exists() {
+          missing.push("libclang".into());
+        }
+        vars.insert("LIBCLANG_PATH", p);
+      }
+    }
+    match self.target {
+      Rk1828 if env::consts::ARCH != "aarch64" => missing.push("ARM64 host".into()),
+      Np101Ep if env::consts::ARCH != "x86_64" => missing.push("x86_64 host".into()),
+      _ => (),
+    }
+    if let Some(root) = vars.get("NP101_TOOLCHAIN_ROOT") {
+      let linker = root.join("bin/riscv64-unknown-linux-gnu-gcc");
+      vars.insert("NP101_SDK_CC", linker.clone());
+      vars.insert("CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER", linker);
     }
     vars.insert("PATH", search);
     Ok(Environment { vars, missing })
@@ -328,9 +349,9 @@ impl TargetArgs {
 fn separate_platform_settings_and_override_precedence() {
   let root = std::env::temp_dir().join(format!("specferry-paths-{}", std::process::id()));
   fs::create_dir(&root).unwrap();
-  fs::create_dir_all(root.join("tools/benchmark")).unwrap();
+  fs::create_dir_all(root.join("framework/inference")).unwrap();
   fs::create_dir(root.join(".specferry")).unwrap();
-  fs::write(root.join("CMakeLists.txt"), "").unwrap();
+  fs::write(root.join("Cargo.toml"), "").unwrap();
   fs::write(
     root.join(".specferry/local.toml"),
     "[host]\ncargo_home='cached'\n[np101-ep]\nsdk_lib='host-only'",
@@ -341,11 +362,14 @@ fn separate_platform_settings_and_override_precedence() {
     overrides: vec![],
   };
   let soc = config.resolve(&root).unwrap();
-  assert!(!soc.vars.contains_key("LJMICRO_SDK_LIBRARY_DIR"));
+  assert!(!soc.vars.contains_key("NP101_SDK_LIBRARY_DIR"));
   assert_eq!(soc.vars["CARGO_HOME"], root.join("cached"));
-  config.overrides.push("openssl_include=include".into());
+  config.overrides.push("toolchain=toolchain".into());
   let partial = config.resolve(&root).unwrap();
-  assert!(partial.missing.iter().any(|key| key == "openssl_crypto"));
+  assert_eq!(
+    partial.vars["NP101_SDK_CC"],
+    root.join("toolchain/bin/riscv64-unknown-linux-gnu-gcc")
+  );
   config.target = Target::Np101Ep;
   assert!(config.resolve(&root).is_err());
   config.overrides.clear();
@@ -354,7 +378,7 @@ fn separate_platform_settings_and_override_precedence() {
   let original = env::var_os("CARGO_HOME");
   let ep = config.resolve(&root).unwrap();
   ep.configure(&mut command);
-  assert_eq!(ep.vars["LJMICRO_SDK_LIBRARY_DIR"], root.join("other"));
+  assert_eq!(ep.vars["NP101_SDK_LIBRARY_DIR"], root.join("other"));
   assert_eq!(env::var_os("CARGO_HOME"), original);
   fs::remove_dir_all(root).unwrap();
 }

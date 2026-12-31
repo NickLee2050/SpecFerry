@@ -2,7 +2,7 @@
 name = "specferry"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 publish = false
 build = "build/entry.rs"
 
@@ -26,9 +26,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 time = { version = "=0.3.41", features = ["parsing", "formatting"] }
 specferry-inference.workspace = true
+specferry-supervise = {path = "../framework/supervision"}
 libc.workspace = true
 regex = "1"
-sha2 = "0.10"
+rayon = "1"
+serde_yaml_ng = "0.10"
+faer = { version = "0.23", default-features = false, features = ["std", "rayon"] }
+half = "2.6"
+safetensors = "0.6"
+minijinja = { version = "2", features = ["json", "loop_controls"] }
+minijinja-contrib = {version = "2", default-features = false, features=["pycompat"]}
+rustix = { version = "1", features = ["fs", "process"] }
 shlex = "1"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+tempfile.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+assert_cmd = "2"

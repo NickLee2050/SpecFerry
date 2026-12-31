@@ -4,7 +4,7 @@ use super::{root, Command, Format, Help};
 use std::collections::HashMap;
 
 // Let clap render the actual syntax, aliases, defaults and accepted values.
-fn translated(command: &Command, path: &str) -> String {
+fn translated(command: &Command, path: &str, parent: Option<&Command>) -> String {
   #[cfg(test)]
   assert!(
     !zh::summary(path).is_empty(),
@@ -14,18 +14,25 @@ fn translated(command: &Command, path: &str) -> String {
     .clone()
     .bin_name(path)
     .about(zh::summary(path))
+    .long_about(zh::summary(path))
     .color(clap::ColorChoice::Never);
   for arg in command.get_arguments() {
     let flag = arg.get_long().unwrap_or_else(|| arg.get_id().as_str());
+    // A nested command can introduce its own global flags, e.g. NP101 probe controls.
+    let inherited = arg.is_global_set()
+      && parent.is_some_and(|p| {
+        p.get_arguments()
+          .any(|a| a.is_global_set() && a.get_id() == arg.get_id())
+      });
     let desc = zh::description(path, flag);
     #[cfg(test)]
-    if !arg.is_hide_set() && (arg.get_help().is_some() || arg.get_long_help().is_some()) {
+    if !arg.is_hide_set() && !inherited {
       assert!(!desc.is_empty(), "Missing manual entry for {path}: {flag}");
     }
     cmd = cmd.mut_arg(arg.get_id().clone(), |a| {
-      if arg.is_global_set() && path != "specferry" {
+      if inherited {
         a.hide(true)
-      } else if !desc.is_empty() && (arg.get_help().is_some() || arg.get_long_help().is_some()) {
+      } else if !desc.is_empty() {
         a.help(desc).long_help(desc)
       } else {
         a
@@ -34,7 +41,7 @@ fn translated(command: &Command, path: &str) -> String {
   }
   for sub in command.get_subcommands() {
     let desc = zh::summary(&format!("{path} {}", sub.get_name()));
-    cmd = cmd.mut_subcommand(sub.get_name(), |s| s.about(desc));
+    cmd = cmd.mut_subcommand(sub.get_name(), |s| s.about(desc).long_about(desc));
   }
   let help = cmd.render_long_help().to_string();
   let mut lines: Vec<String> = Vec::new();
@@ -64,10 +71,11 @@ fn write(
   out: &mut String,
   command: &Command,
   path: &str,
+  parent: Option<&Command>,
   format: Format,
   shared: &mut HashMap<String, String>,
 ) {
-  let mut help = translated(command, path);
+  let mut help = translated(command, path, parent);
   // Several compile and bench commands share the exact same argument list.
   if let Some((intro, options)) = help.split_once("\n选项\n") {
     if let Some(first) = shared.get(options) {
@@ -96,6 +104,7 @@ fn write(
       out,
       sub,
       &format!("{path} {}", sub.get_name()),
+      Some(command),
       format,
       shared,
     )
@@ -107,14 +116,43 @@ impl Help {
     let format = self.format?;
     let mut out = match format {
       Format::Markdown => {
-        "# SpecFerry 命令参考\n\n由 `specferry help --format markdown` 生成。全局选项只列一次。\n"
+        "# SpecFerry 命令参考\n\n由 `specferry help --format markdown` 生成。\
+         全局选项在定义它的命令下列出，子命令可沿用。\n"
       }
       Format::Man => ".TH SPECFERRY 1\n.SH NAME\nspecferry \\- 编译、测试和比较端侧推理\n",
     }
     .to_owned();
-    write(&mut out, &root(), "specferry", format, &mut HashMap::new());
+    write(
+      &mut out,
+      &root(),
+      "specferry",
+      None,
+      format,
+      &mut HashMap::new(),
+    );
     Some(out)
   }
+}
+
+#[test]
+fn manual_keeps_scoped_flags_and_preserves_terminal_help() {
+  let tree = root();
+  let np101 = tree
+    .find_subcommand("bench")
+    .unwrap()
+    .find_subcommand("np101")
+    .unwrap();
+  let probes = np101.find_subcommand("check").unwrap();
+  let probe = probes.find_subcommand("sampling").unwrap();
+  let options = translated(probes, "specferry bench np101 check", Some(np101));
+  let action = translated(probe, "specferry bench np101 check sampling", Some(probes));
+  assert!(options.contains("--timeout") && !options.contains("--location"));
+  assert!(action.contains("采样次数") && !action.contains("--timeout"));
+  assert!(probe
+    .clone()
+    .render_long_help()
+    .to_string()
+    .contains("Usage:"));
 }
 
 #[test]

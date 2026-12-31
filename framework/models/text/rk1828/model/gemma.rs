@@ -8,9 +8,10 @@ use crate::runtime::prefill::PromptPlan;
 use crate::runtime::tensor::write_words;
 use crate::runtime::Result;
 use crate::text::{
-  gemma_inputs, greedy, read, rows, Attention, AttentionToken, History, GEMMA_LAYERS, GEMMA_WIDTH,
-  LANES, PLE_WIDTH, UNIFIED_WIDTH,
+  gemma_inputs, greedy, read, rows, AttentionToken, History, GEMMA_LAYERS, GEMMA_WIDTH, LANES,
+  PLE_WIDTH, UNIFIED_WIDTH,
 };
+use specferry_inference::text::E4B_PRODUCERS;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ pub enum Ports {
 
 impl Ports {
   pub fn packed(self, index: usize) -> bool {
-    self == Self::Packed || (self == Self::ProducersOnly && index < 24)
+    self == Self::Packed || (self == Self::ProducersOnly && index < E4B_PRODUCERS)
   }
 }
 
@@ -118,7 +119,7 @@ fn single_rows(
   token: AttentionToken<'_>,
   valid: usize,
 ) -> Result<Vec<u16>> {
-  let (_, width) = history.kind.dimensions();
+  let width = history.layer.width;
   let mut output = vec![0; token.hidden.len()];
   for i in 0..valid {
     let row = i * UNIFIED_WIDTH..(i + 1) * UNIFIED_WIDTH;
@@ -359,17 +360,13 @@ impl<'a> Gemma<'a> {
         for (i, graph) in bank.layers.iter().enumerate() {
           let Layer::Attention {
             owner,
-            kind,
+            sliding,
             graph: primary,
           } = decoder.layers[i]
           else {
             return Err("Expected Gemma attention".into());
           };
-          let (cos, sin) = if matches!(kind, Attention::GemmaLocal | Attention::UnifiedLocal) {
-            &local
-          } else {
-            &global
-          };
+          let (cos, sin) = if sliding { &local } else { &global };
           let ple = projected.as_ref().map(|data| per_layer(data, i));
           let token = AttentionToken {
             layer: i,
@@ -426,7 +423,7 @@ impl<'a> Gemma<'a> {
           return Err("Incomplete Gemma KV snapshot".into());
         }
         let (keys, values, _) = h.cache.inputs()?;
-        let (heads, width) = h.kind.dimensions();
+        let (heads, width) = (h.layer.heads, h.layer.width);
         for data in [keys, values] {
           for stripe in data[..count * width * LANES].chunks_exact(LANES) {
             snapshot.kv.extend_from_slice(&stripe[..heads]);
@@ -447,7 +444,7 @@ mod tests {
     for index in 0..GEMMA_LAYERS {
       assert_eq!(
         Ports::ProducersOnly.packed(index),
-        Attention::gemma(index).unwrap().1 == index
+        TextModel::Gemma4.family().layer(index).unwrap().owner == index
       );
       assert!(Ports::Packed.packed(index));
       assert!(!Ports::Separate.packed(index));

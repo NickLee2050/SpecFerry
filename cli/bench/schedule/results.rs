@@ -244,7 +244,7 @@ pub(super) fn validate(profile: Profile, job: &Launch, text: &str) -> Result<Vec
         record["planner_width"] = json!(128);
         record["width"] = json!(64);
       }
-      for (key, _) in &data {
+      for key in data.keys() {
         if key.starts_with("history_") && key.ends_with("_calls") {
           record[*key] = json!(number(key)?);
         } else if key.starts_with("history_") && key.ends_with("_s") {

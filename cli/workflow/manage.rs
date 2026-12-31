@@ -41,7 +41,7 @@ pub enum Manage {
   Workspace {
     #[arg(long = "of-job", visible_alias = "job")]
     job: Option<String>,
-    /// Test runtimes offline. Use make test-cli for the CLI.
+    /// Test runtimes offline. Use cmake --build --preset test-cli for the CLI.
     #[arg(long, conflicts_with = "job")]
     test: bool,
     /// Run tests in Debug mode.

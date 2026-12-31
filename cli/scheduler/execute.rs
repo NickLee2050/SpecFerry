@@ -306,17 +306,16 @@ fn execute(root: &Path, job: &Job) -> (&'static str, String) {
         let lock = storage::lock(&board.join("board.lock"), false).map_err(error)?;
         let run = dir.join("supervised");
         safety = true;
-        let mut r = crate::bench::supervised(
+        let mut r = crate::bench::SupervisedRun {
           profile,
-          s.mode.as_deref().unwrap_or("grouped"),
+          mode: s.mode.as_deref().unwrap_or("grouped"),
           supervisor,
-          root,
-          requests,
-          &run,
+          output: &run,
           deployment,
           lock,
-          job.attempts.len(),
-        )?;
+          attempt: job.attempts.len(),
+        }
+        .execute(root, requests)?;
         safety = false;
         if r.summary["measurement"]["invalid_groups"]
           .as_u64()
@@ -463,7 +462,7 @@ fn stage_verified<'a>(
   } else {
     fetch()?;
   }
-  identity["manifest_sha256"] = json!(crate::deploy::transfer_identity(path).map_err(error)?);
+  identity["publication_files"] = json!(crate::deploy::transfer_identity(path).map_err(error)?);
   if prior.is_some_and(|record| record != identity) {
     return Err("Deployment no longer matches the verified package".into());
   }
@@ -488,9 +487,9 @@ fn retry_reuses_only_the_original_verified_package() {
   for dir in [&source, &first, &retry] {
     fs::create_dir(dir).unwrap();
   }
-  let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  model\n";
+  let sums = "3\tmodel\n";
   fs::write(source.join("model"), b"abc").unwrap();
-  fs::write(source.join("SHA256SUMS"), sums).unwrap();
+  fs::write(source.join("payload.tsv"), sums).unwrap();
   let id = json!({"producer":"p","package":"model-r2","destination":"deploy"});
   stage_verified(&path, id.clone(), &first, std::iter::empty(), || {
     crate::deploy::stage(&source, &path)
@@ -506,12 +505,12 @@ fn retry_reuses_only_the_original_verified_package() {
   assert!(check(id.clone(), vec![]).is_err());
   assert!(check(json!({"producer":"other"}), vec![&first]).is_err());
   check(id.clone(), vec![&root.join("failed-before-fetch"), &first]).unwrap();
-  fs::write(path.join("model"), b"bad").unwrap();
+  fs::write(path.join("model"), b"xyz").unwrap();
   assert!(check(id.clone(), vec![&first])
     .unwrap_err()
-    .contains("Digest mismatch"));
+    .contains("no longer matches"));
   fs::write(path.join("model"), b"abc").unwrap();
-  fs::write(path.join("SHA256SUMS"), sums.replace("model", "./model")).unwrap();
+  fs::write(path.join("payload.tsv"), sums.replace("model", "./model")).unwrap();
   assert!(check(id, vec![&first])
     .unwrap_err()
     .contains("no longer matches"));

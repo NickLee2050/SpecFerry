@@ -44,7 +44,7 @@ pub(crate) fn output_dir(root: &Path, relative: &Path) -> std::io::Result<()> {
 }
 
 pub fn repository(path: &Path) -> bool {
-  path.join("CMakeLists.txt").is_file() && path.join("tools/benchmark").is_dir()
+  path.join("Cargo.toml").is_file() && path.join("framework/inference").is_dir()
 }
 
 pub fn locate(explicit: Option<&Path>) -> Query<PathBuf> {

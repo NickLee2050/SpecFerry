@@ -26,7 +26,7 @@ pub enum Compile {
   Program(Request),
 }
 
-const BUILD_PROGRAMS: [&str; 2] = ["runtime", "compiler-smoke"];
+const BUILD_PROGRAMS: [&str; 3] = ["runtime", "device-checks", "compiler-smoke"];
 
 fn program_help(arg: clap::Arg) -> clap::Arg {
   match arg.get_id().as_str() {
@@ -120,7 +120,7 @@ pub struct Request {
   /// One-based pending queue position.
   #[arg(long)]
   position: Option<std::num::NonZeroUsize>,
-  /// Trusted exporter that creates package/SHA256SUMS on the compiler.
+  /// Trusted exporter that creates package/payload.tsv on the compiler.
   #[arg(long,group="exporter",requires_all=["scratch_mib","package_mib","memory_mib"])]
   pub(super) script: Option<PathBuf>,
   /// Built-in RK1828 export request JSON. Output is relative to the new package.
@@ -524,7 +524,7 @@ impl Request {
       s.targets = vec![target.clone()];
       sources.remove("targets");
       if action == "compile" && s.compile_host.is_none() {
-        let host = if kind == "programs" && name == "runtime" {
+        let host = if kind == "programs" && matches!(name.as_str(), "runtime" | "device-checks") {
           if adapter == "rk1828" {
             rk_host.clone()?
           } else {
@@ -536,7 +536,9 @@ impl Request {
         s.compile_host = Some(host.into());
         sources.insert("compile-host".into(), "default".into());
       }
-      let runtime = action == "compile" && kind == "programs" && name == "runtime";
+      let runtime = action == "compile"
+        && kind == "programs"
+        && matches!(name.as_str(), "runtime" | "device-checks");
       if self.debug && !runtime {
         return Err("--debug requires a runtime build".into());
       }

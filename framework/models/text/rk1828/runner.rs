@@ -1,14 +1,18 @@
 //! Single-request runner for a verified, budgeted text deployment.
+use specferry_inference::text::{
+  qwen_delta_layer,
+  rk1828::{TextModel, TextProfile, M1_HEADS},
+  E4B_PRODUCERS, QWEN35_9B,
+};
 use specferry_rk1828::qwen4_delta::DeltaTeam;
 use specferry_rk1828::runtime::{
-  generation::{Generation, GenerationPolicy, Mode},
+  generation::{Generation, Mode},
   package::{numbers, open, requests, FOUR_CARD_ORDER},
   requests::{RequestOptions, RequestPlan},
   Result,
 };
 use specferry_rk1828::text::gemma::{Gemma, Ports};
-use specferry_rk1828::text::profile::TextProfile;
-use specferry_rk1828::text::{QwenPipeline, Schedule, TextDecoder, TextModel};
+use specferry_rk1828::text::{QwenPipeline, Schedule, TextDecoder};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -17,14 +21,7 @@ use std::time::Instant;
 
 fn deployment(text: &str) -> Result<TextProfile> {
   let header = text.lines().next().ok_or("Missing deployment header")?;
-  let packed = header.strip_suffix(" packed-m1");
-  let profile = TextProfile::parse(packed.unwrap_or(header))?;
-  if profile.requires_packed_bank() != packed.is_some() {
-    return Err(
-      "Only a standalone E4B bank at C512 or larger requires the packed-m1 layout".into(),
-    );
-  }
-  Ok(profile)
+  TextProfile::parse_m1(header)
 }
 
 fn ports(model: TextModel) -> BTreeMap<String, (u32, u32)> {
@@ -32,21 +29,21 @@ fn ports(model: TextModel) -> BTreeMap<String, (u32, u32)> {
   if model == TextModel::Gemma4 {
     expected.insert("ple".into(), (2, 1));
   }
-  for index in 0..model.layer_count() {
+  for index in 0..model.family().dimensions().layers {
     let name = format!("layer-{index:02}");
     if model == TextModel::Gemma4 {
       expected.insert(
         format!("{name}/attention"),
-        (7, if index < 24 { 3 } else { 1 }),
+        (7, if index < E4B_PRODUCERS { 3 } else { 1 }),
       );
-    } else if matches!(model, TextModel::Gemma4Moe | TextModel::Gemma4Unified) || index % 4 == 3 {
+    } else if model != TextModel::Qwen35 || !qwen_delta_layer(index) {
       expected.insert(format!("{name}/attention"), (6, 3));
     } else {
       expected.insert(format!("{name}/projection"), (1, 1));
       expected.insert(format!("{name}/output"), (2, 1));
     }
   }
-  for part in 0..4 {
+  for part in 0..M1_HEADS {
     expected.insert(format!("head{part}"), (1, 1));
   }
   expected
@@ -142,7 +139,7 @@ fn validate_stages(plan: &[Placement<'_>]) -> Result<()> {
         .ok_or("Invalid layer")?
         .0
         .parse::<usize>()?
-        / 8
+        / (QWEN35_9B.layers / FOUR_CARD_ORDER.len())
     } else {
       name
         .strip_prefix("head")
@@ -159,7 +156,6 @@ fn validate_stages(plan: &[Placement<'_>]) -> Result<()> {
 fn pipeline_requests(
   model: &mut QwenPipeline<'_>,
   ids: &[u32],
-  stop: &[u32],
   limit: usize,
   repeats: usize,
   mode: &str,
@@ -173,7 +169,7 @@ fn pipeline_requests(
     _ => return Err("Invalid pipeline mode".into()),
   };
   let baseline = if compare {
-    let result = model.generate(ids, stop, limit, Full)?;
+    let result = model.generate(ids, limit, Full)?;
     model.save_state()?;
     println!("warmup_full_s={:.6}", result.wall.as_secs_f64());
     Some(result.ids)
@@ -183,7 +179,7 @@ fn pipeline_requests(
   for i in 1..=repeats {
     for &schedule in &schedules {
       let reset_start = Instant::now();
-      let result = model.generate(ids, stop, limit, schedule)?;
+      let result = model.generate(ids, limit, schedule)?;
       println!("schedule={schedule:?}");
       report(i, &result, reset_start, schedule != Full)?;
       if let Some(expected) = &baseline {
@@ -202,7 +198,6 @@ fn pipeline_requests(
 fn serial_requests(
   model: &mut TextDecoder<'_>,
   ids: &[u32],
-  stop: &[u32],
   limit: usize,
   repeats: usize,
   mode: &str,
@@ -215,7 +210,7 @@ fn serial_requests(
     let ranged = mode != "full" && (i != 0 || team.is_some());
     let workers = if i == 0 { None } else { team };
     let reset_start = Instant::now();
-    let result = model.generate_with_team(ids, stop, limit, ranged, workers)?;
+    let result = model.generate_with_team(ids, limit, ranged, workers)?;
     println!("delta_threads={}", workers.map_or(1, DeltaTeam::threads));
     report(i, &result, reset_start, ranged)?;
     if i == 0 {
@@ -285,8 +280,7 @@ pub(super) fn generate(args: &[OsString]) -> Result<()> {
   if (parallel || pipeline) && !profile.supports_pipeline() {
     return Err("Parallel execution requires the Qwen3.5-9B package".into());
   }
-  let (vocabulary, stop) = profile.vocabulary();
-  let policy = GenerationPolicy::new(vocabulary, stop, capacity)?;
+  let policy = model_type.generation_policy(capacity)?;
   let limits = options.plan(&prompts, multiple, limit)?;
   limits.validate_generation(&prompts, limit, policy)?;
   if !(1..=4).contains(&repeats) {
@@ -351,7 +345,7 @@ pub(super) fn generate(args: &[OsString]) -> Result<()> {
           team.as_ref().map_or(1, DeltaTeam::threads)
         );
         run_prompts(&prompts, multiple, &limits, limit, |ids, limit| {
-          pipeline_requests(model, ids, stop, limit, repeats, mode)
+          pipeline_requests(model, ids, limit, repeats, mode)
         })
       },
     );
@@ -409,7 +403,7 @@ pub(super) fn generate(args: &[OsString]) -> Result<()> {
   })?;
   report_setup();
   let result = run_prompts(&prompts, multiple, &limits, limit, |ids, limit| {
-    serial_requests(&mut model, ids, stop, limit, repeats, mode, team.as_ref())
+    serial_requests(&mut model, ids, limit, repeats, mode, team.as_ref())
   });
   drop(model);
   for graph in graphs.into_values() {
@@ -473,7 +467,7 @@ mod tests {
       assert_eq!(placement(&plan).unwrap().len(), 60);
       let compiled = deployment(&plan).unwrap().capacity;
       assert_eq!(compiled, capacity);
-      let policy = GenerationPolicy::new(248320, &[248046, 248044], compiled).unwrap();
+      let policy = TextModel::Qwen35.generation_policy(compiled).unwrap();
       let ids = vec![1; 496];
       assert_eq!(
         policy.validate(&ids, Mode::Generate(16)).is_ok(),

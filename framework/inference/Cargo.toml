@@ -2,10 +2,18 @@
 name = "specferry-inference"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 publish = false
 
 [lib]
 path = "lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 # Offline tools consume the CPU contracts without linking a board SDK.
 [[bin]]
@@ -19,8 +27,3 @@ path = "../../tools/validate/rk1828/qwen4_kv_handoff.rs"
 [[bin]]
 name = "specferry_rk1828_length_report"
 path = "../cli/rk1828_length_report.rs"
-
-[[bin]]
-name = "specferry_rk1828_dense_reference"
-path = "../../tools/reference/rk1828_dense.rs"
-test = false

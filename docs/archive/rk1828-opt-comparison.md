@@ -1,140 +1,112 @@
-# OPT-350M on one RK1828 and NP101
+<a id="opt-350m-on-one-rk1828-and-np101"></a>
 
-Archived on 2026-12-18. The RK1828 adapter and executable packages were retired.
-The results below use `facebook/opt-350m` revision `08ab08cc4b72ff5593870b5d527cf4230323703c`
-and RKNN3 Toolkit 1.2.0. Git revision `6ada157` retains the historical RK1828 implementation.
-The RK3588 host ran one RK1828 at `0001:11:00.0` with all eight cores. Each reported
-request uses the original NP101 input IDs, checkpoint and greedy policy. NP101 EP and
-SoC timings come from historical device runs. The SoC long-request results cover the
-documented historical board layout. RK1828 retained FP16 weights and KV throughout the
-selected configurations. Internal arithmetic in the two compilers can differ.
+# OPT-350M在单卡RK1828与NP101上的对照
 
-## Matched generation workloads
+2026-12-18归档，RK1828的OPT适配器和可执行包已退役。模型是`facebook/opt-350m`，
+版本`08ab08cc4b72ff5593870b5d527cf4230323703c`，工具为RKNN3 Toolkit 1.2.0。历史实现见Git提交`6ada157`。
+RK3588使用一块地址为`0001:11:00.0`的RK1828及其8个核心。各请求沿用NP101的输入ID、检查点和贪心策略。
+NP101的EP及SoC数据来自历史板测，长请求使用当时的板端内存布局。所选RK1828配置的权重和KV均为FP16，
+两个编译器的内部运算精度可能不同。
 
-C is the compiled context capacity, M the rows per graph call. Pointwise denotes the
-two feed-forward projections expressed as 1×1 convolutions across all 24 layers. Times
-and rates below read **NP101 → RK1828**. Each request actually produced 16 tokens.
-First-token time includes prompt processing. Actual throughput divides all generated tokens
-by the sum of generation wall times. Decode throughput divides the 15 post-first-token
-intervals per request by their total duration. Both omit initial setup, separate reset
-and final snapshots. The C512 long decode interval includes the prefill-to-decode model
-reload and transfer of the live KV cache. RK repeats count individual requests. The
-C256 113-token case ran twice within one process. Independent processes were used
-for the other selected configurations.
+<a id="matched-generation-workloads"></a>
 
-| NP101 and capacity | Input → output | RK1828 configuration | RK requests | First token (s) | Actual (tok/s) | Decode (tok/s) | Actual speedup |
+## 同条件生成
+
+C为编译时上下文容量，M为一次执行的行数。逐点卷积指24层的两次前馈投影都使用1×1卷积。
+下表时间及速率按**NP101 → RK1828**排列。每次均实际输出16个词元，首词耗时包含预填充。
+整体速度按总输出数除以生成总历时计算，解码速度按每请求首词后的15个间隔及对应总时间计算。
+不含初始化、单独重置和最终快照。C512长请求在解码时间内包含切换模型和传递有效KV。
+表中重复次数按请求计。C256输入113个词元时在同一进程跑两次，其他选定配置均使用独立进程。
+
+| NP101模式和容量 | 输入 → 输出 | RK1828配置 | RK请求数 | 首词（s） | 整体（tok/s） | 解码（tok/s） | 整体加速比 |
 |---|---:|---|---:|---:|---:|---:|---:|
-| EP C64 | 17 → 16 | M8 pointwise | 9 | 1.782 → 0.059 | 1.96 → 44.21 | 2.35 → 49.58 | 22.57× |
-| SoC C128 | 17 → 16 | M16 pointwise | 3 | 1.152 → 0.047 | 2.95 → 39.18 | 3.50 → 41.56 | 13.30× |
-| SoC C128 | 97 → 16 | M16 pointwise | 3 | 5.488 → 0.165 | 1.64 → 30.36 | 3.50 → 41.48 | 18.55× |
-| SoC C256 | 17 → 16 | M16 pointwise | 3 | 1.665 → 0.067 | 3.00 → 28.33 | 4.09 → 30.12 | 9.44× |
-| SoC C256 | 113 → 16 | M16 pointwise | 2 | 6.374 → 0.260 | 1.52 → 20.97 | 3.62 → 29.83 | 13.78× |
-| SoC C256 | 241 → 16 | M16 pointwise | 6 | 21.461 → 0.524 | 0.64 → 15.69 | 4.09 → 30.25 | 24.65× |
-| SoC C512 | 17 → 16 | M16 pointwise (short only) | 3 | 1.842 → 0.102 | 2.45 → 18.27 | 3.21 → 19.40 | 7.45× |
-| SoC C512 | 497 → 16 | M8 prefill / M1 decode | 3 | 47.108 → 3.636 | 0.31 → 1.07 | 3.24 → 1.33 | 3.47× |
+| EP C64 | 17 → 16 | M8 逐点卷积 | 9 | 1.782 → 0.059 | 1.96 → 44.21 | 2.35 → 49.58 | 22.57× |
+| SoC C128 | 17 → 16 | M16 逐点卷积 | 3 | 1.152 → 0.047 | 2.95 → 39.18 | 3.50 → 41.56 | 13.30× |
+| SoC C128 | 97 → 16 | M16 逐点卷积 | 3 | 5.488 → 0.165 | 1.64 → 30.36 | 3.50 → 41.48 | 18.55× |
+| SoC C256 | 17 → 16 | M16 逐点卷积 | 3 | 1.665 → 0.067 | 3.00 → 28.33 | 4.09 → 30.12 | 9.44× |
+| SoC C256 | 113 → 16 | M16 逐点卷积 | 2 | 6.374 → 0.260 | 1.52 → 20.97 | 3.62 → 29.83 | 13.78× |
+| SoC C256 | 241 → 16 | M16 逐点卷积 | 6 | 21.461 → 0.524 | 0.64 → 15.69 | 4.09 → 30.25 | 24.65× |
+| SoC C512 | 17 → 16 | M16 逐点卷积 （仅短请求） | 3 | 1.842 → 0.102 | 2.45 → 18.27 | 3.21 → 19.40 | 7.45× |
+| SoC C512 | 497 → 16 | M8 预填充 / M1解码 | 3 | 47.108 → 3.636 | 0.31 → 1.07 | 3.24 → 1.33 | 3.47× |
 
-The original C256 241-token control reached 1.88 tok/s at M1. Fixed M4, M8 and M16
-Gemm reached about 5.84, 9.54 and 15.2. Switching both FFN projections in all 24 layers
-to pointwise gave 15.69 across six requests. The surrounding M16 Gemm controls remained
-near 15.2. On C512 the short graph passes the 17-token prompt but fails the 497-token
-final-logit check. For the matched short-then-long sequence, M8 followed by M1 passed
-both turns in three production processes. The long row reports those production runs.
-With M1 alone the long request delivered about 0.58 tok/s.
+C256输入241个词元，原M1为1.88 tok/s，固定M4、M8、M16的Gemm分别约5.84、9.54、15.2 tok/s。
+24层前馈投影改成逐点卷积，6个请求平均15.69 tok/s，前后M16 Gemm对照均约15.2 tok/s。
+C512短图通过17词元请求，497词元请求最终词表分数超差。先短后长且预填充M8、解码M1时，3个正式进程两轮均通过。
+长请求行采用这组数据，仅用M1时约0.58 tok/s。历史C256正式导出与当时测量的候选使用了相同的ONNX、RKNN和外置权重。
 
-The C256 production export reproduced the SHA-256
-digests for the measured candidate's ONNX, RKNN and external weights.
+<a id="c512-direct-graph-performance"></a>
 
-## C512 direct-graph performance
+## C512直接执行同一张图
 
-Each eight-core model ran 17 → 16 followed by 497 → 16 in a new process, first in
-ascending and then descending variant order. Each request used reset mode. Throughput
-includes every completed request regardless of final tensor tolerance. All 320 generated
-IDs matched the references. Times exclude model initialization, explicit reset and
-diagnostic snapshots. Each rate pools both runs.
+每种8核模型在新进程中依次执行17 → 16、497 → 16，各请求重置。不同配置先正序再反序。
+两次合并计算速度，统计所有完成的请求，包含末端张量超差的情况。320个输出ID均与参考一致。
+计时排除模型初始化、显式重置和诊断快照。
 
-| Direct graph | 17 → 16 actual tok/s | 497 → 16 first token (s) | Generation (s) | Actual tok/s | Post-first decode tok/s |
+| 图 | 17 → 16整体（tok/s） | 497 → 16首词（s） | 生成（s） | 整体（tok/s） | 首词后解码（tok/s） |
 |---|---:|---:|---:|---:|---:|
-| M1 Gemm | 9.21 | 26.787 | 27.605 | 0.58 | 18.32 |
-| M4 pointwise | 14.12 | 6.997 | 7.841 | 2.04 | 17.78 |
-| M8 pointwise | 15.50 | 3.586 | 4.447 | 3.60 | 17.41 |
-| M16 Gemm | 17.88 | 1.663 | 2.451 | 6.53 | 19.05 |
-| M16 pointwise | 18.21 | 1.627 | 2.397 | 6.67 | 19.46 |
+| EP C64 | 17 → 16 | M8 逐点卷积 | 9 | 1.782 → 0.059 | 1.96 → 44.21 | 2.35 → 49.58 | 22.57× |
+| SoC C128 | 17 → 16 | M16 逐点卷积 | 3 | 1.152 → 0.047 | 2.95 → 39.18 | 3.50 → 41.56 | 13.30× |
+| SoC C128 | 97 → 16 | M16 逐点卷积 | 3 | 5.488 → 0.165 | 1.64 → 30.36 | 3.50 → 41.48 | 18.55× |
+| SoC C256 | 17 → 16 | M16 逐点卷积 | 3 | 1.665 → 0.067 | 3.00 → 28.33 | 4.09 → 30.12 | 9.44× |
+| SoC C256 | 113 → 16 | M16 逐点卷积 | 2 | 6.374 → 0.260 | 1.52 → 20.97 | 3.62 → 29.83 | 13.78× |
+| SoC C256 | 241 → 16 | M16 逐点卷积 | 6 | 21.461 → 0.524 | 0.64 → 15.69 | 4.09 → 30.25 | 24.65× |
+| SoC C512 | 17 → 16 | M16 逐点卷积 （仅短请求） | 3 | 1.842 → 0.102 | 2.45 → 18.27 | 3.21 → 19.40 | 7.45× |
+| SoC C512 | 497 → 16 | M8 预填充 / M1解码 | 3 | 47.108 → 3.636 | 0.31 → 1.07 | 3.24 → 1.33 | 3.47× |
 
-On the long request both M16 pointwise runs had two out-of-tolerance final logits and
-one out-of-tolerance last-layer value-cache element. M16 Gemm passed all numerical
-checks on the first run. The second had one outlying final logit, five key-cache elements
-and three value-cache elements. These observations span the
-two measured launches only. Raw checks and both timing collections are indexed by
-`.cache/rk1828/opt-parity/c512-direct-performance/performance.json`.
+长请求的两次M16逐点卷积均有2个末次词表分数和最后一层1个V元素超差。
+M16 Gemm首次全部通过，第二次有1个末次分数、5个K和3个V元素超差。结论仅限这两次启动。
+历史索引为`.cache/rk1828/opt-parity/c512-direct-performance/performance.json`。
 
-## Optimization coverage and acceptance
+<a id="optimization-coverage-and-acceptance"></a>
 
-| Experiment from the OPT investigations | RK1828 result and retained scope |
+## 优化范围与验收
+
+| 项目 | RK1828上的结果和边界 |
 |---|---|
-| Block prefill, vocabulary head, context capacity | Compared M1/M4/M8/M16 across C64–512 and fixed final-row versus every-row projection at C256. Static final-row selection passed. C64 M16 failed one cold process's first request, including token IDs. M8 pointwise passed nine requests across three processes. |
-| Feed-forward network and projection layout | Compared Gemm, MatMul, packed QKV, split FFN, split vocabulary projection, transposed layouts and pointwise FFN in 4, 6, 8 or 24 layers. The 24-layer form improved accepted C256 throughput. Splitting the C512 M8 head still left final-logit outliers. |
-| KV layout, precision and movement | Compared resident buffer swaps, full host KV round trips, additive positional updates, mapped current-slot writes, transposed keys, merged key/value and FP32 cache ports. Full host copies reduced C64 M1 actual throughput from roughly 28 to 4 tok/s. Left-aligned writes and transposed K reached about 2.0 tok/s on C256 M1, below the selected block graph. |
-| Readback, host placement and profiling | Compared selected-ID and full-logit readback, host CPU affinity with controls before/after, and aggregated SDK tracing off/on/off. The traced C256 run recorded 45 decode executions for the three-request collection. The main rates use ordinary untraced processes. |
-| Partitioning, weights and decoder handoff | Tested two groups of 12 decoders on separate cores, two/four/eight-core C512 builds, external FFN inputs, direct block decode and M4/M8/M16-to-M1 handoff. The external-weight experiment failed during SDK memory creation and the process exited abnormally. A memory query and a separate known-good C256 run on the second card succeeded afterward. |
-| Embedding and selection | The 4,096- and 8,192-row embedding partitions failed numerical checks. Greedy selection runs on device. A seeded multinomial control compiled to an RKNN custom operator requiring a runtime implementation. Hardware sampling throughput is unavailable. |
-| Functional cost attribution | Replayed all 21 original subgraphs at decoder layers 1, 12 and 24 using archived states at positions 17, 24 and 31. All output elements passed. Each mean spans 18 timed executions with input preparation, explicit transfers and logging excluded. Per-segment timings for both devices are in the evidence index. |
-| NP101-specific interfaces | NBG binaries, FCL calls, Verify cache and private driver tracing belong to the NP101 SDK. Corresponding RK experiments used ahead-of-time RKNN packages, standard graph and layout variants, and public SDK timing. Direct equivalence for those private interfaces remains unavailable. |
+| 分块预填充、词表头、上下文 | C64–512比较M1/M4/M8/M16，C256比较固定末行和逐行投影。静态末行选择通过。C64 M16在一次新进程首条请求失败，ID也不符。M8逐点卷积在3进程的9个请求均通过。 |
+| 前馈与布局 | 比较Gemm、MatMul、QKV打包、拆分FFN和词表、转置、4/6/8/24层逐点卷积。24层改善了通过验收的C256速度。拆分C512 M8词表头仍有分数超差。 |
+| KV精度与搬运 | 比较常驻交换、整组主机往返、按位置相加、映射写入当前槽、转置K、合并KV及FP32端口。整组往返使C64 M1从约28降到4 tok/s。C256 M1左对齐写入与转置K约2.0 tok/s，低于所选分块图。 |
+| 读回、主机与计时 | 比较只取ID和全词表、CPU绑核前后及关闭、开启、再关闭SDK汇总计时。C256的3请求记录了45次解码，主表使用无跟踪进程。 |
+| 切分、权重、解码交接 | 试过两组12层分核、C512的2/4/8核、外置FFN输入、直接分块解码和M4/M8/M16转M1。外置权重在SDK创建内存时异常退出。随后第二块卡的内存查询及独立C256对照成功。 |
+| 嵌入与选词 | 嵌入按4,096或8,192行分块均未通过数值检查。贪心选词在设备完成。固定种子的多项式采样编为自定义算子，缺运行时实现，无法报告硬件吞吐。 |
+| 分段耗时 | 第1、12、24层用位置17、24、31的历史状态回放21张子图，所有元素通过。均值含18次计时，排除输入准备、显式传输和日志。两平台分段结果见证据索引。 |
+| 专用接口 | NBG、FCL、Verify缓存和私有驱动跟踪属于NP101。RK使用预编译RKNN包、通用图和布局变体、公开SDK计时，无法逐一对应这些私有接口。 |
 
-A successful full request requires exact selected IDs and consumed length, every final
-logit and live final-layer K/V element within `abs(error) <= 0.08 + 0.02 * abs(reference)`,
-and zero unused KV slots. The C256 EP 241/3/241 boundary prompts use different IDs from
-the accepted SoC long/short/long suite. EP long prompts exceeded the final-logit tolerance.
-In the EP three-turn 36/78/121-token replay all 48 output IDs matched for both reset and
-prefix reuse, but final tensors exceeded tolerance. On the C512 21/109/193/274-token replay,
-M1 returned all 256 expected output IDs with matching last-layer KV and final-logit
-outliers on each of the four turns. These workloads have no accepted speedup here.
-C256 also passed the original single-request capacity boundary (256 → 1, then stop).
-Historical C128/113 NP101 kernel-health acceptance was withdrawn. The reported 113-token
-row uses the separately accepted C256 baseline with identical input IDs.
+完整请求要求选词ID和已消费长度准确，末次全词表和末层有效KV均满足`abs(error) <= 0.08 + 0.02 * abs(reference)`，未用槽清零。
+EP的C256边界输入241/3/241与SoC长短长样例ID不同，EP长请求末次分数超差。
+EP的36/78/121词元三轮重放在重置和续接下均命中全部48个ID，末端张量超差。
+C512的21/109/193/274词元四轮重放中，M1命中256个ID，末层KV正确，每轮末次分数均有超差。
+以上均不报告验收加速比。C256另通过单请求容量边界（256 → 1后停止）。
+历史NP101 C128输入113的内核健康验收已撤回，表中改用独立通过且输入ID相同的C256。
 
-The dynamic M16 selection experiment on `0000:01:00.0` returned an output acknowledgement
-failure. A subsequent original-model information query timed out. The failed process
-exited and that card was left in its existing state. The reported runs use the independent
-second card specified above.
+`0000:01:00.0`上的动态M16选择实验报输出确认失败，此后原模型信息查询也超时。
+失败进程已退出，该卡保留现场，文中数据来自另一块独立卡。
 
-## Original C256 M1 board configuration
+<a id="original-c256-m1-board-configuration"></a>
 
-On 2026-11-25, RKNN3 1.2.0 ran the original NP101 C256 request on a single RK1828
-using its eight cores. The device exposes FP16 KV and logits, an FP32 attention-mask port
-and INT32 token IDs. The single-core full model failed during initialization. The eight-core
-build distributes the weights across the card. Keep the unused Gemm beta coefficient at one
-when exporting two-input projections. Toolkit 1.2.0 folds a following bias into Gemm;
-the zero-coefficient export reproduced the bias-free first-layer K and V on hardware.
+## C256 M1最初板端配置
 
-For 17 prompt tokens and 16 generated tokens, three independent runs matched all 16 reference
-IDs. The final 50,272 logits and both last-layer KV tensors (32,768 consumed elements each)
-passed the original device tolerances. Unused KV slots read back as zero. The three final
-snapshots were byte-identical. The post-prefill snapshot also passed. Median first-token time
-was 0.571 s, generation time 1.084 s, actual output 14.77 tok/s and post-first-token
-decode 29.13 tok/s over 15 intervals. Model initialization is outside these timings.
+2026-11-25，以RKNN3 1.2.0在单卡8核运行NP101原C256请求。KV与分数为FP16，注意力掩码为FP32，词元ID为INT32。
+单核整模在初始化失败，8核版将权重分布到整张卡。双输入投影的Gemm应保持未用的beta系数为1。
+工具链会将后续偏置折叠进Gemm，系数为0时在硬件上复现了第一层无偏置K和V。
 
-A separate C256 run with 128 input tokens generated all 64 expected tokens and passed
-the final logit and KV checks. This single request recorded a first-token time of 4.236 s,
-generation time of 6.341 s, 10.09 tok/s actual output and 29.93 tok/s over 63 subsequent
-intervals. The original prompt, reference, generation record and validation are in
-`.cache/rk1828/opt-c256/long-128-64-dsfdNf1w/`.
+17输入、16输出，3次独立运行均命中16个ID。末次50,272个词表分数和末层K、V各32,768个有效元素满足原容差，
+空槽为零，3次最终快照逐字节一致，预填充结束快照也通过。中位首词时间0.571 s，生成1.084 s，
+实际14.77 tok/s，首词后15个间隔29.13 tok/s，不含初始化。
 
-An additional teacher-forced comparison inspected the complete vocabulary at all 16 prediction
-steps. Eleven of 804,352 scores exceeded `atol=0.08, rtol=0.02` against the pinned CPU
-full-prefix reference, at steps 2, 3 and 13. The first and final steps passed. Expanding softmax
-in the source graph still produced fused attention in the compiler. A left-aligned additive
-KV update reproduced the same outlier counts. Running two groups of 12 layers on separate
-single cores increased the count to 36. The eight-core graph is the verified deployment for
-the original acceptance scope. Per-step logit equivalence and the internal precision of all
-fused arithmetic remain open.
+一次128输入、64输出的C256检查命中全部ID，末次分数与KV均通过。首词4.236 s，生成6.341 s，
+实际10.09 tok/s，后续63个间隔29.93 tok/s。原记录在`.cache/rk1828/opt-c256/long-128-64-dsfdNf1w/`。
 
-## Evidence
+另用固定输入逐步对照16步全词表，与CPU全前缀参考相比，804,352个分数中11个超过`atol=0.08, rtol=0.02`，
+集中在第2、3、13步。首尾两步通过。显式展开softmax后仍被编译器融合。
+左对齐相加更新KV得到相同超差计数，两组12层分配到不同单核则增至36个。8核版仅满足原验收范围。
+逐步分数等价性及融合计算内部精度仍未查明。
 
-Under `.cache/rk1828/`, `opt-parity/comparison.json` lists eight matched
-workloads and 96 trials including failures. The trial directories retain
-the input fixtures, measurements, validation outputs and device history.
-The C256 M1 median and per-step checks are in `opt-c256/acceptance.json`.
-Compiler logs and manifests are in
-`retired-records-20261218/opt-compiler-evidence.tar.gz`. The old payload
-and runner digests identify historical runs only. The dynamic selection
-failure and the later failed original-model retry remain on record.
+<a id="evidence"></a>
+
+## 证据
+
+`.cache/rk1828/`下的`opt-parity/comparison.json`收录8组同条件负载及96次尝试，包含失败项。
+各次目录包含输入、测量、验证和设备历史。C256 M1中位数及逐步核对见`opt-c256/acceptance.json`。
+编译日志与清单在`retired-records-20261218/opt-compiler-evidence.tar.gz`。
+旧标识仅供历史追溯，动态选择失败及随后原模型重试失败均保留。

@@ -35,6 +35,13 @@ fn reject(a: &Value, b: &Value, vary: &[String]) -> Option<String> {
     }) {
       return Some("missing or invalid input IDs".into());
     }
+    if row["reused_tokens"]
+      .as_u64()
+      .zip(row["input"].as_u64())
+      .is_none_or(|(reused, input)| reused > input)
+    {
+      return Some("invalid reused token count".into());
+    }
     if row["scope"] == "turn" && row["state_match"] != true {
       return Some("unverified history".into());
     }
@@ -58,12 +65,16 @@ fn reject(a: &Value, b: &Value, vary: &[String]) -> Option<String> {
     "schedule",
   ] {
     for v in [&a[key], &b[key]] {
-      if !v.as_u64().is_some_and(|n| n > 0 || key == "reused_tokens")
-        && !v
-          .as_str()
-          .is_some_and(|s| !s.trim().is_empty() && s != "unknown")
-        && !v.as_array().is_some_and(|ids| !ids.is_empty())
-      {
+      let valid = match key {
+        "input_ids" | "reused_tokens" => true, // Checked against the input length above.
+        "cap" | "capacity" | "output" | "width" => v.as_u64().is_some_and(|n| n > 0),
+        _ => {
+          v.as_str()
+            .is_some_and(|s| !matches!(s.trim(), "" | "unknown"))
+            || v.as_array().is_some_and(|items| !items.is_empty())
+        }
+      };
+      if !valid {
         return Some(format!("missing {key}"));
       }
     }
@@ -190,9 +201,17 @@ pub(in crate::workflow) fn compare_queues(
 fn compare_only_reviewed_matches_and_sum_durations_first() {
   let mut report = Report::new(&[]);
   report.summary = json!({"runs":2});
-  for (i, (base, new)) in [(2., 1.), (3., 3.), (3., 2.), (1., 1.), (3., 2.)]
-    .into_iter()
-    .enumerate()
+  for (i, (base, new)) in [
+    (2., 1.),
+    (3., 3.),
+    (3., 2.),
+    (1., 1.),
+    (3., 2.),
+    (2., 1.),
+    (2., 1.),
+  ]
+  .into_iter()
+  .enumerate()
   {
     for (queue, ttft) in [("old", base), ("new", new)] {
       let mut row = json!({"queue":queue,"backend":"specferry","scope":"turn",
@@ -207,6 +226,8 @@ fn compare_only_reviewed_matches_and_sum_durations_first() {
         ("old", 2) => row["backend"] = json!("mixed"),
         ("new", 3) => row["input_ids"][1] = json!(33),
         ("old", 4) => row["backend"] = json!("llm-session"),
+        ("new", 5) => row["width"] = json!("n/a"),
+        (_, 6) => row["reused_tokens"] = json!(3),
         _ => {}
       }
       report.rows.push(row);
@@ -219,4 +240,6 @@ fn compare_only_reviewed_matches_and_sum_durations_first() {
   assert_eq!(out.rows[2]["reason"], "mixed path");
   assert_eq!(out.rows[3]["reason"], "different input_ids");
   assert_eq!(out.rows[4]["use"], "external-reference");
+  assert_eq!(out.rows[5]["reason"], "missing width");
+  assert_eq!(out.rows[6]["reason"], "invalid reused token count");
 }

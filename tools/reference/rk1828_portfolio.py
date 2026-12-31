@@ -1,9 +1,4 @@
-"""Offline RK1828 text references without executing checkpoint-supplied code.
-
-Use a local, verified safetensors checkpoint. The shape-only mode reads shard headers
-extracted during acquisition. It never interprets missing weights as successful
-inference or as permission to start a device.
-"""
+"""Independent eager BF16 text model for the offline greedy reference."""
 
 from pathlib import Path
 
@@ -62,24 +57,10 @@ def load_model(root, config):
 
 
 def execute(args):
-    if hasattr(args, "prompt") and not args.first:
+    if not args.first:
         return sample(args, None)
     root = Path(args.checkpoint)
     config = AutoConfig.from_pretrained(
         root, local_files_only=True, trust_remote_code=False
     ).get_text_config()
-    if args.check_shapes:
-        with torch.device("meta"):
-            expected = model_class(config)(config).state_dict()
-        return dict(
-            expected={key: list(value.shape) for key, value in expected.items()},
-            tied=config.tie_word_embeddings,
-        )
-    if not hasattr(args, "prompt"):
-        return dict(
-            model_type=config.model_type,
-            vocabulary=config.vocab_size,
-            positions=config.max_position_embeddings,
-            eos_token_id=getattr(config, "eos_token_id", None),
-        )
     return sample(args, lambda: (load_model(root, config), None))

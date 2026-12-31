@@ -174,26 +174,29 @@ impl Schedule {
     })
   }
 }
-pub(crate) fn supervised(
-  profile: &str,
-  mode: &str,
-  supervisor: &Path,
-  root: &Path,
-  requests: &str,
-  run: &Path,
-  deployment: &str,
-  lock: std::fs::File,
-  attempt: usize,
-) -> Query<Report> {
-  Schedule {
-    board_lock: Some(lock),
-    attempt,
-    expected_deployment: Some(deployment.into()),
-    supervisor: Some(supervisor.into()),
-    output: Some(run.into()),
-    ..Schedule::new(profile, mode)?
+
+pub(crate) struct SupervisedRun<'a> {
+  pub profile: &'a str,
+  pub mode: &'a str,
+  pub supervisor: &'a Path,
+  pub output: &'a Path,
+  pub deployment: &'a str,
+  pub lock: std::fs::File,
+  pub attempt: usize,
+}
+
+impl SupervisedRun<'_> {
+  pub fn execute(self, root: &Path, requests: &str) -> Query<Report> {
+    Schedule {
+      board_lock: Some(self.lock),
+      attempt: self.attempt,
+      expected_deployment: Some(self.deployment.into()),
+      supervisor: Some(self.supervisor.into()),
+      output: Some(self.output.into()),
+      ..Schedule::new(self.profile, self.mode)?
+    }
+    .run_text(root, requests)
   }
-  .run_text(root, requests)
 }
 
 #[derive(Clone)]

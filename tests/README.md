@@ -12,94 +12,87 @@ SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
 
 ## CPU 检查
 
-按改动选测试。默认工作区测试只离线运行 Cargo Release 测试，CTest 和 Python 须另跑。
-用 `--debug` 显式改为 Debug。检查坏输入时保留 Release 测试，不能依赖调试断言。
+首次使用先在仓库根目录配置 CLI，随后按改动选择测试。CLI 测试用 CMake 预设，
+推理和监护测试用 `manage workspace --test`。两者默认离线运行 Rust Release 测试。
+排错可用 `--debug` 切换执行器测试。坏输入须在 Release 下拒绝，不能依赖调试断言。
 
 ```sh
+cmake --preset cli
+cmake --build --preset cli
+FILTER=deploy::np101::qwen cmake --build --preset test-cli
 specferry manage workspace --test --dry-run
 specferry manage workspace --test
-make test-cli FILTER=queue_paths
-```
-
-C++ 或 Python 检查前，用 `specferry compile program --name runtime --target native --dry-run`
-预览不依赖 SDK 的构建。程序位于 `build/runtime/host/default/release/`。
-构建完成后运行 `ctest --test-dir build/intermediate/cmake/host/default/release -L cpu --output-on-failure`。
-Python 套件默认使用上述运行目录中的 `specferry_supervise`，用 `SPECFERRY_TEST_SUPERVISOR` 可另选。
-也可在[项目环境](../README.md#np101)中按 Python 套件默认路径独立构建。
-
-```sh
-cmake -G Ninja -S . -B build/intermediate/cmake/host/default/release -DSPECFERRY_TARGET=host -DCMAKE_BUILD_TYPE=Release
-cmake --build build/intermediate/cmake/host/default/release
-python -m unittest discover -s tests -t .
-ctest --test-dir build/intermediate/cmake/host/default/release -L cpu --output-on-failure
+specferry manage workspace --test --target np101-ep
+specferry manage workspace --test --target np101-soc
 specferry manage workspace --check-format
 ```
 
-Python 测试覆盖包、来源及端口完整性，生成策略与 token 数、数值验收、内存预算及恢复规则。
-监督测试用已构建的 `build/runtime/host/default/release/specferry_supervise` 运行模拟子进程，
-检查采样/发布阻塞、独立时限、无效/重复就绪、exec 失败、暂停的子进程、后代进程及控制方通道关闭。
-[CTest 定义](CMakeLists.txt)覆盖主机上的生成和请求解析、两端修正约定、SDK 计时及内存预算。
-启用 `BUILD_TESTING` 后 EP、SoC 另有依赖 SDK 的数据和请求检查。
-交叉编译的测试不注册为主机执行。CPU 测试均不打开 NP101。
+CLI 测试可用 `FILTER` 按名称筛选，覆盖打包、来源和端口、CPU 参考、数值判定、
+计时汇总、部署及恢复规则。省略 `FILTER` 运行全套 CLI 测试。
+默认工作区测试覆盖公共推理库和监护程序，包括生成与请求解析、SDK 计时、
+就绪信号、独立时限、启动失败、暂停和遗留进程。可加 `--filter 名称子串`。
+NP101 目标另需匹配的 SDK。EP 在主机测试模型与数据约定，SoC 只交叉编译测试。
+这些命令均不打开 NP101。
+
+检查可选探针时也要编译测试目标，避免条件编译隐藏设备程序共用的函数。
+在 NP101 开发主机上分别检查 EP 和 SoC，以下命令只做静态检查，不启动探针。
+
+```sh
+specferry manage env --target np101-ep --exec -- cargo check -p specferry-np101 \
+  --release --locked --all-targets --features device-checks
+specferry manage env --target np101-soc --exec -- cargo check -p specferry-np101 \
+  --release --locked --all-targets --features device-checks --target riscv64gc-unknown-linux-gnu
+```
+
+### 独立的分块递归检查
+
+在含ONNX和NumPy的参考环境中运行`python -I -B tests/integration/onnx_reference.py`。
+测试通过当前CLI导图，使用ONNX参考执行器对照逐词FP64计算，检查连续两块的输出和块末状态。
+仅修改Rust导出或相关算子时运行，不加载设备SDK。
 
 ### 离线复核 NP101 Qwen 快照
 
-对已封存的完整生成记录，用[配对函数](../tools/validate/qwen3_5/batch_pairs.py)
-从 `request.json` 和 `reference.json` 读取重复次数、容量、类型和形状，检查每份文件的字节数。
-它逐头截取已消费位置的键值缓存（KV），在临时目录写入可见部分和配对清单，退出 `with` 后清理。
-下例中的 `fixture` 是参考目录，`device` 是含 `measured.0.*.bin` 的目录，两者都是 `Path`。
+对已封存的完整生成记录，用 `--np101-qwen` 比较隐藏值、递归状态和键值缓存（KV）。
+`FIXTURE` 是含 `request.json`、`reference.json` 和 `expected.*.bin` 的参考目录，
+`DEVICE` 是已取回的 `measured.0.*.bin` 等各轮输出所在目录。
 
-```python
-import subprocess
-
-from tools.validate.qwen3_5.batch_pairs import snapshot_batch
-
-with snapshot_batch(fixture, device) as manifest:
-    subprocess.run(
-        ["specferry", "analyze", "output", "--batch", manifest, "--json"],
-        check=True,
-        timeout=60,
-    )
+```sh
+specferry analyze output --np101-qwen --reference FIXTURE --actual DEVICE --json
 ```
 
-超差时 CLI 输出报告并返回非零状态。该命令仅复核独立张量。
-token、停止原因、消费位置、重置、被遮挡的旧槽、未写槽和资源释放仍由原平台验收程序检查。
+命令先检查重复次数、容量、已消费位置、类型、形状和全部文件的字节数，再按参考文件的
+张量顺序及重复编号输出结果。逐头读取 KV 的有效部分，无须另存清单和可见 KV 副本。
+递归状态使用[原容差](../tools/validate/qwen3_5/tolerances.json)中的
+`fp32_state_from_fp16_pipeline`，其余使用 `fp16_pipeline`。超差即返回非零状态。
+可用 `--threads` 指定最大线程数，或用 `--kernel` 选择比较内核。
+此命令仅读取本地记录并复核独立张量。
+复核完整生成结果及释放记录时，使用与请求匹配的目标，例如
+`specferry manage artifacts evaluate --target soc --request FIXTURE --actual DEVICE`。
+离线复核不能代替当时的监护、内核和独占检查。
 
 ## 显式设备检查
 
-NP101 设备检查须显式启用，CTest 不运行这些程序。按下方配置构建时，
-检查程序与监护程序同在 `build/runtime/np101-ep/default/release/`，只构建一个检查目标也会构建监护程序。
-独立构建树仍使用同一树下的 `tests/` 和 `bin/`。Python 的[默认程序路径](../tools/deploy/programs.py)
-只指向正式构建。仅支持显式指定程序的入口可直接使用独立构建。
+先离线构建检查程序。EP 的检查程序和监护程序在
+`build/runtime/np101-ep/default/release/`。交叉构建成功只说明程序能链接，
+`bench np101 check` 目前仅接 EP。禁止绕过监护直接运行设备程序。
 
 ```sh
-cmake -G Ninja -S . -B build/intermediate/cmake/np101-ep/default/release \
-  -DSPECFERRY_TARGET=ep -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_TESTING=ON -DSPECFERRY_BUILD_DEVICE_TESTS=ON
-cmake --build build/intermediate/cmake/np101-ep/default/release
+specferry compile program --name device-checks --target np101-ep
+specferry compile program --name device-checks --target np101-soc
+specferry bench np101 check --help
 ```
 
-现有 SoC 交叉构建还须 `-DBUILD_TESTING=ON` 才构建设备检查。
-每次运行前遵守[恢复指南](../docs/np101-recovery.md)。CLI 暂无 NP101 真机适配器，
-使用下列相应受监督 Python 入口。直接运行原生检查没有看门狗。历史诊断须专项授权。
+每次部署或执行前遵守[恢复指南](../docs/np101-recovery.md)，检查故障台账和当前硬件。
+下表省略统一前缀 `specferry bench np101`。EP 的 `ep` 和 `check` 均须指定
+`--output`，可用 `--prepare-only` 离线预览。实际运行须用新目录。
 
 | 命令 | 维护范围 |
 |---|---|
-| `tools/deploy/execute/np101/ep/opt.py` | OPT 完整推理、组件基线或图后端、请求、数值及释放验收 |
-| `tools/deploy/execute/np101/ep/qwen.py` | 完整 Qwen 请求准备、CPU 参考和本地 EP 推理 |
-| `tools/deploy/execute/np101/soc/cli.py` | 离线准备、部署、限时远程执行及取证 |
-| `tools/validate/np101/compiled.py --plan PLAN --case CASE` | 核验编译模型及对应来源 |
-| `tools/validate/np101/model.py` | OPT 解码器、选择及 IO 约定 |
-| `tools/validate/np101/operators.py` | 查表、投影、采样、KV 追加及 FP16 保真 |
-| `tools/benchmark/opt_conversation.py` | 既有 OPT 多轮复用与重置对比，分进程 |
-
-EP 命令从预检到运行中内核监视、数值/释放检查和延迟观察全程持设备锁。
-有相应权限才用 `--sudo-read-only`。已停用的 `--lifecycle-check` 在设备使用前即被拒绝。
-
-用 `--help` 查支持的输入，支持时可用 `--prepare-only`。诊断不代表支持该模型配置。
-原生检查须用固定样例和约定的恢复对照。内存对照为每个 const/nonconst 段分配
-1/4/16 MiB 并检查内容保留，不运行图，不能证明整池完整。
-编译图对照用小型 NBG 和已有 1–3 输入参考，不能衡量整模性能。
+| `ep --deployment WEIGHTS --request REQUEST --package MODEL --output RUN` | Qwen 完整请求和参考验收 |
+| `check compiled-graph --fixture FIXTURE` | 1–3 输入的小型编译图（NBG）对照，可加 `--repeat` |
+| `check` 的 `lookup`、`projection`、`sampling`、`kv`、`cache-append`、`fp16-preservation` | 单项算子检查，参数见各自的 `--help` |
+| `check memory` | 常量与非常量各分配 1、4、16 MiB 并检查内容保留，不运行图，不能证明整池完整 |
+| `deploy BUNDLE`、`run BUNDLE --output RUN`、`collect BUNDLE --output RUN` | SoC 部署、限时运行和中断后继续取证 |
 
 ## 模型验收
 
@@ -115,29 +108,20 @@ EP 命令从预检到运行中内核监视、数值/释放检查和延迟观察�
 
 ## 导出器
 
-Python 导出器在主机运行。离线 NBG 编译须使用厂商提供的编译器根文件系统，无需连接设备。
+在主机运行 `specferry manage artifacts qwen --help` 查导出选项。
+离线 NBG 编译须使用厂商提供的编译器根文件系统，无需连接设备。
 运行包只含 NBG 与来源、SDK、端口、预算清单，编译用 ONNX、生成的 C 文件及日志留在包外。
 
-| 脚本 | 输出 |
-|---|---|
-| `tools/deploy/export/opt/cli.py` | OPT 打包权重和原生索引 |
-| `tools/deploy/export/qwen3_5/cli.py` | Qwen 文本权重缓存、原生索引及容量估算 |
-| `tools/deploy/export/opt/ffn.py` | 融合的 M1 FFN/最终归一化图，可选头及投影 |
-| `tools/deploy/export/opt/projections.py` | 显式指定公开端口排列的 QKV、输出及头图 |
-| `tools/deploy/export/opt/model.py` | 解码器/整模 NBG、固定容量及 KV 精度和更新约定 |
-| `tools/deploy/export/qwen3_5/blocks.py` | DeltaNet 或 FFN 块与绑定来源的组合包 |
+用 `export-weights` 导出权重和索引，`verify-weights` 验证，
+`export-graphs` 生成 ONNX 或编译图，`package` 打包，`verify-package` 复核。
 
-Qwen 用 `blocks.py` 配
+Qwen 用 `qwen export-graphs` 配
 `--part mixer --outer-product multiply --fuse-input-norm --joint-state-reads --all-layers`
 导出带归一化、联合读取 FP32 状态的 DeltaNet。保留 M1 包，另加 `--batch-tokens 8`
 生成独立的 18 层完整 M8 Prefill 包。24 个 FFN 用 `--part feed-forward --all-layers`，
-统一选 `--batch-tokens` 为 1、8 或 16。用 `--mixers-package` 及 `--package-output`
-与匹配的 M1 混合器合并。M4 仅支持独立导出。
+通过 `qwen package --mixers M1 --feed-forward FFN` 和对应请求组合。
+分块预填充另给 `--prefill PREFILL`。M4 FFN 仅支持独立导出。
 见[支持组合](../docs/getting-started.md#用-json-保存准备参数)。
-
-OPT 编译 Prefill 包复用 M1 KV 输入及临时输出，每层须先提交再复用。
-`select`/`narrow-select` 和 FP16 KV 的端口约定不同，禁止互换包或仅因导出器接受参数就判定支持。
-已验组合见状态文档。
 
 ## 已停用诊断
 

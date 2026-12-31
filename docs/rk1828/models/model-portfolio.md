@@ -1,959 +1,797 @@
-# Comparing SpecFerry and RKNN3 Session on six models
+<a id="comparing-specferry-and-rknn3-session-on-six-models"></a>
 
-> **摘要**　六个模型覆盖稠密与专家两类结构。先看各精度能运行的完整路径，再看回答质量。Qwen3.5-0.8B与Gemma4-14B-A4B的W4结果仅供诊断，不能据此推荐部署。
+# 六个模型上的 SpecFerry 与 RKNN3 Session 比较
 
-Start with [precision and feature coverage](#coverage), then see the
-[workloads](#workloads-and-evidence) and [next experiments](../../../TODO.md#rk1828-model-comparison).
-The detailed records below retain earlier results even when a faster path
-exists. Measurements cover the RK3588 host and RK1828 cards.
+在 RK3588 主机和 RK1828 卡上比较稠密与混合专家（MoE）模型。
+先看[精度和功能覆盖](#coverage)，再查[负载](#workloads-and-evidence)和
+[后续试验](../../../TODO.md#rk1828-model-comparison)。
+下文保留早期路径的测量，即使已有更快实现。Qwen3.5-0.8B 和 Gemma4-14B-A4B
+的 W4 结果只供诊断，不能据此推荐部署。
 
-## Questions and scope
+<a id="questions-and-scope"></a>
 
-1. Which checkpoints can generate a complete text answer through each backend?
-2. With matched resources, where is the remaining gap in time to first token
-   (TTFT), post-first Decode, request time and memory?
-3. Within each model, how much do the validated SpecFerry optimizations save?
-   Which gains survive at both W4A16 and W6A16? Does W8A16 improve answers?
+## 问题与范围
 
-Use one independent, autoregressive text request at a time on the RK3588
-and up to four RK1828 cards. No speculative tokens, concurrent requests,
-image or audio processing. Use the text decoder from each checkpoint.
-Exclude optional prediction heads consistently and disclose any resident
-multimodal components. Report native deployments and matched comparisons
-separately. The two backends can have different working configurations.
+1. 每个后端可用哪些检查点生成完整文本回答？
+2. 在资源匹配时，首个 token 等待时间（TTFT）、首个 token 后的解码（Decode）、
+   请求总时间和内存还有多少差距？
+3. 同一模型内，已验证的 SpecFerry 优化能节省多少？哪些收益在 W4A16、W6A16
+   均成立？W8A16 能否改善回答？
 
-## Checkpoints and sources
+每次在 RK3588 和至多四张 RK1828 卡上运行一个独立自回归文本请求。
+不猜测 token、不并发请求、不处理图像或音频。仅用各检查点的文本解码器。
+统一排除可选预测头，注明仍常驻的多模态组件。原生部署和匹配对照分列，
+两后端各自可用的配置可能不同。
 
-| Checkpoint | Distinguishing feature | Native source or evidence |
+<a id="checkpoints-and-sources"></a>
+
+## 检查点和来源
+
+| 检查点 | 主要特点 | 原生来源或证据 |
 | --- | --- | --- |
-| [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) | Single-card recurrent control | [Local conversion](../performance/qwen.md#group-32-integer-weights-on-one-rk1828) |
-| [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | Dense recurrence at larger scale | [RKNNAI](https://huggingface.co/RKNNAI/RK1828-VLM-Qwen3.5-9B), [Firefly listing](https://huggingface.co/t-firefly/qwen3.5-9b-rknn3-rk1828) |
-| [Qwen4-9B-A3B](https://huggingface.co/Theunixroot/Qwen4-9B-A3B) | Four residual streams, per-layer embeddings (PLE) and routed experts | [Fragment and hold](../experiments/qwen4-decode-investigation-results.md#official-llm-session) |
-| [Gemma4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it) | PLE and cross-layer KV readers | [Firefly](https://huggingface.co/t-firefly/gemma4-e4b-rknn3-rk1828/tree/main), [Rockchip example](https://github.com/airockchip/rknn3-model-zoo/tree/main/examples/gemma4) |
-| [Gemma4-12B-it](https://huggingface.co/google/gemma-4-12B-it) | 48 dense layers with independent KV | [Firefly](https://huggingface.co/t-firefly/gemma4-12b-rknn3-rk1828) |
-| [Gemma4-14B-A4B](https://huggingface.co/blascotobasco/Gemma-4-14B-A4B-Heretic-v2/tree/main/final) | Community 26B derivative, 64 experts with top-eight routing | No matching package verified |
+| [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) | 单卡递归对照 | [本地转换](../performance/qwen.md#group-32-integer-weights-on-one-rk1828) |
+| [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | 更大规模的稠密递归 | [RKNNAI](https://huggingface.co/RKNNAI/RK1828-VLM-Qwen3.5-9B), [Firefly 目录](https://huggingface.co/t-firefly/qwen3.5-9b-rknn3-rk1828) |
+| [Qwen4-9B-A3B](https://huggingface.co/Theunixroot/Qwen4-9B-A3B) | 4 条残差流、逐层嵌入（PLE）和路由专家 | [片段与停用记录](../experiments/qwen4-decode-investigation-results.md#official-llm-session) |
+| [Gemma4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it) | PLE 和跨层键值（KV）缓存读取端 | [Firefly](https://huggingface.co/t-firefly/gemma4-e4b-rknn3-rk1828/tree/main), [Rockchip 示例](https://github.com/airockchip/rknn3-model-zoo/tree/main/examples/gemma4) |
+| [Gemma4-12B-it](https://huggingface.co/google/gemma-4-12B-it) | 48 层稠密网络，各有独立 KV | [Firefly](https://huggingface.co/t-firefly/gemma4-12b-rknn3-rk1828) |
+| [Gemma4-14B-A4B](https://huggingface.co/blascotobasco/Gemma-4-14B-A4B-Heretic-v2/tree/main/final) | 社区从 26B 派生，64 个专家选 8 | 未验证匹配包 |
 
-A cross-checkpoint difference cannot isolate the effects of recurrence or
-a mixture of experts (MoE). Use within-model controls for causal claims.
+不同检查点间的差异不能分离递归或 MoE 的作用。判断原因应使用同一模型内的对照。
 
-### Retired models
+<a id="retired-models"></a>
 
-On 2026-12-18 the RK1828 [OPT-350M](../../archive/rk1828-opt-comparison.md) path,
-Gemma4-8B-A4B and [Qwen4-5B-Dense](https://huggingface.co/North-ML1/Qwen4-5B-Dense)
-were retired. The latter two failed quality checks even on BF16. Their
-board runs used W4A16, with a W6 head on Qwen4. Neither had a complete
-W6A16 or W8A16 board run. Retain the historical [Qwen](#four-card-portfolio-generation)
-and [Gemma](#gemma4-text-generation) measurements. Source identities and
-deployment metadata remain under `.cache/rk1828/retired-records-20261218/{q5,h4}`.
-The raw runs remain in `portfolio-IXnbnS6P/{bringup,gemma-text}/results`.
+### 已淘汰模型
+
+2026-12-18 淘汰 RK1828 的 [OPT-350M](../../archive/rk1828-opt-comparison.md) 路径、
+Gemma4-8B-A4B 和 [Qwen4-5B-Dense](https://huggingface.co/North-ML1/Qwen4-5B-Dense)。
+后两者即使用 BF16 也未通过质量检查。板测为 W4A16，Qwen4 配 W6 头，
+均未完成 W6A16 或 W8A16 整模板测。保留历史 [Qwen](#four-card-portfolio-generation)
+与 [Gemma](#gemma4-text-generation) 记录。
+来源与部署元数据位于 `.cache/rk1828/retired-records-20261218/{q5,h4}`，
+原始运行在 `portfolio-IXnbnS6P/{bringup,gemma-text}/results`。
 
 [Qwen3.5-9B-A2.6B](https://huggingface.co/Takenoko12345678/Sharpen-Qwen-3.5-9B-A2.6B-Preview)
-was also retired on 2026-12-18. Its [W4A16 run](#four-card-portfolio-generation)
-demonstrated variable expert widths and changing router sizes on four cards.
-W6, W8, multi-row Prefill and Session were untested. Source metadata, the
-fold check, deployment manifest and placement remain in
-`.cache/rk1828/retired-records-20261218/sh`. The original input IDs,
-outputs, release records and timings remain under
-`portfolio-IXnbnS6P/bringup/{scratch/sh*.ids,results/sh-*}`.
+同日淘汰。[W4A16 四卡实测](#four-card-portfolio-generation)覆盖可变专家宽度和路由尺寸。
+W6、W8、多行预填充（Prefill）和 Session 均未测。来源元数据、折叠检查、部署清单与放置
+保留在 `.cache/rk1828/retired-records-20261218/sh`，原始输入 ID、输出、
+释放和计时在 `portfolio-IXnbnS6P/bringup/{scratch/sh*.ids,results/sh-*}`。
 
-The Qwen4-5B-Dense model card describes
-pruning Qwen4-35B-A3B from 256 to 16 routed experts per layer, activating
-all 16 with softmax weights alongside the shared branch, shrinking the
-n-gram table and running a 29-step repair fine-tune. The gate still
-weights the experts' outputs even though the active set is fixed.
-Flag the [BF16 quality failures](#four-card-portfolio-generation) alongside
-throughput. Retain the existing answers as diagnostic evidence.
+按模型卡，Qwen4-5B-Dense 把 Qwen4-35B-A3B 每层 256 个路由专家裁为 16 个，
+与共享分支一起全部激活，以 softmax 加权，缩小 n-gram 表，做 29 步修复微调。
+入选集合固定，门仍为各专家输出加权。报告吞吐时须同时标明
+[BF16 质量失败](#four-card-portfolio-generation)，保留原回答作诊断证据。
 
-### Other comparison limits
+<a id="other-comparison-limits"></a>
 
-Gemma4-E4B's 8B
-including embeddings and 4.5B effective parameters differ from a routed
-expert count. Report actual resident bytes. At C512, Qwen4 does not
-exercise its 2048-token selection budget. A 512-token Gemma local window
-also will not demonstrate steady eviction on this sweep.
+### 其他比较限制
 
-## Two separate comparisons
+Gemma4-E4B 含嵌入共 8B 参数、有效参数 4.5B，口径与路由专家激活量不同。
+应报告常驻字节实测值。C512 无法触及 Qwen4 的 2048 token 选择预算，
+也无法观察 Gemma 局部窗口 512 token 的稳态淘汰。
 
-**Native path.** First try an existing model with the package's expected
-runtime, number of cards, context, quantization and cache. Confirm what the
-installed version accepts before running. The RKNNAI Qwen3.5-9B listing
-specifies v1.1.0, two cards, W4A16, INT4 KV and 57,344 positions. Firefly
-advertises packaged deployment. Neither a package listing nor a successful
-server response establishes a direct Session measurement. Require a measured
-`rknn3_session_run` request and first-token callback or equivalent verified
-SDK timing. Label a server-only result separately. If a package cannot expose
-the required inputs or policy, attempt a supported local conversion. Do not
-change drivers, firmware or the installed runtime to make a benchmark pass.
+<a id="two-separate-comparisons"></a>
 
-**Matched path.** Pin checkpoint revision, text template, IDs, generation
-policy, context, cards, decoder and head precision, group size and KV type.
-Use W4A16 and W6A16 for complete generation. Compare W8A16 as a quality
-control where feasible. Hold head precision fixed for a decoder-only
-comparison and verify emitted types. Record core masks, host work and
-graph counts when visible. A different head, context, KV, placement or
-unknown quantization requires a clearly labelled configuration comparison.
-Do not divide unrelated native timings to claim a framework speedup.
-Compare the best independent implementation of each backend as an additional
-deployment result. Do not pad with idle graphs to equalize the graph counts.
+## 两类独立比较
 
-## Coverage
+**原生路径。** 先按已有模型包预期的运行时、卡数、上下文、量化和缓存配置测试。
+运行前核实安装版本的实际支持。RKNNAI 的 Qwen3.5-9B 页面注明 v1.1.0、双卡、
+W4A16、INT4 KV、57,344 位置。Firefly 提供打包部署。
+包说明或服务器成功响应均不足以证明直接 Session 测量。
+须实测 `rknn3_session_run` 请求并记录首个 token 回调，或提供已验证的等价 SDK 计时。
+仅服务器结果单列。若已有包不能暴露所需输入或策略，尝试受支持的本地转换。
+禁止为跑通基准更改驱动、固件或安装的运行时。
 
-**2026-12-21, RKNN3 1.2.0.** See the [request ledger](../performance/context-scaling.md#release-coverage)
-for exact lengths, caps and repeat counts. A precision cell records complete model
-execution with at least one post-first token. It does not certify answer
-quality, identical settings, or support by the latest runner. W denotes
-eligible decoder weight bits with A16. C is compiled capacity and M is
-rows per call. A dash means no recorded complete run.
+**匹配路径。** 固定检查点版本、文本模板、ID、生成策略、上下文、卡数、
+解码器和头精度、组大小与 KV 类型。W4A16、W6A16 测完整生成，
+可行时加 W8A16 作质量对照。仅比较解码器时固定词表头精度并验证实际导出类型。
+能观察到时报告核掩码、主机工作和图数。头、上下文、KV、放置不同或量化未知时，
+明确标为配置比较。不得将不相关的原生计时相除宣称框架加速。
+另列两后端各自最佳独立实现的部署结果。不靠闲置图凑相同图数。
 
-| Model | SpecFerry W4 | W6 | W8 | Direct Session generation | Next distinction |
+<a id="coverage"></a>
+
+## 覆盖情况
+
+**2026-12-21，RKNN3 1.2.0。** 精确输入长度、输出上限和重复次数见
+[请求台账](../performance/context-scaling.md#release-coverage)。
+表中精度格表示整模已运行并在首次预测后至少再生成一个 token。
+不能据此证明回答质量、配置一致或最新执行器仍支持。
+W 为适用解码器的权重位数，激活为 A16，C 为编译容量，M 为每次调用行数。
+横线表示无完整运行记录。
+
+| 模型 | SpecFerry W4 | W6 | W8 | 直接 Session 生成 | 适用条件 |
 | --- | --- | --- | --- | --- | --- |
-| [Qwen3.5-0.8B](../performance/context-scaling.md#packed-decoder-qualification-and-capacity) | C128, C512, C2048 | C128, C512, C2048 | C128, C512, C2048 | Local W4/6/8 C512 and W6 C2048 screen | W4 rewrite diagnostic. W8 C512 regular runner verified. C2048 screens only |
-| [Qwen3.5-9B](#qwen35-9b-text-generation) | C128, C512, C2048 | C512, C2048 | C512, C2048 | RKNNAI W4, two cards, C57344 | Grouped M1 at C512. C2048 pipeline through 1920 inputs at all three precisions |
-| [Qwen4-9B-A3B](../performance/context-scaling.md#qwen4-paired-workers-on-the-original-graphs) | C128, C512, C2048 | C128, C512, C1024, C2048 | C128, C512, C2048 | — | [Revised W6/W8 placement](../performance/context-scaling.md#revised-qwen4-placement-at-c2048) through 1920. Compact KV and joins at C512 only. [Session hold](whole-model-coverage.md#qwen4-9b-a3b-session) |
-| [Gemma4-E4B](#gemma4-text-generation) | C128, C512, C1024, C2048 | C512, C1024, C2048 | C512, C1024, C2048 | Firefly W4, one card, C16384 | [M128 through C1024](../performance/context-scaling.md#gemma-width-capacity-and-placement) and [C2048 M1](../performance/context-scaling.md#e4b-near-capacity-retrieval) at all three |
-| [Gemma4-12B](#resident-gemma4-12b-generation) | C512, C2048 | C512, C1024, C2048 | C512, C1024 | [Local W4, two cards, C1024 and C2048](#gemma4-12b-local-session) | [Paired widths](#one-weight-allocation-for-two-widths) at all three. Firefly C40960 still excluded |
-| [Gemma4-14B-A4B](#larger-gemma-checkpoints) | C512, C1024, C2048 diagnostic | C512, C1024, C2048 | C512, C1024 | — | Grouped M1 at C512. W6/W8 recovered retrieval, both failed arithmetic |
-| **Models measured** | **6** | **6** | **6** | **W4 4, W6 1, W8 1** | |
+| [Qwen3.5-0.8B](../performance/context-scaling.md#packed-decoder-qualification-and-capacity) | C128、C512、C2048 | C128、C512、C2048 | C128、C512、C2048 | 本地 W4/6/8 C512、W6 C2048 筛选 | W4 改写仅诊断，W8 C512 常规程序通过，C2048 仅筛选 |
+| [Qwen3.5-9B](#qwen35-9b-text-generation) | C128、C512、C2048 | C512、C2048 | C512、C2048 | RKNNAI W4 双卡 C57344 | C512 分组 M1，C2048 三种精度的流水线均测至 1920 输入 |
+| [Qwen4-9B-A3B](../performance/context-scaling.md#qwen4-paired-workers-on-the-original-graphs) | C128、C512、C2048 | C128、C512、C1024、C2048 | C128、C512、C2048 | — | [修订 W6/W8 放置](../performance/context-scaling.md#revised-qwen4-placement-at-c2048)测至 1920，紧凑 KV 和合并仅在 C512，[Session 停用](whole-model-coverage.md#qwen4-9b-a3b-session) |
+| [Gemma4-E4B](#gemma4-text-generation) | C128、C512、C1024、C2048 | C512、C1024、C2048 | C512、C1024、C2048 | Firefly W4 单卡 C16384 | 三种精度均有 [M128 至 C1024](../performance/context-scaling.md#gemma-width-capacity-and-placement)和 [C2048 M1](../performance/context-scaling.md#e4b-near-capacity-retrieval) |
+| [Gemma4-12B](#resident-gemma4-12b-generation) | C512、C2048 | C512、C1024、C2048 | C512、C1024 | [本地 W4 双卡 C1024、C2048](#gemma4-12b-local-session) | 三种精度均有[宽度配对](#one-weight-allocation-for-two-widths)，仍排除 Firefly C40960 |
+| [Gemma4-14B-A4B](#larger-gemma-checkpoints) | C512、C1024、C2048 诊断 | C512、C1024、C2048 | C512、C1024 | — | C512 分组 M1，W6/W8 检索恢复，算术均失败 |
+| **实测模型数** | **6** | **6** | **6** | **W4 4、W6 1、W8 1** | |
 
-Qwen4 used a W6 output head at all three decoder precisions. The local 0.8B
-Session sweep and the 12B Session also used W6 heads. Head precision
-does not count as a W6 decoder. The 14B sweep changed head placement at W6/W8. A
-manufacturer package running locally does not establish local conversion.
+Qwen4 三种解码器精度均使用 W6 输出头。本地 0.8B Session 各精度和 12B Session
+也用 W6 头。W6 头不计入 W6 解码器覆盖。14B 的 W6/W8 改动了头放置。
+本地运行厂商包不能证明完成了本地转换。
 
-### Higher precision M1 controls
+<a id="higher-precision-m1-controls"></a>
 
-Four cards, C512, greedy meeting retrieval, 384 input tokens, output
-limit 16, 12 actual tokens including EOS for both models. One request
-per row. Use `specferry_rk1828_dense_generate PACKAGE IDS 16 1 --greedy`
-with `--ranged-kv --requests` for packed E4B or
-`--pipeline-delta --requests` for Qwen3.5-9B. The latter uses four prompt
-stages and four CPU workers for the recurrent calculation.
+### 更高精度的 M1 对照
 
-| Model | Decoder and head | Setup s | Reset ms | TTFT s | Wall s | Output tok/s | Decode tok/s |
+四卡 C512，会议检索，贪心，输入 384、输出上限 16，两个模型实际均生成 12 个，
+含 EOS。每行一个请求。`specferry_rk1828_dense_generate` 的参数为
+`PACKAGE IDS 16 1 --greedy`，打包 E4B 追加 `--ranged-kv --requests`，
+Qwen3.5-9B 追加 `--pipeline-delta --requests`。
+后者的提示处理分为 4 个阶段，递归用 4 个 CPU 工作线程。
+
+| 模型 | 解码器与头 | 准备 s | 重置 ms | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Gemma4-E4B | W6 | 71.45 | 9.8 | 111.462 | 114.901 | 0.104 | 3.198 |
 | Gemma4-E4B | W8 | 79.47 | 30.5 | 113.967 | 117.460 | 0.102 | 3.149 |
 | Qwen3.5-9B | W6 | 102.29 | 18.0 | 33.060 | 36.932 | 0.325 | 2.841 |
 | Qwen3.5-9B | W8 | 113.65 | 17.6 | 34.064 | 38.125 | 0.315 | 2.709 |
 
-The two precisions returned identical IDs within each model. Qwen's
-punctuation differed from the [W4 run](../performance/context-scaling.md#c512-runner-regression).
-The W6/W8 times are single-run controls. They cannot establish quality
-parity or a repeatable timing difference. See also the
-[12B matched controls](#one-weight-allocation-for-two-widths).
+同一模型两种精度返回相同 ID。Qwen 的标点与
+[W4 实测](../performance/context-scaling.md#c512-runner-regression)有别。
+W6、W8 均为单次对照，不能证明质量相当或延迟差异可复现。
+另见 [12B 匹配对照](#one-weight-allocation-for-two-widths)。
 
-### E4B higher precision Prefill
+<a id="e4b-higher-precision-prefill"></a>
 
-Four cards at C512, same 384-token meeting request as the M1 controls above.
-Three M128 calls cover all 42 layers. The 24 KV owners use packed ports and
-the 18 readers use separate ports. Decode uses the integrated packed M1
-package. Each row reports medians over three warm requests, 12 outputs
-including EOS at a limit of 16. Speedups use the single M1 controls and
-exclude setup and reset. Head placement also changed.
+### E4B 更高精度的 Prefill
 
-| Decoder and head | Setup s | Reset ms | TTFT s | Wall s | Output tok/s | Decode tok/s | First Decode step s | TTFT / wall speedup |
+四卡 C512 使用同一 384 token 会议请求。3 次 M128 调用覆盖 42 层，
+24 个 KV 生成层用打包端口，18 个读取层用独立端口。Decode 用集成打包 M1 包。
+每行是 3 次热请求中位数。输出上限 16，实际 12，含 EOS。
+加速比以单次 M1 对照为基准，排除准备和重置，头放置也有变化。
+
+| 解码器与头 | 准备 s | 重置 ms | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s | 首步 Decode s | TTFT / 历时加速比 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | W6 | 137.24 | 32.3 | 8.862 | 13.473 | 0.891 | 2.390 | 1.307 | 12.58× / 8.53× |
 | W8 | 154.92 | 34.2 | 8.436 | 13.168 | 0.911 | 2.327 | 1.324 | 13.51× / 8.92× |
 
-All six answers matched M1 token for token. Both widths answered 42 on
-the 23-token arithmetic check. With one forced continuation token, relative
-L2 errors against M1 for final hidden state / live KV were 0.539% / 0.424%
-at W6 and 0.474% / 0.423% at W8. The first Decode step accounts for about
-one second more than a subsequent step. This comparison does not isolate
-the cause. Keep short-tail checks separate.
+6 个回答逐 token 匹配 M1。23 token 算术检查两种宽度均答 42。
+强制续接一个 token 后，最终隐藏状态/有效 KV 相对 M1 的相对 L2 分别为
+W6 0.539%/0.424%、W8 0.474%/0.423%。首次 Decode 比后续每步约多 1 秒，
+当前对比未分离原因。短尾另验。
 
-### Optimization coverage
+<a id="optimization-coverage"></a>
 
-Read each row as evidence across configurations. Features on the same row
-may have run separately. **Pilot** means measured with an experimental
-runner. **Partial** means a component, diagnostic or incomplete request.
-**Open** means no validated end-to-end use. State-specific methods apply
-only to models with the corresponding state.
+### 优化覆盖
 
-| Model | KV or state transfer | Grouped attention IO | Multi-row Prefill and M1 Decode | Prompt pipeline | Vocabulary head |
+同一行可能汇集多种配置，各功能可能分开运行。试测指用实验程序实测，
+部分指组件、诊断或未完成的请求，待验证指无合格的端到端使用记录。
+特定状态的优化仅适用于有对应状态的模型。
+
+| 模型 | KV 或状态传递 | 注意力输入输出分组 | 多行 Prefill 与 M1 Decode | 提示流水线 | 词表头 |
 | --- | --- | --- | --- | --- | --- |
-| [Qwen3.5-0.8B](../performance/qwen35-performance.md) | Device state buffer swap | Different layout, one decoder graph | Partial, mixed M16/64/128 at C128 on repeatability hold | No cross-card stages | Eight cores, direct input except W8 C512 host handoff |
-| [Qwen3.5-9B](../performance/context-scaling.md#c512-runner-regression) | Incremental KV, threaded FP32 recurrence | All eight M1 attention layers at C512 | Partial, M64/128 samples | Four stages, C512 and C2048 | Four slices |
-| [Qwen4-9B-A3B](../experiments/qwen4-phase-handoff.md) | Incremental and compact KV, direct row handoff, joined pairs | Compact outputs only | Partial, selective wide trial without a repeatable request win | Paired stages | One head on last card |
-| [Gemma4-E4B](../performance/context-scaling.md#resident-prefill-and-short-tails) | Incremental KV, 24 owners and 18 readers | M1 all, M128 owners only | All 42 layers wide, C512 and selected C1024 with M1 tails | Serial layers | Four slices |
-| [Gemma4-12B](#one-weight-allocation-for-two-widths) | Incremental KV, 48 owners | Both widths at W4/W6/W8 | All 48 layers at both widths. [M1 tails tested at all three precisions](../performance/context-scaling.md#precision-and-tail-coverage) | Serial layers | Four slices, eight on earlier W4 |
-| [Gemma4-14B-A4B](#larger-gemma-checkpoints) | Incremental KV, 30 owners | C512 M1, W4 diagnostic | Wide path held | Serial M1 | Four slices |
+| [Qwen3.5-0.8B](../performance/qwen35-performance.md) | 设备状态缓冲交换 | 布局不同，单个解码图 | 部分，C128 混合 M16/64/128 因重复性停用 | 无跨卡阶段 | 8 核，除 W8 C512 主机交接外均直连输入 |
+| [Qwen3.5-9B](../performance/context-scaling.md#c512-runner-regression) | 增量 KV，多线程 FP32 递归 | C512 全部 8 个 M1 注意力层 | 部分，M64/128 样例 | 4 阶段，C512、C2048 | 4 片 |
+| [Qwen4-9B-A3B](../experiments/qwen4-phase-handoff.md) | 增量与紧凑 KV、直接传行、成对合并 | 仅紧凑输出 | 部分，选择性宽图未取得可重复的整段收益 | 配对阶段 | 末卡单头 |
+| [Gemma4-E4B](../performance/context-scaling.md#resident-prefill-and-short-tails) | 增量 KV，24 个生成层、18 个读取层 | M1 全部，M128 仅生成层 | 42 层全宽，C512 和部分 C1024 配 M1 尾段 | 层串行 | 4 片 |
+| [Gemma4-12B](#one-weight-allocation-for-two-widths) | 增量 KV，48 个生成层 | W4/W6/W8 两宽度 | 48 层均支持两宽度，[三种精度均测 M1 尾段](../performance/context-scaling.md#precision-and-tail-coverage) | 层串行 | 4 片，早期 W4 为 8 片 |
+| [Gemma4-14B-A4B](#larger-gemma-checkpoints) | 增量 KV，30 个生成层 | C512 M1，W4 诊断 | 宽图停用 | 串行 M1 | 4 片 |
 
-A single decoder graph does not imply grouped IO. Head slices do not
-prove parallel execution. Gemma has no DeltaNet update. Dense layers have
-no routing work. Packed expert computation need not skip inactive experts.
-The E4B reader accuracy hold applies to grouping the wide reader ports,
-not to the [working separate-reader path](../experiments/gemma-prefill.md).
+单解码图不代表输入输出已分组，头切片也不能证明并行。Gemma 无 DeltaNet 更新，
+稠密层无路由工作。打包专家计算未必跳过未激活专家。
+E4B 的读取精度限制仅涉及宽图读取端口分组，
+[独立读取路径](../experiments/gemma-prefill.md)仍可用。
 
-#### Feature transfer review
+<a id="feature-transfer-review"></a>
 
-December 21. The following table counts **whole-model executions** by
-feature. A numeric C is the largest exercised context. A feature used in a
-short control does not automatically transfer to the long request. Full
-qualification still requires the [acceptance checks](whole-model-coverage.md#acceptance-record).
+#### 功能迁移审查
 
-| Path | W4 | W6 | W8 |
+12 月 21 日按功能统计**整模执行**。C 后的数字是实测最大容量。
+短对照用到的功能不一定能用于长请求。完整资格仍按
+[验收记录](whole-model-coverage.md#acceptance-record)判定。
+
+| 路径 | W4 | W6 | W8 |
 |---|---|---|---|
-| 0.8B packed M1 | C2048 diagnostic | C2048 | C2048 |
-| 0.8B mixed-width Prefill | No qualified path | Repeatability hold | No qualified path |
-| 9B grouped M1 with pipeline | C512 | C512 | C512 |
-| 9B wide recurrent and attention | Sample | Sample | Sample |
-| Qwen4 paired workers | C2048 | C2048 | C2048 |
-| Qwen4 compact KV plus adjacent joins | C512 | C512 | C512 |
-| Qwen4 sustained wide Prefill | No qualified win | No qualified win | No qualified win |
-| E4B M128 with M1 tails | C1024 | C1024 | C1024 |
-| 12B shared M128/M1 with tails | C2048 | C2048 | C1024 |
-| 14B grouped M1 | C512 diagnostic | C512 | C512 |
-| 14B wide expert path | Deferred | Device hold | Deferred |
+| 0.8B 打包 M1 | C2048 诊断 | C2048 | C2048 |
+| 0.8B 混合宽度 Prefill | 无合格路径 | 因重复性停用 | 无合格路径 |
+| 9B 分组 M1 配流水线 | C512 | C512 | C512 |
+| 9B 宽图递归与注意力 | 样本 | 样本 | 样本 |
+| Qwen4 配对线程 | C2048 | C2048 | C2048 |
+| Qwen4 紧凑 KV 加相邻合并 | C512 | C512 | C512 |
+| Qwen4 持续宽图 Prefill | 无合格收益 | 无合格收益 | 无合格收益 |
+| E4B M128 配 M1 尾段 | C1024 | C1024 | C1024 |
+| 12B 共享 M128/M1 含尾段 | C2048 | C2048 | C1024 |
+| 14B 分组 M1 | C512 诊断 | C512 | C512 |
+| 14B 宽图专家路径 | 暂缓 | 设备停用 | 暂缓 |
 
-Of these eleven feature targets per precision, five W4 and seven each at W6 and W8
-have non-diagnostic whole-model execution evidence including short runs.
-W4 has two further diagnostic executions. Multiple rows may share a run.
-Do not use these engineering counts as a formal acceptance rate.
+每种精度 11 项功能目标，有非诊断整模证据（含短请求）的分别为 W4 5 项、
+W6 和 W8 各 7 项。W4 另有 2 项诊断执行。多行可能复用一次运行，
+这些工程统计不能当作正式验收率。
 
-**Grouped ports.** The 9B C512 pipeline returned the same 64-input IDs
-as the original at each precision. Its 384-input IDs also matched the
-corresponding C2048 controls. The latter comparison changes capacity.
-All three C512 64 → 12 controls and candidates ran three times. Median
-TTFT fell from 5.04 to 4.28 s (W4), 5.93 to 5.44 s (W6) and 6.15 to
-5.56 s (W8). Decode rose from 3.43 to 3.81, 2.84 to 3.03 and 2.71 to
-2.92 tok/s. See `K/n*-64` and `V/a*-window` in the
-[ledger archive](../performance/context-scaling.md#release-coverage). The 11/15/15
-synthetic graph samples at W4/W6/W8 do not validate a wide pipeline.
-For 14B the grouped 64/384 runs completed once. W6 and W8 agreed with
-the original 64-input answer, while [W4 diverged at output seven](#larger-gemma-checkpoints).
-The original 384-input W6/W8 controls had a higher cap.
+**分组端口。** 9B C512 流水线在每种精度下的 64 输入 ID 均与原版一致。
+384 输入也匹配各自的 C2048 对照，后者改变了容量。
+C512 三种精度的 64→12 对照和候选均各测 3 次。
+TTFT 中位数分别由 5.04 降至 4.28 s（W4）、5.93 降至 5.44 s（W6）、
+6.15 降至 5.56 s（W8）。Decode 分别由 3.43 增至 3.81、2.84 增至 3.03、
+2.71 增至 2.92 tok/s。见[台账归档](../performance/context-scaling.md#release-coverage)
+的 `K/n*-64` 和 `V/a*-window`。W4/W6/W8 的 11/15/15 个合成图样本
+不能验证宽图流水线。14B 分组 64/384 各完成一次。
+W6、W8 与原 64 输入回答相同，[W4 在第 7 个输出偏离](#larger-gemma-checkpoints)。
+原 384 输入 W6、W8 对照用了更高输出上限。
 
-**Qwen4 C512.** Compact KV, joins and their combination each matched
-1,024 snapshot files and both output IDs at 39/2 against the corresponding
-paired control. At 64/6 all three repeats matched the six-token prefix.
-The later full-answer comparison follows the short screen. Entries give
-medians with ranges for TTFT and Decode. Raw controls, ranges and setup
-are under `feature-1414/validation/{evidence,results}/q{4,6}-*`.
+**Qwen4 C512。** 39/2 下，紧凑 KV、图合并和两者组合相对各自配对对照
+均匹配 1,024 个快照文件及两个输出 ID。64/6 下 3 次重复均匹配前 6 个 token。
+下表为短筛选中位数，TTFT 和 Decode 附范围。对照、范围和准备原始记录见
+`feature-1414/validation/{evidence,results}/q{4,6}-*`。
 
-| Decoder and path | TTFT s | Wall s | Output tok/s | Decode tok/s |
+| 解码器与路径 | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s |
 |---|---:|---:|---:|---:|
-| W4 compact | 3.155 [3.107–3.162] | 4.835 | 1.241 | 2.961 [2.934–2.975] |
-| W4 joins | 3.185 [3.141–3.231] | 4.895 | 1.226 | 2.892 [2.877–2.923] |
-| W4 both | 2.877 [2.865–2.913] | 4.533 | 1.324 | 3.020 [3.008–3.081] |
-| W6 compact | 3.134 [3.122–3.163] | 4.962 | 1.209 | 2.759 [2.736–2.761] |
-| W6 joins | 3.187 [3.186–3.197] | 5.057 | 1.186 | 2.684 [2.671–2.688] |
-| W6 both | 2.910 [2.896–2.921] | 4.668 | 1.285 | 2.822 [2.799–2.856] |
+| W4 紧凑 KV | 3.155 [3.107–3.162] | 4.835 | 1.241 | 2.961 [2.934–2.975] |
+| W4 合并 | 3.185 [3.141–3.231] | 4.895 | 1.226 | 2.892 [2.877–2.923] |
+| W4 组合 | 2.877 [2.865–2.913] | 4.533 | 1.324 | 3.020 [3.008–3.081] |
+| W6 紧凑 KV | 3.134 [3.122–3.163] | 4.962 | 1.209 | 2.759 [2.736–2.761] |
+| W6 合并 | 3.187 [3.186–3.197] | 5.057 | 1.186 | 2.684 [2.671–2.688] |
+| W6 组合 | 2.910 [2.896–2.921] | 4.668 | 1.285 | 2.822 [2.799–2.856] |
 
-**C512 answer confirmation.** Paired workers with compact KV and adjacent
-DeltaNet joins matched the paired control on both prompts for W4 and W6.
-Each of three greedy runs per input ended at EOS after 13 tokens with a
-cap of 16. Every request recorded a reset (0.330–0.372 s), excluded from
-generation. The control and combined columns are medians from separate
-runs. The comparison measures both changes together.
+**C512 完整回答确认。** 配对线程加入紧凑 KV 与相邻 DeltaNet 合并后，
+W4、W6 在两个提示上均匹配配对对照。各输入贪心运行 3 次，输出上限 16，
+均在第 13 个 token 以 EOS 停止。每次重置耗时 0.330–0.372 s，不计入生成。
+对照与组合列来自不同运行的中位数，比较的是两项改动的合并效果。
 
-| Decoder | Input | TTFT s, paired → combined | Reduction | Decode tok/s, paired → combined | Gain |
+| 解码器 | 输入 | TTFT s，配对 → 组合 | 降幅 | Decode tok/s，配对 → 组合 | 增幅 |
 |---|---:|---:|---:|---:|---:|
 | W4 | 64 | 3.386 → 2.886 | 14.8% | 2.799 → 3.063 | 9.4% |
 | W4 | 384 | 17.625 → 14.763 | 16.2% | 2.797 → 3.036 | 8.5% |
 | W6 | 64 | 3.436 → 2.898 | 15.6% | 2.598 → 2.844 | 9.5% |
 | W6 | 384 | 17.808 → 14.983 | 15.9% | 2.597 → 2.821 | 8.6% |
 
-See `B/q{4,6}-short` and `J/q{4,6}-combined` in the
-[archive key](../performance/context-scaling.md#release-coverage). Keep the 193-input
-rewrite and larger capacities on their own schedules. The joined control
-does not establish equivalence beyond the observed EOS.
+见[归档索引](../performance/context-scaling.md#release-coverage)的
+`B/q{4,6}-short` 和 `J/q{4,6}-combined`。193 输入改写和大容量仍用各自调度。
+合并对照无法证明实测 EOS 之后也等价。
 
-### Checkpoint and fixture evidence
+<a id="checkpoint-and-fixture-evidence"></a>
 
-The [host reference](../../../tools/reference/rk1828_portfolio.py) supports
-`--check-shapes` on local safetensors header sidecars (one JSON map per
-shard, without metadata) and `--greedy-ids FILE` on complete verified
-checkpoints. Use one space-separated ID sequence per line. The initial revisions were Qwen3.5-9B `c2022362`, Gemma4-E4B `4ecc2ba6`,
-Qwen4-5B-Dense `a24cf04e`, Gemma4-8B-A4B `178c7be6` and
-Qwen3.5-9B-A2.6B `7f356b74`. The latter's config describes placeholder experts.
-Actual layers have 101–128 router rows, 28,160 neurons per layer and
-eight selected experts per token. Widths range from 1 to 512. Padding
-to each layer's largest expert would store 2.055 times as many routed
-neurons. The original reference kept the individual widths. All five loader and cache
-interfaces passed a two-step shape fixture using sparse, zero-filled
-parameter files and the original structural metadata. Do not score the
-fixture as a prediction.
+### 检查点与样例证据
 
-For Huihui, a preliminary FP32 host replay using actual layer 0 and
-embedding rows compared 27 tokens against 26 plus a cached continuation.
-The final hidden row differed by at most 2.01e-5 and the final top-eight
-expert IDs matched. Of 32 experts, 29 participated. Selected weights
-summed to 0.992–1.008 after applying the learned per-expert multipliers.
-Preserve those multipliers and both branch normalizations when exporting.
-The two Huihui compiler checks used actual weight ranges, tanh-approximated
-GELU and one input row. The Qwen3.5-9B-A2.6B shared path used the verified first
-layer and SiLU. None covers complete routing or RK1828 execution.
+[主机参考入口](../../../cli/deploy/rk1828/oracle.rs)的 `portfolio` 操作支持
+`check_shapes` 检查本地 safetensors 头部旁文件（每片一份无元数据的 JSON 映射），
+或用 `greedy_ids` 指定输入文件，对已验证完整检查点计算贪心结果。
+每行一个以空格分隔的 ID 序列。最初版本为 Qwen3.5-9B `c2022362`、
+Gemma4-E4B `4ecc2ba6`、Qwen4-5B-Dense `a24cf04e`、
+Gemma4-8B-A4B `178c7be6`、Qwen3.5-9B-A2.6B `7f356b74`。
+最后一个的配置用占位专家。实际各层有 101–128 个路由行、28,160 个神经元，
+每 token 选 8 个专家，宽度 1–512。若按每层最大专家填充，路由神经元存储量
+增至 2.055 倍。原始参考保留各自宽度。
+5 套加载器和缓存接口均用稀疏零填充参数文件及原始结构元数据通过两步形状测试。
+该样例不计预测。
 
-Qwen4-5B layer 0 initially used preliminary checkpoint ranges. Both exports
-specify 16 routed experts, 16 active, softmax and a separate shared
-branch. Reconstructing those operations from each ONNX initializer set
-on four deterministic FP32 rows gave maximum absolute error 2.33e-6
-against the Transformers block. This checks the layout before quantization.
-It does not check compiled arithmetic, the final head or the next token.
-The 24 layer tensors in each export and the mixer matched the verified
-first shard byte for byte. The [input exporter](../../../tools/deploy/export/rk1828/qwen4_inputs.py)
-produced a 1,921,536 × 128 table with exact boundary rows across four
-shards, plus exact token-table boundary rows. Layer 1 used that verified
-file directly. Existing PLE projections and convolution, the two-core
-residual mixer and eight-core W6 full vocabulary head also compiled.
-The latter belongs to the general graph path. It is distinct from the
-small Session diagnostic head. The full SpecFerry run below supersedes
-the initial conversion checks.
+Huihui 的早期 FP32 主机回放用真实第 0 层和嵌入行，对比 27 个 token 与
+26 个加缓存续接。最终隐藏行最大差 2.01e-5，前 8 个专家 ID 一致。
+32 个专家有 29 个参与。应用学习得到的逐专家乘数后，所选权重和为 0.992–1.008。
+导出须保留乘数与两分支归一化。两次 Huihui 编译检查均用真实权重区间、
+tanh 近似 GELU 和单行输入。Qwen3.5-9B-A2.6B 共享路径用已验证首层与 SiLU。
+这些检查未覆盖完整路由或 RK1828 执行。
 
-### Four-card portfolio generation
+Qwen4-5B 第 0 层最初使用初步取得的检查点区间。两次导出均为 16 个路由专家全部激活、
+softmax 和独立共享分支。在 4 行确定性 FP32 输入上从各组 ONNX 初始值重建计算，
+相对 Transformers 模块最大绝对误差 2.33e-6。仅核对量化前布局，
+未查编译后算术、最终头或下一 token。每次导出的 24 个层张量和混合器
+与已验证首个分片逐字节一致。
+[输入导出器](../../../cli/deploy/graphs/qwen4/inputs.rs)生成 1,921,536 × 128 表，
+4 个分片的边界行和 token 表边界行完全相同。第 1 层直接用该文件。
+PLE 投影与卷积、双核残差混合器和八核 W6 完整词表头均完成编译。
+最后一项属于通用图路径，与小型 Session 诊断头分开。
+整模证据以下文实测为准。
 
-Use explicit greedy selection, one request at a time, and C128. The timed
-invitation has a 64-token output limit. Report medians of three requests,
-including the first after loading. Setup and reset are excluded from wall
-time. Qwen3.5-9B-A2.6B reset was not timed individually. Record
-arithmetic as a separate diagnostic. These runs use general RKNN3 graphs.
+<a id="four-card-portfolio-generation"></a>
 
-| Decoder | Input/output | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | Setup (s) |
+### 四卡模型生成记录
+
+以下为已淘汰模型的历史结果。C128，通用 RKNN3 图，显式贪心，每次一个请求。
+邀请任务输出上限 64。3 次请求含加载后首次，取中位数，历时不含准备与重置。
+Qwen3.5-9B-A2.6B 未单独测重置，算术单列诊断。
+
+| 解码器 | 输入/输出 | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s | 准备 s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-5B-Dense (all-expert control, BF16 quality failures), W4A16, W6 head | 62/46 | 4.187 | 24.467 | 1.880 | 2.219 | 118.23 |
+| Qwen4-5B-Dense （全专家对照，BF16 质量失败），W4A16 配 W6 头 | 62/46 | 4.187 | 24.467 | 1.880 | 2.219 | 118.23 |
 | Qwen3.5-9B-A2.6B W4A16 | 51/27 | 18.756 | 28.811 | 0.937 | 2.586 | 148.61 |
 
-The retired Qwen4-5B package kept all 16 routed experts and the shared branch. The 94-graph deployment
-reuses the four workers per card, device rows, ranged KV and single-row
-Prefill pipeline. All three invitation outputs matched to EOS, including
-the requested time. Reset took about 0.109 s. On a separate 37-token
-arithmetic request, BF16 answered 16 and the board answered 15 for 6 × 7.
-Two rephrasings produced 10 on BF16. The model card describes arithmetic
-errors after pruning. Keep these quality failures separate from timing and
-do not treat matching format as token parity.
+Qwen4-5B 包保留 16 个路由专家和共享分支。94 张图复用每卡 4 个工作线程、
+设备行、分区同步 KV 和单行 Prefill 流水线。3 次邀请输出至 EOS 均相同，
+含要求的时间。重置约 0.109 s。独立的 37 token 算术请求中，6 × 7 的回答
+在 BF16 为 16，在板端为 15。另两种问法在 BF16 都答 10。
+模型卡说明裁剪后有算术错误。质量失败与计时分列，格式匹配不能代表 token 一致。
 
-**Qwen4-5B-Dense everyday questions, 2026-12-17.** A host BF16 diagnostic
-used eight paired Chinese and English prompts, independent greedy requests,
-reasoning off and a 64-token limit. Manual review counted 7/16 semantically
-correct answers. Both languages passed whale classification, meeting location
-extraction and identifying missing information. Only English preserved all
-requested details in a meeting message. Both languages failed the capital
-of Japan, condensation, blind carbon copy and translation tasks. The English
-whale answer used a sentence despite the category-only instruction. Four
-responses hit the token limit. This small sample measures neither a general
-benchmark score nor the effect of RK1828 quantization.
+**Qwen4-5B-Dense 日常问题，2026-12-17。** 主机 BF16 诊断使用 8 组中英文配对提示，
+独立贪心、关闭推理、上限 64 个 token。人工复核语义正确 7/16。
+两种语言均通过鲸鱼分类、会议地点提取和缺失信息识别。
+仅英文完整保留会议信息。两种语言均未通过日本首都、凝结、密送和翻译任务。
+英文鲸鱼题要求只答类别，实际给了整句。4 条回答触及上限。
+样本不足以衡量通用基准分数或 RK1828 量化的影响。
 
-The retired Qwen3.5-9B-A2.6B exporter aligned each layer's largest expert
-width to 32 channels. It zero-padded gate and up independently, then padded
-the corresponding rows of the transposed down projection. It kept
-the actual router count and normalized the eight selected probabilities.
-The first two-dimensional input was rejected by the toolkit. The packed
-operator takes a three-dimensional batch, sequence and hidden tensor.
-On 26 prompt tokens, switching from uneven experts to this representation
-with the C++ recurrent update gave hidden relative L2 errors of 5.07e-7
-after layer 3 and 7.85e-7 after layer 39 before quantization. The
-package contained 74 graphs,
-including one vocabulary slice per card, with 10.46 GB of compiled weights.
-The largest planned core allocation including reserves was 473.5 MiB.
-The original runner used
-serial single-row calls and host state. Arithmetic matched all three
-BF16 output IDs for 42 and EOS. All three invitations matched to EOS
-and gave the requested time. The two models use different prompt templates,
-output lengths and scheduling. The timing difference does not isolate MoE cost.
+Qwen3.5-9B-A2.6B 的历史导出器将每层最大专家宽度对齐到 32 通道，
+分别给 gate、up 补零，再给转置的 down 投影对应行补零。
+保留实际路由数并归一化 8 个入选概率。首次二维输入被工具链拒绝。
+打包算子要求批、序列、隐藏维构成的三维张量。
+26 个提示 token 配 C++ 递归更新，在量化前从不等宽专家改为该表示，
+第 3、39 层后隐藏相对 L2 分别为 5.07e-7、7.85e-7。
+包共 74 张图，每卡 1 个词表切片，编译权重 10.46 GB，
+含预留后最大计划核分配 473.5 MiB。原程序用串行单行调用和主机状态。
+算术回答 42 和 EOS 的 3 个 ID 全匹配 BF16。3 次邀请至 EOS 一致并给出所需时间。
+两个模型的模板、输出长度和调度均不同，计时差无法单独说明 MoE 成本。
 
-### Qwen3.5-9B text generation
+<a id="qwen35-9b-text-generation"></a>
 
-Export all 32 layers from verified weights using the [dense adapter](#dense-text-adapters).
-Use C128, W4A16, one core per graph, four vocabulary slices and the BF16
-embedding table. Use the [Qwen3.5 packager](../../../tools/deploy/export/rk1828/qwen35_dense_package.py).
-Each RK1828 owns eight consecutive layers and a quarter of the vocabulary.
-The 60 graphs comprise 24 projection and residual pairs, eight attention
-graphs and four head graphs. Compiled weights total 4.59 GB. The largest
-planned core uses 186 MiB. Each card budgets 1,888 MiB including reserves.
-The RK3588 reads embedding rows, updates FP32 recurrent states, packs KV
-and selects the highest score over the four vocabulary slices.
+### Qwen3.5-9B 文本生成
 
-Use `specferry_rk1828_dense_generate PACKAGE IDS 72 3 --greedy --compare-pipeline`
-for the invitation comparison. The [runner](../../../framework/models/text/rk1828/runner.rs)
-uses the decoder and chat stop IDs 248044 and 248046. A single deployment
-keeps placement, graph widths and worker count constant. After a full-write
-warm-up, reverse the five schedules on the second of three passes. Each
-request resets the convolution, recurrent state and KV history. Check final
-host state and output IDs against the warm-up outside request timing.
+[稠密适配器](#dense-text-adapters)从已验证权重导出 32 层。C128、W4A16、
+每图单核，4 个词表切片，BF16 嵌入表。[打包器](../../../cli/deploy/graphs/m1.rs)
+把连续 8 层和四分之一词表放到每张 RK1828。共 60 张图，包括 24 对投影与残差图、
+8 张注意力图和 4 张头图。编译权重 4.59 GB。最大计划核占用 186 MiB，
+含预留每卡预算 1,888 MiB。RK3588 读取嵌入行、更新 FP32 递归状态、打包 KV，
+从 4 个词表切片中选择最高分。
 
-- Full blocks until each input row has traversed all four cards. Ranged
-  keeps this order and sends only one new KV stripe after initialization.
-- Threaded adds the existing four-thread DeltaNet routine to Ranged for
-  both phases. The SiLU output gate stays specific to Qwen3.5.
-- The [pipeline](../../../framework/models/text/rk1828/model/pipeline.rs)
-  overlaps consecutive prompt rows across four ordered workers, one per
-  card. Each owns its own graphs and history. PipelineDelta additionally
-  shares one four-thread team during Decode. All schedules wait for the
-  current prediction before starting another Decode step.
+邀请比较的程序参数为
+`specferry_rk1828_dense_generate PACKAGE IDS 72 3 --greedy --compare-pipeline`。
+[执行器](../../../framework/models/text/rk1828/runner.rs)使用解码器和聊天停止 ID
+248044、248046。同一次部署固定放置、图宽和线程数。先整张量写入预热，
+3 遍测试中第 2 遍反转 5 种调度顺序。每次请求重置卷积、递归和 KV 历史。
+计时外对照预热结果检查最终主机状态和输出 ID。
 
-**2026-12-17, RKNN3 1.2.0, W4A16, greedy invitation to EOS.** Three warm
-requests per schedule. Parentheses give the observed range around the
-median. Use `--pipeline-delta` for the lowest median request time or
-`--parallel-delta` for serial execution with four CPU threads. The direct
-serial runner is independent of the four-worker comparison harness.
+- Full 逐行等待当前输入走完四卡。Ranged 保持相同次序，初始化后仅发送 1 条新增 KV。
+- Threaded 在 Ranged 上为两阶段均加 4 线程 DeltaNet，SiLU 输出门为 Qwen3.5 专用。
+- [Pipeline](../../../framework/models/text/rk1828/model/pipeline.rs)
+  在四个有序工作线程间重叠处理连续提示行。每卡 1 线程，各自持有图和历史。
+  PipelineDelta 另在 Decode 期间共用 4 线程组。所有调度均等当前预测结束再执行下一步 Decode。
 
-| Schedule | In/out | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | Reset and validation (ms) |
+**2026-12-17，RKNN3 1.2.0，W4A16，贪心生成邀请至 EOS。**
+每种调度 3 次热请求，表列中位数，括号内为范围。
+`--pipeline-delta` 的请求时间中位数最低。
+串行执行配 4 个 CPU 线程用 `--parallel-delta`。
+独立串行程序与四线程比较程序分开。
+
+| 调度 | 输入/输出 | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s | 重置和验证 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Full | 51/36 | 15.956 (15.917–15.981) | 27.774 | 1.296 | 2.962 (2.959–2.984) | 9.40 |
 | Ranged | 51/36 | 12.641 (12.634–12.696) | 22.054 | 1.632 | 3.718 (3.696–3.728) | 8.47 |
 | Threaded | 51/36 | 12.348 (12.305–12.367) | 21.520 | 1.673 | 3.818 (3.798–3.822) | 10.65 |
 | Pipeline | 51/36 | 3.580 (3.521–3.604) | 13.121 | 2.744 | 3.661 (3.646–3.732) | 10.69 |
 | PipelineDelta | 51/36 | 3.564 (3.499–3.671) | 12.903 | 2.790 | 3.789 (3.737–3.791) | 4.23 |
-| [Native Session](#native-session-deployment) | 51/39 | 0.264 (0.264–0.267) | 1.632 | 23.899 | 27.777 (27.771–27.841) | 0.90 |
+| [原生 Session](#native-session-deployment) | 51/39 | 0.264 (0.264–0.267) | 1.632 | 23.899 | 27.777 (27.771–27.841) | 0.90 |
 
-The four-card C128 setup took 94.22 s. The stored two-card C57344 Session
-result used INT4 KV and 29.66 s setup. Input IDs matched exactly. The
-answers diverged at generated token four, after the greeting. Both invited
-the neighbor to dinner tomorrow at 7 pm and mentioned lasagna. The separate
-26-token arithmetic prompt returned 42 and EOS on both backends and BF16.
-Every SpecFerry schedule matched all 36 invitation IDs, the final host KV
-and mask buffers, convolution taps and recurrent states bit for bit. This
-check excludes private Session state and intermediate device buffers.
+四卡 C128 准备 94.22 s。复用的双卡 C57344 Session 结果采用 INT4 KV，
+准备 29.66 s。输入 ID 完全匹配。问候之后，生成的第 4 个 token 开始不同。
+两者均邀请邻居明晚 7 点共进晚餐，并提到千层面。独立 26 token 算术提示在两后端
+和 BF16 都答 42 并输出 EOS。每种 SpecFerry 调度的 36 个邀请 ID、主机最终 KV
+与掩码缓冲、卷积抽头和递归状态均逐位匹配。检查不含 Session 私有状态与设备中间缓冲。
 
-Ranged writes increased Decode by 25.6% over Full. Four CPU threads added
-2.7% over Ranged. Overlapping prompt rows cut TTFT by 3.53× relative to
-Ranged. PipelineDelta reduced wall time by 2.15× over Full. Its TTFT was
-13.51× the native TTFT and native Decode was 7.33× faster. Card counts,
-KV precision, context capacity and generated sequences differ. Use the
-ratios as deployment comparisons. Isolating the remaining cost requires
-matched history and independent layer timings.
+Ranged 的 Decode 比 Full 高 25.6%。4 个 CPU 线程比 Ranged 再高 2.7%。
+提示行重叠相对 Ranged 的 TTFT 加速比为 3.53×。
+PipelineDelta 相对 Full 的总历时加速比为 2.15×。
+其 TTFT 为原生 Session 的 13.51×，原生 Decode 速率为其 7.33×。
+卡数、KV 精度、容量和生成序列均不同，上述比值仅比较部署。
+分离剩余开销须使用匹配历史和独立层计时。
 
-### Gemma4 text generation
+<a id="gemma4-text-generation"></a>
 
-The E4B results below describe the original single-row implementation.
-See [causal Prefill and grouped ports](../experiments/gemma-prefill.md) for the
-four-card M16 and M48 comparisons, including the shared-reader accuracy check.
+### Gemma4 文本生成
 
-Use the verified E4B checkpoint with the
-[layer exporter](../../../tools/deploy/export/rk1828/dense.py) and
-[endpoints](../../../tools/deploy/export/rk1828/dense_io.py). Export one row at C128
-and W4A16, one core per graph. The [packager](../../../tools/deploy/export/rk1828/gemma4/package.py)
-places consecutive layers and one vocabulary slice per card. E4B has 47 graphs including the per-layer projection. The 8B-A4B
-checkpoint has 34 graphs and no per-layer embeddings. Both run sequentially
-across four cards. Embedding row reads, model execution, KV updates, host
-transfers and greedy selection are timed. The full embedding files stay on disk.
+E4B 以下为最初的单行实现。四卡 M16、M48 比较和共享读取端精度检查见
+[因果预填充与分组端口](../experiments/gemma-prefill.md)。
 
-The [runner](../../../framework/models/text/rk1828/runner.rs) accepts
-`PACKAGE IDS 72 3 --greedy` for three independent invitations. Add
-`--ranged-kv` to initialize every graph's full history at position zero
-and update a single row thereafter. At position p, a producing layer needs
-row p−1 because its graph appends p internally. E4B's shared readers need
-row p from their producer. With `--compare-kv`, one full-write request
-precedes the three ranged requests and their output IDs must match.
+使用已验证的 E4B 检查点，[层导出](../../../cli/deploy/rk1828/dense/export.rs)
+和[输入输出端](../../../cli/deploy/rk1828/dense.rs)设为 C128、W4A16、
+单行、每图单核。[打包器](../../../cli/deploy/graphs/m1.rs)给每卡分配连续层
+和一个词表切片。E4B 共 47 张图，含逐层投影。历史 8B-A4B 为 34 张图，无逐层嵌入。
+两者依次经过四卡，计时含嵌入行读取、模型执行、KV 更新、主机传输和贪心选择。
+完整嵌入文件留在磁盘。
 
-The retired [Gemma4-8B-A4B](https://huggingface.co/huihui-ai/Huihui4-8B-A4B)
-is a 32-expert derivative of Gemma4-26B-A4B-it. Its [expert adapter](../../../tools/deploy/export/rk1828/gemma4/moe.py)
-evaluates all 32 projections and combines only the selected eight, retaining
-the learned scales, GELU and separate dense branch. This measures a dense
-implementation of sparse routing. RKNN3 rejected broadcast Equal during
-offline code generation. For integer expert IDs 0 through 31, the mask
-`max(0, 1 − abs(i − j))` gives exactly the same indicator. Before quantization,
-four embedding rows per layer gave a maximum relative L2 error of 4.01e-7
-against the reference expert block over all 30 layers. The [FP32 replay](../../../tools/reference/rk1828_dense.py)
-of the actual 27-token arithmetic prompt checked all 30 layers against
-full-prefix Transformers. Final hidden relative L2 was 1.42e-6 and final
-key and value relative L2 were both 1.67e-6.
+[执行器](../../../framework/models/text/rk1828/runner.rs)用
+`PACKAGE IDS 72 3 --greedy` 运行 3 个独立邀请。加 `--ranged-kv` 时，
+位置零初始化每张图的全部历史，随后每步更新一行。在位置 p，生成 KV 的层在图内
+追加 p，因而输入需要行 p−1。E4B 共享读取层需要生成层的行 p。
+`--compare-kv` 先做一次整张量写入，再做 3 次区间更新，输出 ID 须匹配。
 
-**RK1828, 2026-12-17, W4A16 text generation.** Medians are per metric.
-Setup and reset are separate. E4B used a fresh process for each mode.
-8B-A4B ran one full control then three ranged requests under one setup.
-The Session row reuses the warm [native measurement](#native-session-deployment).
+已淘汰的 [Gemma4-8B-A4B](https://huggingface.co/huihui-ai/Huihui4-8B-A4B)
+由 Gemma4-26B-A4B-it 派生，有 32 个专家。[专家适配逻辑](../../../cli/deploy/rk1828/dense/experts.rs)
+的历史版本完成 32 个投影，仅合并入选的 8 个，保留学习得到的缩放、GELU 和独立稠密分支。
+这测的是稀疏路由的稠密实现。RKNN3 离线生成代码时拒绝广播 Equal。
+对 0–31 的整数专家 ID，掩码 `max(0, 1 − abs(i − j))` 给出完全相同的指示值。
+量化前每层取 4 个嵌入行，30 层相对参考专家模块的最大相对 L2 为 4.01e-7。
+[FP32 回放](../../../cli/deploy/rk1828/dense/replay.rs)用实际 27 token 算术提示
+逐层核对完整前缀 Transformers 参考。最终隐藏相对 L2 为 1.42e-6，
+最终键和值均为 1.67e-6。
 
-| Model and KV policy | Cards | Context | Runs | In/out | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | Setup (s) |
+**2026-12-17，RK1828，W4A16 文本生成。**
+各指标独立取中位数，准备与重置另计。E4B 每种模式新开进程。
+8B-A4B 一次准备后跑 1 次全量对照和 3 次区间请求。
+Session 行复用热机[原生测量](#native-session-deployment)。
+
+| 模型与 KV 策略 | 卡数 | 容量 | 次数 | 输入/输出 | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s | 准备 s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| E4B full | 4 | 128 | 3 | 48/57 | 40.027 | 87.775 | 0.649 | 1.172 | 68.38 |
-| E4B ranged | 4 | 128 | 3 | 48/57 | 13.952 | 30.613 | 1.862 | 3.356 | 68.54 |
+| E4B 整张量 | 4 | 128 | 3 | 48/57 | 40.027 | 87.775 | 0.649 | 1.172 | 68.38 |
+| E4B 区间 | 4 | 128 | 3 | 48/57 | 13.952 | 30.613 | 1.862 | 3.356 | 68.54 |
 | E4B Session | 1 | 16384 | 3 | 48/57 | 0.173 | 1.291 | 44.16 | 50.15 | 16.30 |
-| 8B-A4B full | 4 | 128 | 1 | 52/32 | 28.049 | 45.463 | 0.704 | 1.780 | 69.00 |
-| 8B-A4B ranged | 4 | 128 | 3 | 52/32 | 13.483 | 22.034 | 1.452 | 3.625 | shared |
+| 8B-A4B 整张量 | 4 | 128 | 1 | 52/32 | 28.049 | 45.463 | 0.704 | 1.780 | 69.00 |
+| 8B-A4B 区间 | 4 | 128 | 3 | 52/32 | 13.483 | 22.034 | 1.452 | 3.625 | 共用 |
 
-All six E4B invitations matched the native Session prompt and all 57 generated
-IDs through EOS. Arithmetic returned 42 and EOS (23/3). Ranged KV cut TTFT
-by 65% and increased Decode by 2.86×. Reset and validation took 8.96 ms
-with ranged KV. The initial full-write build did not separate reset from
-validation or log their duration. Session still had 80.5× lower TTFT and
-14.9× higher Decode. Different card counts, graph widths and context
-capacities preclude attributing that residual gap to one mechanism.
+E4B 的 6 次邀请与原生 Session 提示相同，至 EOS 的 57 个生成 ID 全部一致。
+算术回答 42 和 EOS（23/3）。区间 KV 的 TTFT 减少 65%，Decode 速率为全量的 2.86×。
+区间 KV 重置和验证共 8.96 ms。最初的全量版本未拆分或记录这两项耗时。
+区间 KV 的 TTFT 仍为 Session 的 80.5×，Session 的 Decode 为区间 KV 的 14.9×。
+卡数、图宽和容量不同，不能把剩余差距归于单一机制。
 
-8B-A4B generated identical IDs through EOS on all four requests. Ranged
-KV reduced TTFT by 52% and increased Decode by 2.04× against the single
-control. Reset and validation took 9.35 ms for the control and 12.01 ms
-for the ranged median. Agreement across KV modes only checks the transfer
-change. The invitation said tonight instead of tomorrow and mixed Korean
-and English. Arithmetic returned 134 (27/4), versus 36 on BF16 for 6 × 7.
-The source checkpoint already made errors. The additional differences on
-the board remain unexplained. Use these numbers for timing diagnostics only.
+8B-A4B 的 4 个请求至 EOS 的 ID 一致。相对一次全量对照，区间 KV 的 TTFT
+减少 52%，Decode 为 2.04×。重置和验证在对照为 9.35 ms，区间中位数为 12.01 ms。
+两种 KV 模式一致只能验证传输改动。邀请把明晚写成今晚，混用韩文与英文。
+6 × 7 的算术题输出 134（27/4），BF16 输出 36。原检查点已有错误，
+板端额外差异原因未明。计时仅用于诊断。
 
-### Larger Gemma checkpoints
+<a id="larger-gemma-checkpoints"></a>
 
-2026-12-17. Gemma4-12B-it joins the dense comparison. Gemma4-14B-A4B replaces
-8B-A4B. Keep earlier measurements as history only. The [14B author](https://huggingface.co/blascotobasco/Gemma-4-14B-A4B-Heretic-v2)
-reports residual arithmetic problems after fine-tuning. Include arithmetic,
-the invitation and meeting retrieval on BF16 before judging board accuracy.
+### 更大的 Gemma 检查点
 
-The header checks used Transformers on the meta device, including the tied
-head. Layer construction and C512 rotary shapes passed at layers 0, 5 and
-the last layer. No numerical equivalence or throughput follows from this.
-The M1 paths support W4A16 at C128 or C512 and W6A16/W8A16 at C512.
-Use the existing `dense` and `dense_io` exporters, then `gemma_package`
-with `--variant 12b` or `--variant 14b-a4b` and the same `--capacity`.
-The 12B global layers have one 512-wide KV head, the 14B global layers
-have two. Both use eight 256-wide local KV heads, own their history and
-have no per-layer embedding. Packed MoE computes all 64 expert projections
-and accumulates only eight. Wide Prefill remains unqualified for 14B.
+2026-12-17，稠密比较加入 Gemma4-12B-it，Gemma4-14B-A4B 替代 8B-A4B。
+先前数据仅作史料。[14B 作者](https://huggingface.co/blascotobasco/Gemma-4-14B-A4B-Heretic-v2)
+指出微调后仍有算术问题。判断板端准确性前先在 BF16 跑算术、邀请和会议检索。
 
-**14B diagnostic, 2026-12-18.** Four-card W4A16 C512 M1 with 30 decoder
-graphs and four head shards. Planned peaks including the card reserve were
-3132 MiB per card and 380 MiB per core. Greedy decoding used the same
-prompt IDs and stop IDs as BF16. Rates exclude setup and reset.
+头部检查在 Transformers 的 meta 设备上进行，含共享词表头。
+第 0、5 和末层通过层构造与 C512 旋转位置形状检查，未验证数值或吞吐。
+M1 路径支持 W4A16 C128/C512、W6A16 和 W8A16 C512。
+导出解码器和输入输出图后，用 `specferry manage artifacts pack-graphs`，
+指定 `--name gemma4-12b` 或 `--name gemma4-14b-a4b`，保持 `--capacity` 相同。
+12B 全局层有 1 个宽度 512 的 KV 头，14B 有 2 个。
+两者均有 8 个宽度 256 的局部 KV 头，各层持有自己的历史，无逐层嵌入。
+打包 MoE 计算全部 64 个专家投影，只累加 8 个。14B 宽 Prefill 尚未合格。
 
-| Prompt and KV sync | Input / output | TTFT s | Wall s | Output tok/s | Decode tok/s |
+**14B 诊断，2026-12-18。** 四卡 W4A16 C512 M1，30 张解码图与 4 个头分片。
+计划峰值含卡预留，每卡 3132 MiB、每核 380 MiB。
+贪心解码使用与 BF16 相同的提示和停止 ID，速率排除准备与重置。
+
+| 提示与 KV 同步 | 输入/输出 | TTFT s | 历时 s | 总吞吐 tok/s | Decode tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Arithmetic, full | 23 / 32 | 35.913 | 85.140 | 0.376 | 0.630 |
-| Arithmetic, ranged | 23 / 32 | 10.944 | 24.648 | 1.298 | 2.262 |
-| Invitation, ranged, two identical sequences | 48 / 25 | 21.422–21.510 | 32.113–32.150 | 0.778 | 2.245–2.256 |
-| Meeting, ranged | 384 / 64 | 164.175 | 192.119 | 0.333 | 2.254 |
+| 算术，整张量 | 23 / 32 | 35.913 | 85.140 | 0.376 | 0.630 |
+| 算术，区间 | 23 / 32 | 10.944 | 24.648 | 1.298 | 2.262 |
+| 邀请，区间，两次序列相同 | 48 / 25 | 21.422–21.510 | 32.113–32.150 | 0.778 | 2.245–2.256 |
+| 会议，区间 | 384 / 64 | 164.175 | 192.119 | 0.333 | 2.254 |
 
-Full then ranged sync produced identical arithmetic IDs in one process.
-The observed 3.59× Decode ratio includes possible order effects. Both
-repeated the correct equation up to the limit. The invitation reached EOS
-but omitted the greeting. For retrieval the output copied all 18 question
-tokens, repeated `<thought>` seven times and exhausted the limit. BF16
-reached EOS in 21, 48 and 16 tokens respectively, including extra commentary
-on the first two and the correct Friday, 3 PM, Room 204 on the third.
-All three board responses diverged from BF16 at the first token. Only
-arithmetic has a full-sync control. Keep retrieval out of speed rankings.
+同一进程先跑全量，再跑区间，算术 ID 相同。实测 Decode 速率比 3.59×，可能含次序影响。
+两者均重复正确等式直到上限。邀请到达 EOS，却省略问候。
+检索复制问题的全部 18 个 token，重复 `<thought>` 7 次并耗尽上限。
+BF16 在 21、48、16 个 token 时分别到达 EOS，前两项有多余说明，
+第三项正确给出星期五、下午 3 点、204 室。
+三个板端回答从首个 token 就与 BF16 不同。只有算术有全量对照。
+检索结果排除在速度排名外。
 
-Setup took 80.54, 90.76 and 90.33 s respectively. Reset and validation
-took 11–41 ms. Four cards passed delayed release. The board root below
-contains `cpu2-0732/evidence/{quality.json,reference14.json,halt}` and
-`cpu2-0732/results/m14-*`. The quality hold stopped the series before
-12B M128 expansion. Real 12B W4A16 packed layers 0 and 5 compiled on
-fpga02 under `~/models/SpecFerry/work/cpu2-0732/g12`.
+三组准备依次为 80.54、90.76、90.33 s，重置和验证 11–41 ms。
+四卡均通过延迟释放。证据在下述板端根目录的
+`cpu2-0732/evidence/{quality.json,reference14.json,halt}`、
+`cpu2-0732/results/m14-*`。因质量问题，本组在扩大 12B M128 前停止。
+真实 12B W4A16 打包的第 0、5 层已在 fpga02 编译，
+位于 `~/models/SpecFerry/work/cpu2-0732/g12`。
 
-**14B first-token diagnosis.** On the same 384-token prompt, full and
-ranged KV both predicted `user` (2364). Hidden outputs matched bitwise
-at positions 0, 1, 15, 127, 255, 359, 382 and 383 in all 30 layers.
-The instrumented full/ranged TTFTs were 599.836/163.589 s in that order,
-one prediction each, with 88.69 s shared setup and 11/37 ms resets.
-These samples cover the prefix only. The diagnostic does not measure Decode.
+**14B 首个 token 诊断。** 相同 384 个输入下，完整与区间 KV 都预测 `user`（2364）。
+30 层在位置 0、1、15、127、255、359、382、383 的隐藏输出逐位相同。
+带记录的完整和区间同步各测一次预测，TTFT 分别 599.836 和 163.589 s，
+共用准备 88.69 s，重置 11/37 ms。此诊断只覆盖前缀，未测 Decode。
 
-For the last prompt position, W4A16 versus BF16 hidden cosine was 0.999
-after layer 0, 0.985 after 11, 0.944 after 17, 0.821 after 23 and 0.858
-after 29 (zero-based). Applying the original BF16 norm and head to the
-board state still selected 2364. The BF16 reference selected 100 and
-ranked 2364 thirteenth. On the host, FP32 with the exporter's packed
-expert computation selected 100 with final cosine 0.988. Investigate
-decoder quantization and compiled operators before changing KV or the
-head. The host control changes precision as well as expert execution
-and cannot identify the responsible operator. See `resume-gemma-01`
-under the board root, especially `results/m14-prefix` and
-`evidence/{analysis14,packed-comparison}.json`.
+在最后一个输入位置，W4A16 与 BF16 隐藏向量余弦相似度分别为第 0 层后 0.999、
+第 11 层后 0.985、第 17 层后 0.944、第 23 层后 0.821、第 29 层后 0.858
+（从 0 编号）。把板端状态交给原 BF16 归一化和输出头仍选 2364。
+BF16 参考选 100，将 2364 排在第 13。主机 FP32 配合导出器的打包专家计算选 100，
+最终余弦相似度为 0.988。应先排查解码层量化和编译算子，再考虑改动 KV 或输出头。
+主机对照同时改变精度和专家计算方式，无法定位具体算子。
+见板端 `resume-gemma-01` 的 `results/m14-prefix` 和
+`evidence/{analysis14,packed-comparison}.json`。
 
-The December 19 W6 capture used the same 384 inputs and selected 100.
-At the final prompt position, layer 29 hidden cosine against BF16 rose
-from 0.858 to 0.959 and relative L2 fell from 52.8% to 29.2%.
-This checks one prefix, without establishing general answer quality.
-See `.cache/rk1828/c512-1019/evidence/prefix.json`.
+12 月 19 日的 W6 记录使用相同 384 个输入，选中 100。提示末位的第 29 层隐藏状态
+相对 BF16 的余弦相似度从 0.858 提至 0.959，相对 L2 从 52.8% 降至 29.2%。
+仅验证这段前缀，不代表一般回答质量。见 `.cache/rk1828/c512-1019/evidence/prefix.json`。
 
-**14B precision comparison, 2026-12-18.** Same C512 prompt IDs, M1,
-ranged KV and greedy stop policy as W4. Compile every decoder and head
-at the selected precision. Use `gemma_package` with `--variant 14b-a4b`,
-`--capacity 512` and `--precision w6a16` or `--precision w8a16`.
-The 8/7/8/7 decoder split leaves one core each on cards 1 and 3
-(zero-based). Each holds two head shards. W4 used one head per card,
-so W4 comparisons also change placement.
+**14B 精度比较，2026-12-18。** 沿用 W4 的 C512 输入 ID、M1、区间 KV 与贪心停止规则。
+所有解码层和输出头均用所选精度编译。打包用
+`specferry manage artifacts pack-graphs --name gemma4-14b-a4b --capacity 512 --precision w6a16 --converted OUT --output PACKAGE`，
+或改用 `w8a16`。解码层按 8/7/8/7 分配，第 1、3 卡（从 0 编号）各空出一个核，
+每卡各放两个头分片。W4 每卡一个头分片，与 W4 比较时放置也发生变化。
 
-| Precision | Prompt | In/out | Setup s | TTFT s | Wall s | Output tok/s | Decode tok/s |
+| 精度 | 输入 | 输入/输出 | 准备 s | TTFT s | 总历时 s | 输出 tok/s | Decode tok/s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| W6A16 | Arithmetic | 23/32 | 101.63 | 13.550 | 31.104 | 1.029 | 1.766 |
-| W8A16 | Arithmetic | 23/12 | 122.71 | 14.152 | 20.673 | 0.580 | 1.687 |
-| W6A16 | Invitation | 48/36 | 116.65 | 27.011–27.204 | 46.908–46.916 | 0.767 | 1.759–1.776 |
-| W8A16 | Invitation | 48/60 | 142.86 | 28.182–28.259 | 63.004–63.095 | 0.951–0.952 | 1.694 |
-| W6A16 | Meeting | 384/16 | 117.24 | 207.977 | 216.423 | 0.074 | 1.776 |
-| W8A16 | Meeting | 384/16 | 143.76 | 217.213 | 226.026 | 0.071 | 1.702 |
+| W6A16 | 算术 | 23/32 | 101.63 | 13.550 | 31.104 | 1.029 | 1.766 |
+| W8A16 | 算术 | 23/12 | 122.71 | 14.152 | 20.673 | 0.580 | 1.687 |
+| W6A16 | 邀请 | 48/36 | 116.65 | 27.011–27.204 | 46.908–46.916 | 0.767 | 1.759–1.776 |
+| W8A16 | 邀请 | 48/60 | 142.86 | 28.182–28.259 | 63.004–63.095 | 0.951–0.952 | 1.694 |
+| W6A16 | 会议 | 384/16 | 117.24 | 207.977 | 216.423 | 0.074 | 1.776 |
+| W8A16 | 会议 | 384/16 | 143.76 | 217.213 | 226.026 | 0.071 | 1.702 |
 
-Invitation IDs repeated twice at each precision. Both included tomorrow
-at 7 pm. W6 emitted a stray channel delimiter and W8 added a preamble.
-Each other case ran once. Reset and validation took 11–43 ms. Both
-retrievals matched BF16 through EOS. W6 rephrased the arithmetic as
-addition and hit the limit. W8 stopped without answering. Prefer W6 for
-follow-up on this checkpoint. One correct lookup does not qualify broader
-quality. The comparison cannot isolate router, quantizer or compiler effects.
+邀请各精度重复两次，ID 各自一致，都提到明天晚上 7 点。
+W6 多出通道分隔符，W8 加了开场白。其余每例一次。重置和验证 11–43 ms。
+两个检索回答直到 EOS 都与 BF16 一致。W6 把算术改述为加法并触及上限，
+W8 未回答便停止。此检查点后续优先用 W6。单次正确检索不代表更广的质量，
+这组比较也不能分离路由、量化或编译器的影响。
 
-**Gemma4-14B-A4B W4 meeting retrieval, December 20.** The original C512
-M1 runner already failed the 64-token meeting lookup before port grouping.
-The prompt requested only Friday, 3 PM and Room 204. All three baseline
-repeats produced the same incomplete answer, “user replied with the same
-information as the prompt. The user is not able”. The grouped run instead
-produced “user replied with the same information. The lab meeting is Friday
-at 3”. Both hit the 16-token cap. The first differing ID was output 7
-(618 versus 236761). The grouped six-token prefix check missed that change.
-At 384 inputs the two W4 paths agreed but both echoed the question.
-W6 and W8 returned the requested facts in the 64-token comparison and
-in the grouped 384-token runs.
-Keep W4 timing as diagnostic evidence. This comparison cannot establish
-the cause of the divergence. Reassess W4 suitability separately from
-baseline performance. Evidence under `.cache/rk1828/` includes
-`coverage-2304/results/m4-64` and `feature-1414/validation/results/b4-window`.
+**Gemma4-14B-A4B W4 会议检索，12 月 20 日。** 分组端口前的原 C512 M1 运行器
+在 64 个输入的会议检索就已失败。题目只要求 Friday、3 PM、Room 204。
+3 次基线输出相同，均为 “user replied with the same information as the prompt.
+The user is not able”。分组后输出 “user replied with the same information.
+The lab meeting is Friday at 3”。两者都触及 16 个 token 上限。
+首个分歧是第 7 个输出（618 与 236761），此前只检查前 6 个 ID，未发现变化。
+384 个输入时两条 W4 路径一致，都复述问题。W6、W8 在 64 个输入的比较及分组后的
+384 个输入测试中都返回了所需信息。W4 时间仅供诊断，原因尚未确定。
+应单独评估 W4 是否适用，避免与基线性能混为一谈。见 `.cache/rk1828/` 下
+`coverage-2304/results/m4-64` 和 `feature-1414/validation/results/b4-window`。
 
-**Admission for this placement only.** The two packages contain 11.01
-and 14.23 GiB of compiled weights. W6 peak core/card plans were 438.4
-and 3941.8 MiB. W8 exceeded the defaults. All 32 initialized nodes had
-at least 614.5 MiB free. Require at least 64 MiB above each planned core
-and check the 5083.70 MiB warm DDR baseline per card. The W8 plan used
-545.1 MiB at most per core and 4771.6 MiB per card including 768 MiB
-reserve. Its offline 550/4800 MiB ceilings do not authorize loading on
-their own. Other plans retain the original 512/4083 limits.
+**仅适用于该放置的准入要求。** 两个包编译后权重分别 11.01、14.23 GiB。
+W6 预计每核/卡峰值为 438.4/3941.8 MiB。W8 超过原默认值。初始化后 32 个节点
+各有至少 614.5 MiB 空闲，要求各核比计划多出至少 64 MiB，并核对每卡热态 DDR 基线
+5083.70 MiB。W8 计划每核最多 545.1 MiB，每卡含 768 MiB 预留为 4771.6 MiB。
+离线限额 550/4800 MiB 不能单独作为加载依据。当时其他方案仍按 512/4083 MiB 规划。
 
-Embedding rows are read on demand. W6's arithmetic run had a sampled
-process high-water mark of 293.5 MiB and a host available-memory drop
-of 602.3 MiB. W8 required that control, at least 12 GiB host availability
-before loading and a 4 GiB stop threshold during execution. Measured W8
-minimum availability exceeded 13.9 GiB. All runs passed delayed release.
-The board root's `gemma14-precision-1216` holds the budget, node query,
-answers and raw samples. fpga02 retains both packages under
-`~/models/SpecFerry/work/gemma14-precision-1216`.
+嵌入行按需读取。W6 算术采样的进程内存高水位 293.5 MiB，主机可用内存减少
+602.3 MiB。W8 要求先做该对照，加载前主机至少有 12 GiB 可用，执行中以 4 GiB
+为停止阈值。W8 实测最低可用量大于 13.9 GiB。所有运行通过延迟释放检查。
+预算、节点查询、回答和原始样本在板端 `gemma14-precision-1216`，
+fpga02 的 `~/models/SpecFerry/work/gemma14-precision-1216` 保留两个包。
 
-**12B text reference.** Google BF16 on fpga02 answered all three greedy
-prompts and stopped at EOS. The 23-token arithmetic prompt produced 42
-in seven tokens. The 48-token invitation produced 56 tokens with a greeting,
-the time and a reason. The 384-token lookup returned Friday, 3 PM, Room 204
-in 16 tokens. Counts include control tokens. The board inputs match these
-prompt IDs exactly. The reference and conversion used a verified checkpoint
-copy on NUMA node 1 after a corrected ECC event on the build host.
-The board retained the reference IDs and the deployed M1 package across
-the build host reboot.
+**12B 文本参考。** fpga02 上 Google BF16 贪心回答三题，都在 EOS 结束。
+23 个输入的算术用 7 个 token 回答 42。48 个输入的邀请用 56 个 token 给出问候、时间和理由。
+384 个输入的检索用 16 个 token 给出 Friday、3 PM、Room 204。计数含控制 token。
+板端提示 ID 与参考完全一致。构建机发生可纠正的 ECC 事件后，参考与转换用 NUMA
+节点 1 上已核对的检查点副本。构建机重启时板上保留参考 ID 与 M1 部署包。
 
-**12B board generation.** Four RK1828 cards each held 12 layers and a quarter
-of the output vocabulary. The C512 W4A16 package peaked at an estimated
-320.3 MiB per core. Both phases use one row per graph call. The runner
-initializes all KV inputs on the first token, then writes either all 511
-slots or just the newly appended row. Across 40 local and eight global
-layers this changes the logical KV input payload from 447.125 to 0.875 MiB
-per subsequent step, excluding new KV outputs and other traffic. These are
-tensor sizes, not PCIe counter readings.
+**12B 板端生成。** 4 张 RK1828 卡各存 12 层和四分之一输出词表。C512 W4A16
+估计每核峰值 320.3 MiB。两个阶段每次调图处理一行。首个 token 初始化所有 KV 输入，
+后续写满 511 个槽或只写新增一行。40 个局部层与 8 个全局层合计，
+后续每步逻辑 KV 输入载荷从 447.125 降至 0.875 MiB，不含新 KV 输出及其他流量。
+这是张量大小，未测 PCIe 计数器。
 
-The arithmetic runs shared one 94.02 s setup. Full sync ran first and
-ranged sync second. Both matched all seven BF16 IDs. The observed 3.65×
-request speedup includes possible run-order effects. The check does not
-establish bitwise KV equality.
+算术共用一次 94.02 s 的准备。先完整同步，后区间同步。两者都与 BF16 的 7 个 ID 一致。
+请求耗时比为 3.65×，可能含运行顺序影响，未证明 KV 逐位相同。
 
-| Prompt and KV sync | Input / output | TTFT s | Wall s | Output tok/s | Decode tok/s |
+| 输入与 KV 同步 | 输入/输出 | TTFT s | 总历时 s | 输出 tok/s | Decode tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Arithmetic, full | 23 / 7 | 56.005 | 70.817 | 0.099 | 0.405 |
-| Arithmetic, ranged | 23 / 7 | 15.643 | 19.393 | 0.361 | 1.600 |
-| Invitation, ranged, median of three | 48 / 58 | 30.719 | 66.411 | 0.873 | 1.595 |
-| Meeting, ranged, once | 384 / 16 | 233.279 | 242.789 | 0.066 | 1.577 |
+| 算术，整张量 | 23 / 7 | 56.005 | 70.817 | 0.099 | 0.405 |
+| 算术，区间 | 23 / 7 | 15.643 | 19.393 | 0.361 | 1.600 |
+| 邀请，区间，3 次中位数 | 48 / 58 | 30.719 | 66.411 | 0.873 | 1.595 |
+| 会议，区间，单次 | 384 / 16 | 233.279 | 242.789 | 0.066 | 1.577 |
 
-All three invitation runs returned identical IDs through EOS. The 36-word
-invitation met the requested greeting, time and reason. The lookup answered
-“Friday at 3 PM in Room 204.” It hit the 16-token cap before EOS. Both
-answers differed in wording from BF16. These are prompt checks only.
-Invitation and retrieval setup took 101.94 and 103.89 s respectively.
-Reset and validation took 24–69 ms per request, outside generation timing.
-The board root below contains `run-2008/evidence/quality.json` and
-`run-2008/results/{check,invite,meeting}`. All four devices passed release.
-TTFT consumed 96.1% of the retrieval wall time.
+3 次邀请到 EOS 的 ID 一致。36 个词的邀请符合问候、时间和理由要求。
+检索回答 “Friday at 3 PM in Room 204.”，在 EOS 前到达 16 个 token 上限。
+两者措辞都与 BF16 不同。仅验证这些提示。邀请、检索各准备 101.94、103.89 s。
+重置和验证每请求 24–69 ms，计时不含这些步骤。见板端 `run-2008/evidence/quality.json`
+和 `run-2008/results/{check,invite,meeting}`。四卡通过释放检查。检索 TTFT 占总历时的 96.1%。
 
-**12B fixed-row Prefill.** The C512 path
-packs the causal mask and rotary inputs with each row, with no per-layer
-embedding. K and V together use all 16 lanes for local attention and two
-lanes for global attention. Only valid outputs enter history. A layer
-staying on M1 processes the live rows in order. A layer switching to M1
-refreshes its full history once, then resumes incremental synchronization.
+**12B 固定行数 Prefill。** C512 把因果掩码和旋转位置编码输入按行打包，无逐层嵌入。
+局部注意力的 K 和 V 合用全部 16 个通道，全局注意力只用两个通道。仅有效行写进历史。
+保留 M1 的层按顺序处理有效行，切换到 M1 的层先刷新一次完整历史，再恢复增量同步。
 
-The 385-input plus one forced Decode check used randomly initialized
-Transformers layers with reduced hidden and FFN widths, retaining the real
-KV geometry. Four M128 calls versus M1 gave a maximum FP32 absolute
-error of 3.51e-5 or less for hidden outputs and 2.39e-6 or less for KV.
-Separate full-size, random-weight RKNN3 W4A16 builds of layers 0 and 5
-confirmed the packed M128 port layouts. The compiler plans imply the
-following estimates with the measured M1 package and 768 MiB per-card
-reserve. The estimates do not qualify any device run.
+385 个输入后强制一步 Decode，使用随机初始化的 Transformers 层，缩小隐藏宽度和
+FFN 宽度，保持真实 KV 形状。4 次 M128 与 M1 的 FP32 最大绝对误差，
+隐藏输出不超过 3.51e-5，KV 不超过 2.39e-6。另用实际尺寸随机权重在 RKNN3 W4A16
+编译第 0、5 层，核对打包 M128 端口布局。下表按编译计划、已测 M1 包和每卡
+768 MiB 预留推算，不能作为上板许可。
 
-| C512 placement | MiB per card | Peak MiB per core | Capability |
+| C512 放置 | 每卡 MiB | 每核峰值 MiB | 用途或限制 |
 | --- | ---: | ---: | --- |
-| 12 M128 layers per card, no M1 | 2817 | 315 | TTFT only, including final selection |
-| M1 plus 2 M128 layers per card | 3246 | 346 | First mixed generation check |
-| M1 plus 6 M128 layers per card | 3876 | 478 | Candidate after state validation |
-| M1 plus 7 M128 layers per card | 4033 | 478 | Only 50 MiB to the planning threshold |
-| M1 plus all 12 M128 layers per card, four head slices | 4831 | 617 | Rejected with this placement |
+| 每卡 12 层 M128，无 M1 | 2817 | 315 | 仅 TTFT，含最终选词 |
+| 每卡 M1 加 2 层 M128 | 3246 | 346 | 首次混合生成检查 |
+| 每卡 M1 加 6 层 M128 | 3876 | 478 | 状态验证后可选 |
+| 每卡 M1 加 7 层 M128 | 4033 | 478 | 距规划阈值仅 50 MiB |
+| 每卡 M1 加 12 层 M128，4 个头分片 | 4831 | 617 | 此放置不通过 |
 
-**12B measured results, 2026-12-18.** Four cards, W4A16 C512, greedy.
-The mixed placements add M128 graphs at layers 0 and 5 or 0 through 5
-within each 12-layer card partition. All 48 M1 graphs stay resident.
-The original full M128 placement omitted M1. See the later
-[resident results](#resident-gemma4-12b-generation) for complete answers.
-Figures below count loading separately.
+**12B 实测，2026-12-18。** 四卡 W4A16 C512 贪心。混合放置在每卡 12 层内，
+给局部编号 0、5 或 0–5 的层增加 M128 图。48 个 M1 图全部常驻。最初的全 M128
+方案没有 M1，完整回答见[后续常驻结果](#resident-gemma4-12b-generation)。加载单列。
 
-| M128 layers | Input / output | Setup s | TTFT s | Wall s | Output tok/s | Decode tok/s | First Decode s |
+| M128 层数 | 输入/输出 | 准备 s | TTFT s | 总历时 s | 输出 tok/s | Decode tok/s | 首步 Decode s |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0, earlier ranged M1 | 384 / 16 | 103.89 | 233.279 | 242.789 | 0.066 | 1.577 | — |
+| 0，早期区间 M1 | 384 / 16 | 103.89 | 233.279 | 242.789 | 0.066 | 1.577 | — |
 | 8 | 384 / 16 | 120.36 | 199.660 | 209.640 | 0.076 | 1.503 | 1.037 |
 | 24 | 384 / 16 | 150.84 | 130.377 | 141.183 | 0.113 | 1.388 | 1.590 |
 | 24 | 385 / 16 | 152.05 | 131.719 | 142.440 | 0.112 | 1.399 | 1.577 |
 | 48 | 384 / 1 | 98.59 | 10.893–10.929 | 10.893–10.929 | 0.092 | — | — |
 | 48 | 385 / 1 | 104.30 | 14.259–14.287 | 14.259–14.287 | 0.070 | — | — |
 
-The 384/16 runs matched all generated IDs and reached the output limit.
-The 24-layer placement reduced generation time by 1.72×. Its remaining
-14 Decode steps after the first averaged 1.519 tok/s. The first step
-includes history refresh. The 48-layer runs repeated twice per length
-and predicted the same channel marker (100). The 21.38× TTFT ratio at
-384 does not establish answer quality or generation throughput. The
-385th input required a fourth block, increasing median TTFT by 30.8%.
-The mixed 385/16 run matched the 384/16 IDs. Each mixed length ran once.
-Reset took 18–67 ms across these new runs. Including setup, the 384/16
-M1 and 24-layer paths took approximately 347 and 292 s respectively.
+384/16 的所有输出 ID 一致，都达到长度上限。24 层方案的生成耗时缩短至原来的 1/1.72，
+首步 Decode 含历史刷新，随后 14 步平均 1.519 tok/s。48 层方案每个长度各两次，
+均预测通道标记 100。384 个输入的 TTFT 比值 21.38×，无法据此判断回答质量或生成吞吐。
+第 385 个输入需要第 4 块，使 TTFT 中位数增加 30.8%。混合路径每种长度一次，
+385/16 与 384/16 的输出 ID 一致。新测试重置 18–67 ms。含准备的 384/16 请求，
+M1 和 24 层方案分别约 347 和 292 s。
 
-On a 23-token prompt followed by forced ID 100, the mixed and M1 paths
-predicted 100 then 45518. For the 8/24-layer placements, relative L2
-errors versus the co-resident M1 path were 0.508/0.328% for last-layer
-hidden rows and 0.847/0.537% for live KV. Both generated the same seven
-arithmetic IDs as the original M1 through EOS. These checks cover short
-history only. No claim of state equality follows from matching IDs.
-See the board root's `resume-gemma-01/results/{mixed-*,half-*,wide-*}`
-and `evidence/snapshot*/errors.json`. The new fpga02 layers are under
-`~/models/SpecFerry/work/resume-gemma-01/g12`, including links to the
-two original verified pilot layers.
+23 个输入后强制给定 ID 100，混合和 M1 路径均先预测 100 再预测 45518。
+8/24 层相对同驻 M1 的 L2 误差在末层隐藏行上为 0.508/0.328%，
+在有效 KV 上为 0.847/0.537%。两个方案都复现原 M1 算术直到 EOS 的 7 个 ID。
+这些检查仅覆盖短历史，ID 一致不能证明状态相等。
+见板端 `resume-gemma-01/results/{mixed-*,half-*,wide-*}` 和
+`evidence/snapshot*/errors.json`。新图在 fpga02 的
+`~/models/SpecFerry/work/resume-gemma-01/g12`，含指向两个已验证试编译层的链接。
 
-Export from the verified 12B checkpoint using
-`python -m tools.deploy.export.rk1828.gemma_rows CHECKPOINT INDEX OUT/layer-NN --rows 128 --packed --precision w4a16`.
-Keep the layer JSON, both graph files and `attention/tmp/model_report.html`.
-On the same filesystem as the verified M1 deployment, stage the first
-mixed candidate with
-`python -m tools.deploy.export.rk1828.gemma_unified_bank BASE OUT NEW --rows 128 --packed --layers 0 5 12 17 24 29 36 41`.
-For a full wide first-token test replace the layer list and its flag with
-`--prefill-only` after all 48 layers compile. M64 is an unmeasured fallback.
-Check the actual combined plan, deployment integrity and host budget.
-Under board supervision use
-`specferry_rk1828_gemma_generate --unified NEW IDS LIMIT REPEATS --greedy`.
-Prefill-only requires limit 1 and yields no Decode rate. For mixed runs,
-`--audit FORCED_ID OUTPUT` records per-layer hidden states and live KV for
-M1 and mixed execution before timing. Compare them separately. The audit
-does not certify equality. Preserve the original M1 control because
-joint placement can move graphs between cores.
+用已核对的 12B 检查点逐层导出。下面以第 0 层为例，保留层 JSON、两个图文件和
+`attention/tmp/model_report.html`。已验证的 M1 部署和新包放在同一文件系统。
 
-Offline reports, placement fixtures and test logs are under
-`m128/evidence` in the board root below. The build host keeps the isolated
-code snapshot under `work/gemma12-rows/code`. Synthetic graphs are never
-deployment inputs.
+```sh
+specferry manage artifacts rk1828 --json <<'JSON'
+{"task":"layers","request":{"action":"gemma-rows","checkpoint":"CHECKPOINT",
+  "layer":0,"output":"OUT/layer-00","capacity":512,"rows":128,"packed":true,"precision":"w4a16"}}
+JSON
+specferry manage artifacts pack-12b-bank --base BASE --converted OUT --output NEW \
+    --rows 128 --packed --layers 0 5 12 17 24 29 36 41
+```
 
-#### Resident Gemma4-12B generation
+首个混合候选用以上 8 层。48 层编译齐后，若只测全宽图的首个 token，
+将 `--layers` 和层号替换为 `--prefill-only`。M64 是未测的备选。
+核对组合后的实际计划、部署完整性与主机预算。监护下的运行器参数为
+`specferry_rk1828_gemma_generate --unified NEW IDS LIMIT REPEATS --greedy`。
+只做 Prefill 时上限为 1，没有 Decode 速率。混合运行可在计时前加
+`--audit FORCED_ID OUTPUT`，分别记录并比较 M1 与混合的逐层隐藏状态和有效 KV，
+记录本身不能证明相等。共同放置可能改变图所在的核，须保留原 M1 对照。
 
-2026-12-18. Four RK1828 cards, W4A16 C512, greedy. Each card holds
-12 consecutive M1 layers. Adding 11 packed M128 graphs leaves one
-serial layer per card (11, 23, 35 and 47). Adding all 12 requires a
-different head layout. Split the vocabulary into eight contiguous
-32,768-token projections, two per card. The 48 M1 and 48 M128 graphs
-then fit together. There is no assumed sharing of weights or workspace.
+板端 `m128/evidence` 保留离线报告、放置夹具和测试日志。
+构建机 `work/gemma12-rows/code` 保留独立代码快照。合成图不得部署。
 
-| M128 layers / head slices | Plan MiB/card including 768 reserve | Peak MiB/core | Setup s | TTFT s | Wall s | Output tok/s | Decode tok/s | First Decode s | Subsequent tok/s |
+<a id="resident-gemma4-12b-generation"></a>
+
+#### Gemma4-12B 常驻生成
+
+2026-12-18，四卡 RK1828，W4A16 C512，贪心。每卡常驻 12 个连续 M1 层。
+各增加 11 个打包 M128 图后，每卡剩一层串行（11、23、35、47）。
+若各增加 12 个，需把头改成 8 个连续的 32,768 词投影，每卡两个，
+才可同时放下 48 个 M1 和 48 个 M128 图。未假定共用权重或工作区。
+
+| M128 层数/头分片 | 每卡计划 MiB（含预留 768） | 每核峰值 MiB | 准备 s | TTFT s | 总历时 s | 输出 tok/s | Decode tok/s | 首步 Decode s | 后续 tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 44 / 4 | 4663.35 | 520.77 | 172.57 | 36.980 | 48.768 | 0.328 | 1.272 | 2.273 | 1.470 |
 | 48 / 8 | 4831.59 | 547.83 | 200.66 | 10.922 | 23.149 | 0.691 | 1.227 | 2.526 | 1.444 |
 
-Each row reports medians of three requests with 384 inputs and 16
-generated tokens, capped before EOS. Each sequence matched the original
-M1 answer. Reset took 45–68 ms outside generation. Relative to the
-earlier M1 measurement, full residency reduced TTFT by 21.36× and
-request time by 10.49×. Loading once for one request reduces that
-advantage to 1.55×. The first Decode step includes KV refresh. Even
-the remaining 14 steps were slower than the original M1 Decode average.
-Both the head layout and the graph population changed between rows.
+每行取 3 次请求的中位数。384 个输入、16 个输出，EOS 前截断。
+序列均与原 M1 回答一致。重置 45–68 ms，在生成计时外。
+相比早期 M1，全常驻 TTFT 和请求耗时比为 21.36×、10.49×。
+计入单请求的一次加载后，整体比值为 1.55×。首步 Decode 含 KV 刷新，
+其余 14 步依然慢于原 M1 Decode 均值。两行之间同时改变了头布局和图数量。
 
-On the 23-token arithmetic prompt both schedules reproduced the seven
-reference IDs through EOS three times. With forced ID 100 both predicted
-100 then 45518. Relative L2 errors against co-resident M1 for 44/48
-wide layers were 0.486/0.509% for final hidden rows and 0.794/0.895%
-for live KV. Identical output IDs do not establish bitwise state equality.
+23 个输入的算术中，两种调度都 3 次复现直到 EOS 的 7 个参考 ID。
+强制输入 100 时均先预测 100 再预测 45518。44/48 宽层相对同驻 M1
+的 L2 误差分别是末层隐藏行 0.486/0.509%、有效 KV 0.794/0.895%。
+ID 一致不能证明状态逐位相同。
 
-For the 44-layer case use `gemma_unified_bank` as above with
-`--resident --packed --rows 128 --layers` and the 44 indices. For 48
-layers export head0 through head7 with `dense_io --head-slices 8` and
-replace the layer list and its flag with `--split-heads HEADS`.
-Validate memory using the actual node counts and free bytes, including
-at least 64 MiB per-core headroom, before opening any graphs. Check host
-headroom separately. Run the same unified entry point with
-`--audit 100 NEW_DIRECTORY --requests PROMPTS` for separate audit and
-timing inputs. Evidence under the board root is in
-`resident-1435/results/{compact,full}` and `resident-1435/evidence/*-audit`.
+44 层用上述 `pack-12b-bank`，加 `--resident --packed --rows 128 --layers` 和 44 个层号。
+48 层用 `layers` 的 `dense-io`，设置 `head_slices` 为 8，
+依次导出 `head0` 到 `head7`，再用 `--split-heads HEADS` 替换 `--layers` 与层号。
+打开图前核对实际节点数和空闲字节，每核至少保留 64 MiB，主机余量单独检查。
+原统一运行器加 `--audit 100 NEW_DIRECTORY --requests PROMPTS` 分开核查输入和计时输入。
+证据在板端 `resident-1435/results/{compact,full}` 和 `resident-1435/evidence/*-audit`。
 
-**Higher-precision staging.** On fpga02 the C512 M1 packages under
-`~/models/SpecFerry/work/resident-1435/deploy-{w6a16,w8a16}` each contain
-48 decoders and four vocabulary projections at the selected precision.
-Both reuse the embedding and rotary tables. Use `gemma_package` with
-`--variant 12b --capacity 512 --precision w6a16` or `w8a16`.
-Including the 768 MiB reserve, W6 plans up to 3675.20 MiB per card
-and 433.89 MiB per core. W8 plans 4384.88 and 540.77 MiB. These are
-compiler budgets. Both passed the [four-card M1 controls](#one-weight-allocation-for-two-widths).
+**更高精度的准备。** fpga02 的 C512 M1 包
+`~/models/SpecFerry/work/resident-1435/deploy-{w6a16,w8a16}` 各有 48 个解码层和
+4 个词表投影，均用指定精度，共用嵌入与旋转位置编码表。
+使用 `pack-graphs --name gemma4-12b --capacity 512 --precision w6a16` 或 `w8a16`。
+含预留 768 MiB，W6 计划每卡最多 3675.20 MiB、每核 433.89 MiB，
+W8 为 4384.88、540.77 MiB。两种编译预算都通过[四卡 M1 对照](#one-weight-allocation-for-two-widths)。
 
-**Native 12B admission.** The Firefly package has two distinct host rotary
-tables per frequency group and stage. Use `rk1828_session.sh gemma4-12b`
-and the two-device form of `specferry_rk1828_gemma_session`. A host-only check exercised all four external rotary inputs for each
-stage at position 256 and rejected an out-of-bounds request. The SDK path
-rejects results containing either suppressed multimodal ID. Both stage
-descriptors use 128-row Prefill. The compiled plans occupy 4814.68 and
-4828.49 MiB before extra IO or staging. On both cards the initialized
-SDK memory query returned only 614.50 MiB free on node 5. Its compiled
-loads are 601.69 and 603.46 MiB respectively, leaving 12.81 and 11.04 MiB.
-Both fall short of the prior 16 MiB allowance even before extra IO.
-The enumeration-only query returned zero nodes. No model was loaded.
-Resolve actual buffer lifetimes or qualify a smaller compiled context
-before launch. A shorter request alone does not shrink a compiled plan.
+**12B 原生包准入。** Firefly 包在每一段的每个频率组有两张独立主机旋转表。
+原部署为 `gemma4-12b` 厂商包，运行器为双设备形式的 `specferry_rk1828_gemma_session`。
+主机检查在位置 256 覆盖每段 4 个外部旋转输入，并拒绝越界请求。
+SDK 路径拒绝包含两个被抑制多模态 ID 之一的输出。
+两段描述符均为 128 行 Prefill。未含额外 IO 或暂存时，编译计划分别占用 4814.68、
+4828.49 MiB。两卡初始化后第 5 节点只有 614.50 MiB 空闲，编译负载为
+601.69、603.46 MiB，分别只剩 12.81、11.04 MiB，均不足此前要求的 16 MiB。
+仅枚举查询返回 0 个节点，未加载模型。启动前须确认缓冲区实际生命周期或验证较小编译容量。
+缩短请求本身不会缩小编译计划。
 
-#### One weight allocation for two widths
+<a id="one-weight-allocation-for-two-widths"></a>
 
-RKNN3 1.2.0 on RK1828 exposes two different mechanisms. The public header
-limits caller-supplied weights to RK3572. On a single Qwen3.5-9B W4 layer-0
-projection, the default path returned 12,352 outputs. With
-`user_mem_weight=1`, initialization and the per-core query succeeded
-(29,258,240 bytes, matching the file). Binding a synchronized SDK allocation
-on that core with `rknn3_set_weight_mem` returned −1, “currently not supported”.
-The probe closed without running the rejected binding. Revisit only after
-an SDK change. Do not alias allocations across contexts.
+#### 两种宽度共用一次权重分配
 
-Gemma4-12B W4 C512 can instead compile two configurations into one graph.
-Export symbolic query **and** history axes together. Relabeling just the
-static graph's input left a fixed internal concatenation. Compile M1 with
-511 history slots and M128 with 384. The report orders M128 first. The
-loader queries both descriptors, reserves the maximum of each port and
-switches descriptors with `rknn3_set_shape`. The KV contents still belong
-to the request and need a refresh when the history layout changes.
+RK1828 上的 RKNN3 1.2.0 有两种不同机制。公开头文件将调用方提供权重的接口限于 RK3572。
+单个 Qwen3.5-9B W4 第 0 层投影，默认路径返回 12,352 个输出。
+`user_mem_weight=1` 可初始化、查询每核用量（29,258,240 字节，与文件一致）。
+但用 `rknn3_set_weight_mem` 绑定该核已同步的 SDK 分配返回 −1，
+“currently not supported”。探针关闭，未运行被拒绝的绑定。SDK 更新后再考虑。
+禁止跨 Context 将不同分配指向同一存储。
 
-Single-card core 4, MiB. Each test started with 650,009,824 bytes free.
-The measured columns show the decrease in free per-core memory. The two-copy
-column is a calculated comparison using the compiled weight size twice.
+Gemma4-12B W4 C512 可将两种配置编进一个图。导出时查询轴与历史轴都要符号化，
+仅改静态图输入会留下固定尺寸的内部拼接。编译 M1 用 511 个历史槽，M128 用 384 个，
+报告中 M128 排在前面。加载器查询两套描述符，按每个端口的最大值分配，
+用 `rknn3_set_shape` 切换。KV 仍归请求所有，历史布局改变后须刷新。
 
-| W4 graph | One weight file | Two copies alone | Loaded | With IO |
+单卡第 4 核，每次开始前有 650,009,824 字节空闲。下表单位 MiB。
+加载及附加 IO 两列为实测空闲内存减少量，双份权重按编译大小乘 2 计算。
+
+| W4 图 | 单份权重文件 | 仅两份权重 | 加载后 | 包含 IO |
 |---|---:|---:|---:|---:|
-| Local layer 0 | 123.61 | 247.21 | 144.82 | 151.95 |
-| Global layer 5 | 133.36 | 266.72 | 158.94 | 169.43 |
-| Layer 0 residual and feed-forward block alone | 97.57 | 195.15 | 108.35 | 110.23 |
+| 局部层 0 | 123.61 | 247.21 | 144.82 | 151.95 |
+| 全局层 5 | 133.36 | 266.72 | 158.94 | 169.43 |
+| 只含第 0 层残差和前馈块 | 97.57 | 195.15 | 108.35 | 110.23 |
 
-Even with IO each graph used less than two full weight copies. This bounds
-duplication within a context. It cannot establish the address of any tensor
-or the incremental cost relative to a matched static build. For each graph
-M128 → M1 → M128 → M1 returned finite, nonzero, bitwise-repeatable outputs
-at each width on fixed synthetic inputs. The isolated feed-forward block
-is a fallback if a larger graph fails conversion. These probes alone do
-not test live KV or establish a speedup from splitting layers.
+每个图含 IO 的用量仍小于两份完整权重。结果约束了单 Context 内的复制量，
+不能据此确定张量地址，或相对同条件静态编译的增量开销。
+固定合成输入下，每图按 M128 → M1 → M128 → M1 切换，每个宽度的输出均有限、非零、可逐位复现。
+独立前馈块是大图转换失败时的备选。这些探针未验证真实 KV，也不能证明拆层有加速。
 
-To build the two-width deployment use `gemma_rows` with
-`--rows 128 --capacity 512 --shape-pair --precision w6a16` for each layer,
-then `gemma_unified_bank` with the matching M1 package and
-`--rows 128 --packed --resident --pair-precision w6a16`. The opt-in
-`pair4` placement expects 48 decoder graphs and four vocabulary slices.
-Keep the static controls independently runnable.
+双宽度部署逐层用 `gemma-rows`，指定 `rows=128`、`capacity=512`、
+`shape_pair=true`、`precision="w6a16"`。然后用同精度 M1 包，
+执行 `pack-12b-bank --rows 128 --packed --resident --pair-precision w6a16`。
+显式选用的 `pair4` 放置要求 48 个解码图和 4 个词表分片。保留可独立执行的静态对照。
 
-**Complete generation.** Four cards, C512, greedy, 384 inputs and 16
-outputs (W4 hit the cap, W6 and W8 reached EOS). Decoder and head use the indicated precision. The
-M1 controls are single requests. Two-width results are medians of three
-requests after an independent fixed-history comparison. Setup is once
-per load and reset is outside generation (53–77 ms for the active-range
-deployments). The W4 static result comes from the earlier ranged M1 run.
+**完整生成。** 四卡 C512 贪心，384 个输入、16 个输出，W4 达上限，W6、W8 到 EOS。
+解码层与头均按表中精度。M1 对照每例一次。双宽度先独立比较固定历史，再测 3 次取中位数。
+每次加载只准备一次，重置在生成计时外（有效区间部署为 53–77 ms）。
+W4 静态结果沿用早期区间 M1。
 
-| Path | Planned MiB/card including reserve | Peak MiB/core | Setup s | TTFT s | Wall s | Output tok/s | Decode tok/s |
+| 路径 | 每卡计划 MiB（含预留） | 每核峰值 MiB | 准备 s | TTFT s | 总历时 s | 输出 tok/s | Decode tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| W4 static M1 | — | — | 103.89 | 233.279 | 242.789 | 0.066 | 1.577 |
-| W6 static M1 | 3675.20 | 433.89 | 118.06 | 269.298 | 280.212 | 0.057 | 1.374 |
-| W8 static M1 | 4384.88 | 540.77 | 134.28 | 276.745 | 287.972 | 0.056 | 1.336 |
-| W6 M128/M1, full buffer sync | 3613.24 | 431.86 | 121.65 | 17.352 | 35.544 | 0.450 | 0.824 |
-| W4 M128/M1, active range | 2859.20 | 318.30 | 94.32 | 11.044 | 19.339 | 0.827 | 1.807 |
-| W6 M128/M1, active range | 3613.24 | 431.86 | 124.16 | 17.189 | 26.933 | 0.594 | 1.534 |
-| W8 M128/M1, active range | 4322.93 | 538.73 | 135.07 | 16.068 | 26.159 | 0.612 | 1.490 |
+| W4 静态 M1 | — | — | 103.89 | 233.279 | 242.789 | 0.066 | 1.577 |
+| W6 静态 M1 | 3675.20 | 433.89 | 118.06 | 269.298 | 280.212 | 0.057 | 1.374 |
+| W8 静态 M1 | 4384.88 | 540.77 | 134.28 | 276.745 | 287.972 | 0.056 | 1.336 |
+| W6 M128/M1，同步完整缓冲区 | 3613.24 | 431.86 | 121.65 | 17.352 | 35.544 | 0.450 | 0.824 |
+| W4 M128/M1，同步有效区间 | 2859.20 | 318.30 | 94.32 | 11.044 | 19.339 | 0.827 | 1.807 |
+| W6 M128/M1，同步有效区间 | 3613.24 | 431.86 | 124.16 | 17.189 | 26.933 | 0.594 | 1.534 |
+| W8 M128/M1，同步有效区间 | 4322.93 | 538.73 | 135.07 | 16.068 | 26.159 | 0.612 | 1.490 |
 
-W6 full-buffer TTFT improved 15.52× and generation 7.88× relative to
-static W6. The first Decode step took 2.378 s and Decode throughput
-fell 40%. This combines width, packing, placement and synchronization
-changes. The saving in constants enabled the wider graph. It does not
-explain the speedup in isolation. The 23/7 and 48/16 controls took
-14.226 and 24.443 s versus 22.377 and 46.324 s at static W6.
-All three prompts produced identical IDs across W6 and W8 and their
-schedules. The narrow and wide paths within the same W6 package predicted
-100 then 45518 on 23 inputs with forced token 100. Relative L2 differences
-were 0.240% for the last hidden layer, 0.447% at worst (layer 41) and
-0.407% for live KV. Matching IDs do not establish broad quality parity.
+W6 完整缓冲区方案相对静态 W6 的 TTFT 和生成耗时比分别为 15.52×、7.88×。
+首步 Decode 为 2.378 s，Decode 吞吐降低 40%。宽度、打包、放置和同步同时变化。
+节约的常量使宽图可以加载，无法单独解释加速。23/7 和 48/16 用时 14.226、24.443 s，
+静态 W6 为 22.377、46.324 s。三个提示的 ID 在 W6、W8 及各自调度间一致。
+同一 W6 包的窄、宽路径在 23 个输入后强制给定 100，均先预测 100 再预测 45518。
+相对 L2 差异为末层隐藏 0.240%、最大 0.447%（第 41 层）、有效 KV 0.407%。
+不能由此推断普遍质量相当。
 
-**Synchronize only the active shape.** Keeping M128 allocations for
-M1 made the SDK synchronize unused rows of the packed input and result.
-Their combined logical payload across 48 layers is 145 MiB at M128 and
-1.13 MiB at M1, excluding KV, alignment and the head. These are calculated
-sizes, not observed bus traffic. Changing only the bridge to synchronize
-the active aligned range kept the same allocation, model and requests.
-Decode rose 1.86× and generation time fell 24.2%. First Decode still
-took 1.810 s including the history refresh. The 23/7 and 48/16 requests
-took 10.636 and 15.762 s. All nine output sequences and the independent
-23+1 audit's 48 layer snapshots and live KV at each width matched the
-full-buffer run bitwise. This comparison isolates the transfer change,
-not the numerical effect of changing Prefill width.
+**仅同步有效形状。** M1 沿用 M128 分配时，SDK 会同步打包输入和输出中的闲置行。
+48 层合计逻辑载荷为 M128 的 145 MiB 与 M1 的 1.13 MiB，不含 KV、对齐和输出头。
+这是按形状算出的大小，未测总线流量。只把接口层改为同步对齐后的有效区间，
+保留原分配、模型和请求，Decode 吞吐提高到 1.86 倍，生成时间缩短 24.2%。
+含历史刷新的首步 Decode 仍为 1.810 s。23/7 与 48/16 分别为 10.636、15.762 s。
+9 组输出序列以及独立 23+1 核查中每个宽度的 48 层快照和有效 KV 都与完整缓冲区逐位一致。
+此对照分离了传输改动的影响，未检验改变 Prefill 宽度的数值影响。
 
-Against static W6, active-range TTFT improved 15.67×, generation 10.40×
-and Decode 11.6%. Including setup for just one request reduces the
-generation gain to 2.64×. The [two-card W4 Session](#gemma4-12b-local-session)
-still finished the 384/16 task in 1.490 s, 18.08× faster. Its decoder
-precision, context capacity and card count differ. Evidence in the
-board run `width-reuse-mzFvK5x2` includes the API and shape probes,
-static controls, full-buffer and active-range runs and both audit trees.
+相对静态 W6，有效区间的 TTFT 和生成耗时比为 15.67×、10.40×，Decode 吞吐提高 11.6%。
+将准备计入单请求后，生成耗时比降为 2.64×。
+[双卡 W4 Session](#gemma4-12b-local-session) 完成 384/16 仅用 1.490 s，快 18.08 倍，
+但解码精度、编译容量和卡数不同。板端 `width-reuse-mzFvK5x2` 包含 API/形状探针、
+静态对照、完整缓冲区及有效区间运行和两套核查记录。
 
-**Across precisions.** W4 and W8 sped up generation by 12.55× and
-11.01× relative to their respective static M1 paths. W4 matched the
-original W4 IDs through the tested lengths. The invitation comparison
-uses the first 16 of 58 original IDs. W4 differed from W6/W8 on the
-invitation and meeting. On the same 23+1 audit, final hidden and live KV
-relative L2 differences across widths were 0.407% and 0.685% for W4,
-0.295% and 0.472% for W8. The worst layer reached 1.086% at W4.
+**精度间比较。** W4、W8 相对各自静态 M1 的生成耗时比为 12.55×、11.01×。
+W4 在所测长度内与原 W4 的 ID 一致，邀请只比较原 58 个 ID 的前 16 个。
+W4 在邀请和会议题上与 W6/W8 不同。相同 23+1 检查中，末层隐藏、有效 KV 的跨宽度
+相对 L2 差为 W4 的 0.407% 和 0.685%，W8 的 0.295% 和 0.472%。
+W4 最差层达 1.086%。
 
-Against the previous **two-bank W4** deployment, time to first token
-increased from 10.922 to 11.044 s, Decode improved 47.3%, and generation
-time fell 16.5%. Planned memory per card fell 40.8%. This comparison also
-changes the head from eight to four slices. The W4 Session still finishes
-the request 12.98× faster and decodes 17.62× faster. W8 finished slightly
-ahead of W6 on this request despite lower Decode throughput. Keep both
-controls until a broader matched quality and latency comparison.
+相对原**双图组 W4**，TTFT 从 10.922 增到 11.044 s，Decode 吞吐提高 47.3%，
+生成时间缩短 16.5%，每卡计划内存减少 40.8%。此比较同时把头从 8 个分片改成 4 个。
+W4 Session 的请求和 Decode 仍分别快 12.98 和 17.62 倍。W8 的 Decode 吞吐低于 W6，
+但本次请求略快。在更广泛的同条件质量和延迟对照前保留两者。
 
-#### Gemma4-12B local Session
+<a id="gemma4-12b-local-session"></a>
 
-December 21 update. The local W4 C2048 export ran on two cards. It
-completed all seven input lengths, including 896 → 1024 and 1920 → 8.
-See the [same-capacity 896 → 16 comparison](../performance/context-scaling.md#matched-session-screens)
-and C1024 boundary check. Keep the following C1024 build as its own control.
+#### Gemma4-12B 本地 Session
 
-2026-12-18. A fresh conversion using Rockchip's model zoo at
-`7f8c7d848448fa14cf16ba359ca98405c8bb94b5` and Toolkit 1.2.0
-reduced compiled capacity to 1024. The two eight-core stages contain
-layers 0–26 and 27–47. They use M128 and M1, W4A16 group-32 decoders,
-a W6A16 head, FP16 local KV and INT4 global KV with 64 residual positions.
-The runner passes FP16 hidden rows between stages and times both Session
-calls. No overlap across requests or generated tokens is assumed.
+12 月 21 日更新。本地 W4 C2048 在两卡完成 7 种输入长度，含 896 → 1024 和 1920 → 8。
+见[同容量 896 → 16 比较](../performance/context-scaling.md#matched-session-screens)
+及 C1024 边界检查。下述 C1024 编译另作对照。
 
-The maximum per-core costs were 458.39/460.00 MiB. Taking the larger
-allocation of each core across shapes, doubling aligned IO and reserving
-512 MiB per card gave 4160.81/4174.45 MiB. The tightest cores retained
-155.03/154.09 MiB after IO. The original C40960 package remains on hold.
+2026-12-18，使用 Rockchip 模型库 `7f8c7d848448fa14cf16ba359ca98405c8bb94b5`
+与 Toolkit 1.2.0 重新转换，把编译容量降到 1024。两段各 8 核，分别含第 0–26、27–47 层。
+采用 M128、M1，解码层为 W4A16（组长 32），头 W6A16，局部 KV 用 FP16，
+全局 KV 用 INT4，保留 64 个残差位置。段间传递 FP16 隐藏行，两次 Session 调用均计时。
+未假设跨请求或跨生成 token 重叠。
 
-One untimed 23-token arithmetic warm-up followed by three passes in one
-process. Arithmetic matched the seven BF16 IDs through EOS. Each timed
-request hit the 16-token limit. All nine matched the four-card
-[SpecFerry generation](../performance/context-scaling.md#resident-prefill-and-short-tails)
-token for token. Both used the same meeting IDs and greedy policy.
-Medians exclude 40.92 s setup and 0.82–0.96 ms median resets by length.
+每核最大消耗为 458.39/460.00 MiB。每核在各形状间取较大分配，对齐 IO 计双份，
+每卡再预留 512 MiB，合计 4160.81/4174.45 MiB。计入 IO 后最紧张的核还剩
+155.03/154.09 MiB。原 C40960 包继续停用。
 
-| Input | Session TTFT s | Wall s | Output tok/s | Decode tok/s | SpecFerry / Session TTFT | Wall ratio | Session / SpecFerry Decode |
+一个进程先用 23 个输入的算术做一次不计时预热，再测三轮。算术直到 EOS 的 7 个 ID
+与 BF16 一致。9 次计时请求都触及 16 个输出上限，逐个 token 与
+[四卡 SpecFerry 生成](../performance/context-scaling.md#resident-prefill-and-short-tails)
+一致，使用相同会议 ID 和贪心策略。中位数不含 40.92 s 准备及各长度中位数
+0.82–0.96 ms 的重置。
+
+| 输入 | Session TTFT s | 总历时 s | 输出 tok/s | Decode tok/s | SpecFerry/Session TTFT | 总历时比 | Session/SpecFerry Decode |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 384 | 1.018 | 1.490 | 10.739 | 31.829 | 10.72× | 15.54× | 25.96× |
 | 385 | 1.049 | 1.524 | 10.498 | 31.545 | 12.80× | 15.62× | 21.84× |
 | 386 | 1.337 | 1.809 | 8.845 | 31.779 | 10.56× | 13.55× | 22.02× |
 
-These are deployment ratios. SpecFerry uses four cards, C512, FP16 KV
-and a W4 head. Session uses two cards and the configuration above. Neither
-the TTFT step between 385 and 386 nor the Decode gap establishes the
-internal scheduling policy or kernel speed. Even excluding the first
-SpecFerry Decode step at 384, the remaining 1.44 tok/s leaves a large
-steady-state gap. Removing that one transition alone cannot close it.
+这些是部署方案间的比值。SpecFerry 用四卡、C512、FP16 KV 与 W4 头。
+Session 是上述双卡配置。从 385 到 386 的 TTFT 跳变及 Decode 差距都不能说明
+内部调度策略或内核速度。即使排除 384 时 SpecFerry 的首步 Decode，随后也只有
+1.44 tok/s，仅消除一次切换不足以弥合稳定阶段的差距。
 
-The fpga02 build at `~/models/SpecFerry/work/resident-1435/session`
-contains the isolated environment instructions and converter entry points
-in `README.md`. ONNX export took 1445.6 s, then the two parallel builds
-took 1485.8 and 1330.6 s.
+fpga02 的 `~/models/SpecFerry/work/resident-1435/session/README.md`
+保留隔离环境和转换入口说明。ONNX 导出 1445.6 s，随后两段并行编译 1485.8、1330.6 s。
 
 在 `c1024-first` 下用 CLI 打包两段 W4 模型。
 
@@ -963,311 +801,272 @@ specferry manage artifacts pack-gemma --embedding onnx/gemma-4-12b-it.embed.bin 
     --capacity 1024 --output NEW
 ```
 
-Verify `SHA256SUMS` at destination, record sizes and mtimes of the
-manifest, embedding and both stage directories in `.deployment` and
-compare metadata before launch. Under supervision run
-`specferry_rk1828_gemma_session --local-12b FIRST SECOND NEW PROMPTS 16`.
-The original logs under `resident-1435/results/session-{test,report}`
-show an unused zero for `session_reported`. Each stage invocation covers
-at most one prediction. Count the 16 tail callbacks per request and
-actual IDs. The CLI now omits that unavailable aggregate for segmented
-runs. See `resident-1435/evidence/session{0,1}.json` for the admission plans.
 
-**Resume.** The board root is
-`.cache/rk1828/portfolio-IXnbnS6P/gemma12-context-1812`. The persistent
-fpga02 root is `~/models/SpecFerry`. The 2026-12-17 reboot cleared the old
-temporary workspace. Keep downloads, their progress and weights in home.
-The board stages the vendor files under `sources/fire12`. The host stages
-Google revision `43c9d014b231474fa7212dbb48a762566c2b255d` under
-`sources/g12` and the 14B repository's `final/` at
-`9ff556ddfd69f24c4bb743e8477c76e687bbd6bf` under `sources/g14`.
-The Google weights on ModelScope match the pinned SHA-256. The pinned 14B
-derivative uses HF Mirror. Check `g12.background.log`, `g14.background.log`
-and the corresponding `g12.complete` or `g14.complete` marker before use.
-The downloaders publish the weights only after a digest match. They never start
-compilation or inference. If interrupted, run `bash control/start g12` or
-`bash control/start g14` from the persistent root. Each job locks its own
-download and reuses completed ranges. Start a fresh supervised plan for board work.
+在目标端按文件清单核对来源、版本、大小和格式，记录清单、嵌入及两段目录各文件的
+长度和修改时间到 `.deployment`，启动前再比对元数据。监护下的运行器参数为
+`specferry_rk1828_gemma_session --local-12b FIRST SECOND NEW PROMPTS 16`。
+`resident-1435/results/session-{test,report}` 原日志里的 `session_reported` 为未使用的 0。
+每次调用一段最多预测一次。每请求按尾段 16 次回调和实际 ID 计。
+CLI 在分段运行中省略该不可用的汇总量。准入计划见 `resident-1435/evidence/session{0,1}.json`。
 
-### Native Session deployment
+**复现位置。** 板端记录根目录为 `.cache/rk1828/portfolio-IXnbnS6P/gemma12-context-1812`。
+fpga02 持久目录为 `~/models/SpecFerry`。2026-12-17 的重启清除了原临时目录，
+应把下载文件、进度与权重放在主目录。板端厂商文件在 `sources/fire12`。
+主机 `sources/g12` 为 Google 修订 `43c9d014b231474fa7212dbb48a762566c2b255d`，
+来自 ModelScope。`sources/g14` 为 HF Mirror 上修订
+`9ff556ddfd69f24c4bb743e8477c76e687bbd6bf` 的 14B 仓库 `final/`。
+历史下载任务分别加锁并复用已完成区间，独立发布权重，不启动编译或推理。
+使用前查 `g12.background.log`、`g14.background.log` 及对应
+`g12.complete` 或 `g14.complete`。历史下载器已停用。
+当前清单检查不证明内容逐字节相同。新的板端任务须另行制定监护计划。
 
-Build `specferry_rk1828_gemma_session` or
-`specferry_rk1828_qwen_segmented_session`. Use the
-[package tool](../../../tools/deploy/pack/rk1828_session.sh) with
-`gemma4-e4b` or `qwen35-9b`, the flat source directory and a new staging
-directory. Retain the original files. The tool checks the pinned files,
-splits each weight stream into ordered 512 MiB parts and stages the
-external tables. Before a supervised launch, compare the staged file
-metadata with `.deployment` and budget both memory pools. The SDK uploads
-8 MiB at a time. Use the exact port name even with a single output.
-The RKCP 1.2.0 host constructor reads the name unconditionally despite
-the nullable header comment. The original null-name build crashed at
-startup and remains stopped. The corrected path passed an independent
-host check and a fresh supervised run.
+<a id="native-session-deployment"></a>
 
-Greedy text only, native chat templates with thinking disabled. The
-arithmetic smoke asks for 6 times 7. The dinner prompt asks for a short
-invitation for tomorrow at 7 pm, a greeting and a reason to visit, up to
-40 English words. Each speed case uses one warm-up and three independent
-warm repeats with reset. Medians include the observed EOS and exclude
-setup and reset. Tokenization and text rendering are outside the timer.
+### 原生 Session 部署
 
-| Native package | Cards | In/out | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | Setup (s) | Reset (ms) |
+运行器为 `specferry_rk1828_gemma_session` 或 `specferry_rk1828_qwen_segmented_session`。
+历史对照用 Firefly Gemma4-E4B 或 RKNNAI Qwen3.5-9B。
+打包厂商原件时，`--tables` 指向平铺的源目录，`--output` 指向源目录外的新目录。
+本地导出的 C2048 M128 包沿用 `--tables`、`--model` 和可选的 `--tail`，省略 `--vendor`。
+
+```sh
+specferry manage artifacts pack-session --vendor firefly-e4b --tables SOURCE --output NEW
+specferry manage artifacts --verify NEW
+```
+
+| 厂商包参数 | 容量 | 模型和权重 | 额外输入 |
+| --- | ---: | --- | --- |
+| `firefly-e4b` | 16384 | `llm_gemma-4-e4b-it-16384`，6 个分片 | 文本嵌入、逐层嵌入、4 张旋转位置表 |
+| `firefly-12b` | 40960 | 首段模型为 `gemma-4-12b-it-40960_seg0.rknn`，权重用 `gemma-4-12b-it_seg0.weight`，两段各 7 个分片 | 文本嵌入、每段各 4 张旋转位置表。因[余量不足](#resident-gemma4-12b-generation)，仍禁止上板 |
+| `rknnai-9b` | 57344 | `Qwen3.5-9B-llm_seg0` 和 `Qwen3.5-9B-llm_seg1`，各 5 个分片 | `Qwen3.5-9B-llm.embed.bin` |
+
+打包时保留原件，检查普通文件、模型头、权重和嵌入长度。
+Gemma 还按 safetensors 中的名称、形状和 FP16 类型提取旋转表。
+每个权重流顺序拆成 512 MiB 分片，最后一片允许不足。
+`vendor.json` 记录配置对应的预期来源、修订及实际文件长度。
+`payload.tsv` 供核对包内文件集合和大小，两份记录都不能证明文件内容逐字节相同。
+打包成功不解除上板限制。
+监护启动前，要将暂存文件元数据与 `.deployment` 比对，并分别核算两个内存池。
+SDK 每次上传 8 MiB。即使只有一个输出，也要传准确端口名。
+RKCP 1.2.0 主机构造函数无条件读取名称，与头文件允许空值的注释不符。
+传空指针的旧构建在启动时崩溃，维持停用。更正后通过独立主机检查和新的受监护测试。
+
+仅贪心文本，使用原生聊天模板，关闭思考。算术测试为 6 乘 7。
+晚餐邀请要求明晚 7 点、问候和来访理由，不超过 40 个英文词。
+每个速度测试预热 1 次，重置后独立热测 3 次取中位数。计入实际 EOS，
+不含准备、重置、分词和文本显示。
+
+| 原生包 | 卡数 | 输入/输出 | TTFT s | 总历时 s | 输出 tok/s | Decode tok/s | 准备 s | 重置 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Firefly E4B W4A16 | 1 | 48/57 | 0.17328 | 1.29067 | 44.16 | 50.15 | 16.23 + 0.067 host | 0.47 |
-| RKNNAI 9B W4A16, INT4 KV | 2 | 51/39 | 0.26385 | 1.63188 | 23.90 | 27.78 | 28.76 | 0.90 |
+| Firefly E4B W4A16 | 1 | 48/57 | 0.17328 | 1.29067 | 44.16 | 50.15 | 16.23 + 主机 0.067 | 0.47 |
+| RKNNAI 9B W4A16，INT4 KV | 2 | 51/39 | 0.26385 | 1.63188 | 23.90 | 27.78 | 28.76 | 0.90 |
 
-E4B used the second card, eight cores. All four invitations matched by
-ID, with warm TTFT 172.97–174.12 ms and Decode 50.03–50.31 tok/s.
-The invitation gave the correct time but used placeholders for the name
-and food within the length limit. Arithmetic before and after
-the series returned 42 and EOS (23/3). Per-layer embedding reads and
-rotary inputs are included. The largest compiled memory plan is 3478 MiB,
-excluding extra I/O and reserves. Clean delayed release restored 5083.70 MB
-free per card. Opaque Session state was not compared internally.
+E4B 使用第二张卡的 8 核。4 次邀请的 ID 一致，热态 TTFT 172.97–174.12 ms，
+Decode 50.03–50.31 tok/s。邀请给对了时间，名字和菜品用了占位符，满足长度要求。
+测试前后的算术都回答 42 并返回 EOS（23/3）。计时包含逐层嵌入读取和旋转输入。
+最大编译内存计划 3478 MiB，不含额外 IO 与预留。延迟释放后每卡空闲恢复为
+5083.70 MB。未对比 Session 内部不透明状态。
 
-Qwen3.5-9B used the first two cards, eight cores each. The front
-Session processes token IDs without sampling and the second consumes
-its FP16 rows as embeddings. Both retain history until reset. Timing
-includes the host copy, both calls per step and final synchronization.
-The compiled plans are 3395 and 3472 MiB. All four invitations matched by
-ID and included the requested time and a reason to visit, within 40 words.
-Warm TTFT was 263.50–266.90 ms and Decode 27.77–27.84 tok/s. Arithmetic
-returned 42 and EOS (26/3) before and after the invitation sequence.
-Both stages logged plain-text rotary position fallback on each call.
-Timing includes these SDK warnings. Do not extend this result to images.
-These two native results do not measure a SpecFerry speedup.
+Qwen3.5-9B 使用前两张卡，每卡 8 核。前段处理 token ID，不采样。
+后段将前段的 FP16 行作为嵌入。两段都保留历史直到重置。
+计时含主机复制、每步两段调用和最后同步。编译计划为 3395、3472 MiB。
+4 次邀请的 ID 一致，40 词内包含指定时间和来访理由。热态 TTFT 263.50–266.90 ms，
+Decode 27.77–27.84 tok/s。前后算术均回答 42 和 EOS（26/3）。
+两段每次调用都报告回退到纯文本旋转位置，计时包含这些 SDK 警告。
+结果不能推广到图像。两项原生结果都未测量 SpecFerry 自身的加速。
 
-### Why single-row Prefill falls behind
+<a id="why-single-row-prefill-falls-behind"></a>
 
-**2026-12-17, RKNN3 1.2.0, W4A16.** Keep the generation baselines above.
-These short diagnostics vary prompt length, submission size or transfer
-count independently. They do not change a deployment default.
+### 单行 Prefill 较慢的原因
 
-**Native Session.** One warm-up, three passes with reversed and rotated
-order, clearing history between requests. The original arithmetic and
-invitation IDs bracket synthetic lengths obtained by extending the user
-message with repeated tokens. Four outputs per request or three at arithmetic
-EOS. All three passes agreed on output IDs per length. Median TTFT in ms:
+**2026-12-17，RKNN3 1.2.0，W4A16。** 保留上文的生成基线。
+以下短诊断分别改变提示长度、提交大小或传输次数，不调整默认部署。
 
-| Native package | Short | Invitation | 127 | 128 | 129 | 130 | 256 | 257 | 258 |
+**原生 Session。** 预热一次，倒序或轮换顺序测三轮，请求间清空历史。
+在原算术和邀请 ID 的对照间插入合成长度，用重复 token 延长用户消息。
+每请求输出 4 个 token，算术在第 3 个 EOS 停止。各长度三轮 ID 一致。
+下表为 TTFT 中位数，单位 ms，括号内为实际输入长度。
+
+| 原生包 | 短题 | 邀请 | 127 | 128 | 129 | 130 | 256 | 257 | 258 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| E4B, 1 card, C16384 | 171.7 (23) | 173.5 (48) | 179.0 | 179.6 | 199.9 | 351.2 | 360.3 | 378.4 | 529.4 |
-| 9B, 2 cards, C57344 | 260.9 (26) | 263.7 (51) | 273.3 | 274.3 | 309.8 | 523.1 | 539.3 | 574.5 | 789.9 |
+| E4B，单卡， C16384 | 171.7 (23) | 173.5 (48) | 179.0 | 179.6 | 199.9 | 351.2 | 360.3 | 378.4 | 529.4 |
+| 9B，双卡， C57344 | 260.9 (26) | 263.7 (51) | 273.3 | 274.3 | 309.8 | 523.1 | 539.3 | 574.5 | 789.9 |
 
-Both packages describe 128-row and single-row buckets. One extra token
-after 128 or 256 costs about one Decode step. Two cost almost a full block.
-The 9B host explicitly segments at 128. E4B receives the entire prompt in
-one Session call. These measurements cannot identify the internal kernels.
+两包均声明 128 行和单行两种规格。超过 128 或 256 后，多一行约需一步 Decode，
+多两行接近多一整块。9B 主机明确按 128 分段。E4B 一次 Session 调用接收完整输入。
+这些测量无法确定内部内核。
 
-**Changing only the submission size.** With the same resident two-stage
-Qwen3.5-9B Session, send the same 51 real invitation IDs in smaller groups.
-The last group may be shorter. Keep the original 128-row descriptor, sampling
-only after all rows. Clear both stages between requests. One warm-up, three
-passes, same six-token limit. Width here is a host submission cap and does
-not denote a separately compiled graph.
+**只改提交大小。** 保持同一常驻两段 Qwen3.5-9B Session 和 51 个邀请 ID，
+缩小每次提交的组大小，末组允许不足。沿用原 128 行描述符，所有行处理完才采样。
+每请求清空两段。预热 1 次、测 3 轮，输出上限均为 6。此处宽度仅指主机提交上限，
+未单独编译图。
 
-| Rows per submission | Calls per stage | TTFT ms | Wall ms | Output tok/s | Decode tok/s | First difference vs one submission |
+| 每次提交行数 | 每段调用数 | TTFT ms | 总历时 ms | 输出 tok/s | Decode tok/s | 相对整批的首个不同输出 |
 | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | 1 | 51 | 1790.6 | 1965 | 3.05 | 28.55 | 4 |
 | 4 | 13 | 3249.7 | 3426 | 1.75 | 28.35 | 4 |
 | 8 | 7 | 1758.5 | 1935 | 3.10 | 28.26 | 4 |
-| 16 | 4 | 1010.3 | 1186 | 5.06 | 28.42 | None through 6 |
-| 32 | 2 | 514.9 | 694 | 8.65 | 27.95 | None through 6 |
-| 51 | 1 | 263.1 | 440 | 13.64 | 28.29 | Control |
+| 16 | 4 | 1010.3 | 1186 | 5.06 | 28.42 | 前 6 个一致 |
+| 32 | 2 | 514.9 | 694 | 8.65 | 27.95 | 前 6 个一致 |
+| 51 | 1 | 263.1 | 440 | 13.64 | 28.29 | 对照 |
 
-Setup 31.02 s and median reset 0.80 ms are separate. For groups of 4
-through 51 the price per pair of Session calls stays around 250–263 ms.
-Splitting into fours loses to a single row at a time. With a complete
-128-row prefix, a two-row tail took 523.1 ms total TTFT in a single tail
-call versus 343.9 ms when submitted one row at a time. Six extra rows still
-favored single rows (487.2 vs 527.7 ms). At seven the ranges overlapped
-and token four changed. At eight the block won (523.1 vs 553.5 ms).
-Each submission mode repeated its own six IDs. This crossing applies to
-this package and synthetic prefix family only.
+另计准备 31.02 s，重置中位数 0.80 ms。每组 4–51 行时，每对 Session 调用耗时约
+250–263 ms。拆成 4 行比单行还慢。128 行完整前缀后再加两行，尾部合交 TTFT 为
+523.1 ms，逐行提交为 343.9 ms。加 6 行仍以逐行较快（487.2 对 527.7 ms）。
+加 7 行时范围重叠，第 4 个 token 改变。加 8 行时整块更快（523.1 对 553.5 ms）。
+各提交方式都能复现自身的 6 个 ID。此交点仅适用于该包与这组合成前缀。
 
-**Confirmation to EOS.** Same invitation, greedy, one warm-up, three
-requests per arm with reversed and rotated order. Both Session stages
-were reset each time. Setup 30.93 s, median resets 0.89–1.09 ms. The
-SpecFerry reference is the earlier three-run PipelineDelta measurement.
+**验证到 EOS。** 同一邀请，贪心，预热 1 次，每组测 3 个请求，倒序和轮换顺序。
+每次重置两段。准备 30.93 s，重置中位数 0.89–1.09 ms。
+SpecFerry 参考沿用此前 3 次 PipelineDelta。
 
-| Path and submitted rows | In/out | TTFT ms (range) | Wall ms | Output tok/s | Decode tok/s |
+| 路径和提交行数 | 输入/输出 | TTFT ms（范围） | 总历时 ms | 输出 tok/s | Decode tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Session, 51 | 51/39 | 264.4 (263.6–264.5) | 1623 | 24.03 | 27.96 |
-| Session, 50 + 1 | 51/39 | 299.3 (299.0–299.7) | 1664 | 23.44 | 27.86 |
-| Session, 48 + 3 | 51/39 | 513.5 (513.3–514.1) | 1879 | 20.76 | 27.84 |
-| Session, 51 single rows | 51/34 | 1810.9 (1807.7–1812.6) | 2995 | 11.35 | 27.81 |
-| SpecFerry, four overlapped stages | 51/36 | 3564 (3499–3671) | 12903 | 2.79 | 3.79 |
+| Session，51 | 51/39 | 264.4 (263.6–264.5) | 1623 | 24.03 | 27.96 |
+| Session，50 + 1 | 51/39 | 299.3 (299.0–299.7) | 1664 | 23.44 | 27.86 |
+| Session，48 + 3 | 51/39 | 513.5 (513.3–514.1) | 1879 | 20.76 | 27.84 |
+| Session，51 个单行 | 51/34 | 1810.9 (1807.7–1812.6) | 2995 | 11.35 | 27.81 |
+| SpecFerry，四段重叠 | 51/36 | 3564 (3499–3671) | 12903 | 2.79 | 3.79 |
 
-With unchanged Session package and devices, submitting the prompt together
-reduced TTFT by 6.85×. Against single-row Session the pipelined SpecFerry
-TTFT ratio is 1.97×. These multiply to the 13.48× deployment ratio. The
-second comparison still mixes core count, overlap, KV format and runtimes.
-No individual kernel speedup follows from it.
+固定 Session 包和设备，整批相对逐行的 TTFT 比为 6.85×。
+流水 SpecFerry 相对单行 Session 的 TTFT 比为 1.97×。相乘为部署比值 13.48×。
+后者仍混合核数、并行重叠、KV 格式与运行时差异，无法分解为某个内核的加速。
 
-The first three Session schedules produced the same 39 IDs. Single-row
-submission differed at output four from those schedules and at output 18
-from SpecFerry. All three trials per schedule repeated through EOS. The
-single-row Session suggested homemade pasta. Both other answers suggested
-lasagna. All gave the requested time. This establishes sensitivity to
-submission size without changing the checkpoint. The private state and
-the arithmetic responsible for divergence remain unknown.
+前三种 Session 调度给出相同 39 个 ID。单行相对它们在第 4 个输出分歧，
+相对 SpecFerry 在第 18 个输出分歧。每种调度都能 3 次复现到 EOS。
+单行 Session 建议自制意面，另两个回答都建议千层面，时间均正确。
+同一检查点会受提交大小影响。内部状态与导致分歧的具体运算仍未知。
 
-**SpecFerry.** Reuse the C128 deployments above, four cards, ranged KV,
-E4B serial and 9B PipelineDelta. Time the invitation through six outputs
-with collection off/on/on/off. All output IDs matched the respective
-SpecFerry baseline. Aggregate synchronous SDK calls on each host thread.
-Graph time includes completion. IO includes port copies and synchronization.
-The steady row excludes position zero and the vocabulary head.
+**SpecFerry。** 复用前述 C128 部署，四卡，区间 KV，E4B 串行，9B 用 PipelineDelta。
+邀请测到 6 个输出，记录按关、开、开、关切换。各自 ID 都与 SpecFerry 基线一致。
+按主机线程汇总同步 SDK 调用。图耗时含等待完成，IO 含端口复制和同步。
+稳定行不含位置 0 和词表头。
 
-| Model | Rows | TTFT off / on (s) | Graphs / port calls per row | Graph ms | Write ms | Read ms | CPU recurrence ms | Total ms |
+| 模型 | 行数 | 记录关/开 TTFT s | 每行图/端口调用数 | 图 ms | 写 ms | 读 ms | CPU 递推 ms | 合计 ms |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Gemma4-E4B | 48 | 13.711, 13.895 / 13.861, 13.803 | 43 / 387 | 132.1 | 88.9 | 52.5 | — | 276.2 |
 | Qwen3.5-9B | 51 | 3.686, 3.611 / 3.354, 3.502 | 56 / 192 | 121.4 | 43.2 | 49.6 | 28.4 | 244.6 |
 
-E4B spent 7.34 s in ports (3.28 s for KV) and 6.34 s in graph calls
-across the prompt, plus about 19 ms for the head. Initializing KV alone
-cost 584 ms on the first row. Later rows took almost the same time as
-Decode before selection (278 ms). Even eliminating all port costs leaves
-the graph calls alone at 36.5 times the native TTFT under this schedule.
+E4B 整个提示在端口耗时 7.34 s（其中 KV 3.28 s），调图 6.34 s，头约 19 ms。
+首行仅初始化 KV 就用 584 ms，后续行耗时接近选词前的 Decode（278 ms）。
+在该调度下，即使消除全部端口开销，仅图调用也是原生 TTFT 的 36.5 倍。
 
-On 9B these are **summed worker times**. The four stages spent 89–93% of
-the prompt span inside layer work, including waits. This does not measure
-NPU occupancy. The two traced requests ran 6% faster on average than the
-controls. Treat small differences as unresolved. Even with perfect balance
-across these four workers and no other costs, the measured 6.19 worker-seconds
-of graph calls require about 1.55 s at unchanged service times. The CPU
-recurrence includes conversion. The surrounding 24 projection and 24 output
-graphs alone cost 28.4 and 57.4 ms per steady row. The eight full attention
-graphs took 35.6 ms. Decode before selection cost 237 ms, plus a 22 ms head.
+9B 表格为**工作线程时间之和**。四段有 89–93% 的提示时段处于层内工作，
+包含等待，无法由此测出 NPU 占用率。两次带记录的请求平均比对照快 6%，
+小差异尚无定论。按实测调图总计 6.19 线程秒，若服务时间不变，即使四线程完美均分、
+无其他开销，也至少需约 1.55 s。CPU 递推包含转换。稳定行的前后 24 个投影图和
+24 个输出图分别耗时 28.4、57.4 ms，8 个完整注意力图用 35.6 ms。
+Decode 选词前 237 ms，头另需 22 ms。
 
-**Same payload, different call counts.** Replay E4B layer 0, position eight
-on card one, after eight actual invitation rows. Split a contiguous key
-write or hidden read into 1/2/4/8 ranges. Clear the tested key prefix before
-each timed restore. One warm round then twelve alternating rounds gave
-identical hidden and new KV on all 117 executions including warm-up.
+**相同载荷，不同调用次数。** 第一张卡上用真实邀请前 8 行建立历史，
+回放 E4B 第 0 层位置 8。连续键写入或隐藏读取拆成 1/2/4/8 个区间。
+每次计时恢复前清空被测键前缀。预热 1 轮，交替测 12 轮，含预热共执行 117 次，
+隐藏输出与新增 KV 均相同。
 
-| Median µs | 1 call | 2 | 4 | 8 |
+| 中位数 µs | 1 次调用 | 2 | 4 | 8 |
 | --- | ---: | ---: | ---: | ---: |
-| Write 8 KiB | 322 | 637 | 1208 | 2232 |
-| Write 64 KiB | 559 | 876 | 1406 | 2546 |
-| Read 5 KiB | 431 | 739 | 1479 | 2825 |
+| 写 8 KiB | 322 | 637 | 1208 | 2232 |
+| 写 64 KiB | 559 | 876 | 1406 | 2546 |
+| 读 5 KiB | 431 | 739 | 1479 | 2825 |
 
-One extra call cost roughly 0.28 ms per write and 0.34 ms per read
-from the endpoint slopes. Applied to 296 writes and 91 reads, that gives
-an estimated 115 ms of the observed 141 ms IO per row. This extrapolation
-does not isolate driver, PCIe or firmware time. Test multi-row computation
-and fewer graph ports together. Narrowing payloads alone leaves both call
-count and repeated graph execution unchanged.
+按端点斜率，每多一次写约 0.28 ms，每多一次读约 0.34 ms。
+按每行 296 次写与 91 次读外推，实测 141 ms IO 中约有 115 ms 来自调用开销。
+这无法拆分驱动、PCIe 或固件时间。应同时测试多行计算和减少图端口。
+只缩小载荷不会减少调用次数或重复调图。
 
-The [single-card length study](../performance/context-scaling.md#measurements)
-shows a related pattern on Qwen3.5-0.8B. From 64 to 384 inputs the
-packed path took 5.99× longer and Session took 2.92× longer. The
-[wide recurrent experiment](../performance/qwen35-performance.md#prefill)
-also shows why wider graphs need independent state validation.
+[单卡长度研究](../performance/context-scaling.md#measurements)
+在 Qwen3.5-0.8B 也观察到相似现象。从 64 增至 384 个输入，
+打包路径用时为原来 5.99 倍，Session 为 2.92 倍。
+[宽递推图实验](../performance/qwen35-performance.md#prefill)
+也说明宽图需要独立验证状态。
 
-Local evidence under `.cache/rk1828/portfolio-IXnbnS6P/`:
+本地证据在 `.cache/rk1828/portfolio-IXnbnS6P/`。
 
-- `prefill-attribution-1615` has native length sweeps and the probe source.
-  Preserve the loader failure. The accepted host uses the matching bridge.
-- `row-service-1618` has both accepted timing traces, input schedules and
-  experiment-only sources. All host events were retained in memory until
-  request completion. The separate transfer replay uses the untraced graph API.
-- `prefill-counterfactual-1623` has the fixed-payload replay and six-ID
-  Session controls. `session-rows-eos-1626` has the complete invitations.
-  Raw timings, IDs, decoded answers and delayed release checks stay local.
+- `prefill-attribution-1615` 保存原生长度扫描和探针源码。
+  保留加载器失败记录，验收用主机采用匹配的接口层。
+- `row-service-1618` 保存两份通过的计时记录、输入调度及实验源码。
+  所有主机事件先存于内存，待请求结束再写出。独立传输回放用不带记录的图 API。
+- `prefill-counterfactual-1623` 保存固定载荷回放和 6 个 ID 的 Session 对照。
+  `session-rows-eos-1626` 保存完整邀请。原始时间、ID、解码回答和延迟释放检查留在本地。
 
-## Dense text adapters
+<a id="dense-text-adapters"></a>
 
-The [layer exporter](../../../tools/deploy/export/rk1828/dense.py) and
-[input and output exporter](../../../tools/deploy/export/rk1828/dense_io.py)
-use static single-token graphs for both prompt and generation. The
-[Rust model](../../../framework/models/text/rk1828/model.rs) consumes
-preplaced graphs and a caller-supplied greedy policy. It reads BF16 embedding
-rows on demand. Keep graph placement and device access under the board controller.
+## 稠密文本适配器
 
-- **Qwen3.5-9B** has 32 layers. Three recurrent layers precede each full
-  attention layer. The Qwen4 host kernel can reuse its 16 key heads, 32 value
-  heads and four convolution taps. Qwen3.5 requires a SiLU output gate.
-  Keep Qwen4's sigmoid default. The projection and residual plus feed-forward
-  graphs surround the FP32 update.
-- **Gemma4-E4B** has 42 layers. Combine the token-specific per-layer
-  embedding with the normalized projection of the scaled text embedding.
-  The first 24 layers own KV. The remaining 18 read the current prefix
-  of layer 22 for local attention or layer 23 for global attention. These
-  reads must never advance the producer. The C128 tests do not exercise
-  eviction at the 512-token local window.
+[逐层导出器](../../../cli/deploy/rk1828/dense/export.rs)和
+[输入输出导出](../../../cli/deploy/rk1828/layers.rs)在单步方案中对提示和生成都使用静态单 token 图。
+[Rust 模型](../../../framework/models/text/rk1828/model.rs)使用预先放置的图和调用方给定的贪心策略，
+按需读取 BF16 嵌入行。图放置和设备访问由板端控制器管理。
 
-The [offline replay](../../../tools/reference/rk1828_dense.py) compares successive
-M1 calls with a causal, full-prefix Transformers call on the same layer
-selection. It checks convolution, recurrent state, KV and hidden outputs
-where applicable. The initial fixtures use public checkpoint byte ranges
-and the arithmetic prompt. They are diagnostic only. Before deployment,
-regenerate from verified complete weights. The initial W4A16 compilation
-uses group size 32, one core and C128. Numerical comparisons use the **FP32
-ONNX graphs before quantization** and the C++ recurrence.
+- **Qwen3.5-9B** 有 32 层。每 3 个递推层接 1 个完整注意力层。
+  可复用 Qwen4 主机内核的 16 个键头、32 个值头及 4 个卷积抽头。
+  Qwen3.5 需要 SiLU 输出门，Qwen4 仍默认 sigmoid。
+  FP32 更新前是投影图，之后是残差加前馈图。
+- **Gemma4-E4B** 有 42 层。按 token 的逐层嵌入与缩放文本嵌入经投影、归一化的结果合并。
+  前 24 层各自生成 KV。其余 18 层做局部注意力时读第 22 层当前前缀，
+  做全局注意力时读第 23 层。读取不得推进生成层位置。C128 未验证 512 个 token 的局部窗口淘汰。
 
-| Selected layers, zero-based | Input rows | Last selected layer hidden relative L2 error |
+[离线回放](../../../cli/deploy/rk1828/dense/replay.rs)用相同的层集合，
+比较连续 M1 调用与 Transformers 的因果全前缀调用，按适用范围核对卷积、递推状态、
+KV 和隐藏输出。初始夹具取公开检查点字节区间和算术题，仅供诊断。
+部署前须从完整且已核对的权重重新生成。初次 W4A16 编译使用 32 个元素一组、单核和 C128。
+下表原始数值比较使用**量化前的 FP32 ONNX 图**和当时的 C++ 递推实现。
+
+| 所选层（从 0 编号） | 输入行数 | 最后所选层隐藏状态相对 L2 误差 |
 | --- | ---: | ---: |
 | Qwen3.5-9B 0–3 | 26 | 4.27e-7 |
 | Gemma4-E4B 0, 5, 22, 23, 24, 29 | 23 | 3.10e-6 |
 
-Each model compiled eleven graphs. Qwen uses six recurrent pre/post graphs,
-one attention graph and four vocabulary slices. Gemma uses six attention
-graphs, one per-layer input graph and four vocabulary slices.
-The Gemma subset skips layers and checks the two producer/consumer pairs.
-Both vocabulary projections split into four consecutive ranges, each with
-the checkpoint's final normalization and Gemma's logit soft cap where
-applicable. One fixed synthetic input per model reproduced the unsplit
-greedy ID across all 248320 Qwen and 262144 Gemma logits. These checks
-do not establish W4 output quality, complete generation or device timing.
+每模型编译 11 个图。Qwen 含 6 个递推前后处理图、1 个注意力图和 4 个词表分片。
+Gemma 含 6 个注意力图、1 个逐层输入图和 4 个词表分片。所选 Gemma 层不连续，
+覆盖两对 KV 生成与读取关系。两模型的词表投影都分为 4 个连续区间，
+各含原检查点的最终归一化，Gemma 另有输出分数软上限。
+每模型一组固定合成输入，遍历 Qwen 的 248320 和 Gemma 的 262144 个分数后，
+贪心 ID 与未切分投影相同。这些检查无法证明 W4 输出质量、完整生成或设备速度。
 
-## Shared optimization design
+<a id="shared-optimization-design"></a>
 
-Keep one implementation of each mechanism where two adapters have the
-same contract. Avoid copying a runner when a new package changes only
-capacity, precision or placement. The [text profile](../../../framework/models/text/rk1828/profile.rs)
-validates the model, capacity, precision and supported schedules for the
-Gemma and Qwen3.5-9B runners. The [prompt planner](../../../framework/inference/prefill.rs)
-tracks the first real M1 position so history is refreshed once even if
-the switch occurs before Decode. The [placement helpers](../../../tools/deploy/export/rk1828/common/placement.py)
-charge compiler-reported memory to the actual card and core.
+## 共用优化设计
 
-| Shared mechanism | Adapter supplies | Regression check |
+适配器约定相同时，共用同一实现。部署包只改变容量、精度或放置时复用运行器。
+[文本配置](../../../framework/inference/text/rk1828.rs)为 Gemma 和 Qwen3.5-9B
+运行器核对模型、容量、精度和可用调度。
+[提示调度](../../../framework/inference/prefill.rs)跟踪第一个真实 M1 位置，
+即使在 Decode 前切换也只刷新一次历史。
+[放置工具](../../../cli/deploy/graphs.rs)按实际卡和核心计入编译器报告的内存。
+
+| 共用机制 | 适配器提供 | 回归测试 |
 | --- | --- | --- |
-| [Export helpers](../../../tools/deploy/export/rk1828/common) and graph budgeting | Decoder/head precision, quantization group, tensor shapes, valid widths and core constraints | Compare actual compiler plans and declared layouts before loading |
-| [Runtime](../../../framework/devices/rk1828/runtime) and [graph bindings](../../../framework/devices/rk1828/graph.rs) | Named ports, KV owner and reader map, position rules, recurrent state and gate | Initialize once per graph switch, update only valid positions, test reset |
-| [Row execution](../../../framework/models/text/rk1828/model/gemma.rs) and scheduling | Admissible row counts, causal mask, padding rules, stage dependencies | Compare padded and short tails, live state, first Decode and request wall time |
-| Generation, scoring and reporting | Embedding, PLE, routing, output transforms, native template and stop IDs | Greedy IDs on fixed history, free answers, EOS or cap, memory and both rates |
+| [导出工具](../../../cli/deploy/rk1828/export.rs)与图预算 | 解码层和输出头精度、量化组、张量形状、有效宽度、核限制 | 加载前比较实际编译计划与声明布局 |
+| [运行时](../../../framework/devices/rk1828/runtime)和[图绑定](../../../framework/devices/rk1828/graph.rs) | 端口名、KV 生成层和读取层映射、位置规则、递推状态与门 | 每次切图初始化一次，只更新有效位置，测试重置 |
+| [按行执行](../../../framework/models/text/rk1828/model/gemma.rs)与调度 | 允许行数、因果掩码、填充规则、段间依赖 | 对比填充尾部和短尾、有效状态、首步 Decode 和请求总历时 |
+| 生成、评分和报告 | 嵌入、逐层输入嵌入（PLE）、路由、输出变换、原生模板和停止 ID | 固定历史的贪心 ID、自由回答、EOS 或上限、内存与两种速率 |
 
-For example, the runtime can track which graph has current history.
-E4B readers consume the producer's current row without advancing it.
-12B layers append their own row. DeltaNet additionally commits convolution
-and recurrent state only for valid rows. A shared scheduler cannot infer
-these three contracts from tensor sizes.
+运行时可跟踪哪个图保有最新历史。E4B 读取层用生成层的当前行且不推进它，
+12B 每层追加自己的行，DeltaNet 只对有效行提交卷积和递推状态。
+共用调度器无法从张量大小推断这些规则。
 
-For each deployment record model revision, precision pair, capacity, graph
-widths and layers, port layout, KV policy, placement, scheduling and runner
-revision. Report requested and active options and a reason for every
-unsupported combination. Distinguish implementation, compilation, replay,
-full generation, quality checks and an independently measured speedup.
-Keep one simple reference per precision. Change one feature at a time on
-matching IDs, then test combinations that change residency or handoff.
-Keep numerical holds and original failure evidence.
+每次部署记录模型修订、精度组合、容量、图宽和层号、端口布局、KV 策略、
+放置与调度及运行器修订。列出请求值、生效值和不支持的原因。
+区分实现、编译、回放、完整生成、质量检查以及独立实测的加速。
+每种精度留一条简单参考路径。在相同 ID 上逐项改变功能，
+再测会改变常驻或交接的组合。保留数值问题导致的停用状态与原始失败证据。
 
-## Precision decisions
+<a id="precision-decisions"></a>
 
-### Short-answer controls
+## 精度选择
 
-December 20 BF16 CPU references for the [precision screen](../../../tests/fixtures/rk1828/precision-screen.json).
-Each model used its text tokenizer, one user turn, greedy override, native
-termination and a 16-token limit. Count an exact answer only at EOS after
-trimming outer whitespace. For Gemma, discard the empty channel prefix
-only when the first four IDs are exactly `100 45518 107 101`. Decoding
-with special tokens hidden otherwise leaves the word `thought` in front
-of correct answers. Retain the prefix in token comparisons.
+<a id="short-answer-controls"></a>
 
-| BF16 model | Exact / 20 | Exact on held-out subset / 5 | Hit cap |
+### 短回答对照
+
+12 月 20 日的 BF16 CPU 参考使用[精度测试集](../../../tests/fixtures/rk1828/precision-screen.json)。
+每模型使用自己的文本分词器、单轮用户输入、显式贪心、原生停止条件和 16 个 token 上限。
+只有以 EOS 结束且去掉首尾空白后完全匹配才算正确。Gemma 仅在前 4 个 ID 恰为
+`100 45518 107 101` 时去掉空通道前缀。否则仅隐藏特殊 token 解码，会在正确回答前
+留下 `thought`。ID 比较始终保留该前缀。
+
+| BF16 模型 | 完全正确/20 | 留出集正确/5 | 达上限 |
 |---|---:|---:|---:|
 | Qwen3.5-0.8B | 12 | 3 | 1 |
 | Qwen3.5-9B | 19 | 4 | 0 |
@@ -1276,34 +1075,28 @@ of correct answers. Retain the prefix in token comparisons.
 | Gemma4-12B | 20 | 5 | 0 |
 | Gemma4-14B-A4B | 5 | 1 | 7 |
 
-Format and length matter. For example, Qwen4 added a space to a
-comma-separated pair, started a long explanation on the noon-temperature
-task and returned 31 instead of 37 on the ticket task. Distinguish these
-three failures when reviewing W6 and W8. The fixture tests terse instruction
-following. It cannot rank general capability or establish quantization loss
-by itself. Raw IDs, outputs and stop reasons are under
-`.cache/rk1828/baseline-1220-1012/evidence/ref`. Qwen4 used the original
-tokenizer on fpga02. The other references ran on fpga03.
+格式和长度影响得分。例如 Qwen4 在逗号分隔的数对中多加空格，
+在正午温度题开始长篇解释，在票数题把 37 答成 31。审核 W6、W8 时区分这三类错误。
+该夹具测试简短指令遵循能力，不能单独用于一般能力排名或认定量化损失。
+原始 ID、输出和停止原因在 `.cache/rk1828/baseline-1220-1012/evidence/ref`。
+Qwen4 在 fpga02 用原始分词器，其余参考在 fpga03 运行。
 
-**Qwen3.5-0.8B C2048, two-core packed decoder, host handoff.** W6 and
-W8 each matched 12/20 targets including 3/5 held-out tasks, with one
-truncation each. They matched BF16 token for token on 18 and 20 tasks,
-respectively. The eight strict failures were shared. Inspecting their
-answers changes the interpretation. W8 and BF16 returned `3, 8, 12`
-instead of `3,8,12`, while W6 returned `1, 3, 8` and lost the value 12.
-On the ticket task W6 gave 35 and W8 and BF16 gave 11. Both missed 37.
-Retain W8 as a control. Exact BF16 agreement is insufficient for correctness.
-See `evidence/ref/summary` and the [long generation screens](../performance/context-scaling.md#packed-decoder-qualification-and-capacity).
+**Qwen3.5-0.8B C2048，双核打包解码层，主机交接。** W6、W8 都命中 12/20，
+含留出集 3/5，各截断一次，与 BF16 逐个 token 相同的题数为 18 和 20。
+严格判错的 8 题相同，但错误不同。W8 和 BF16 把 `3,8,12` 写成 `3, 8, 12`，
+W6 返回 `1, 3, 8` 丢失了 12。票数题 W6 答 35，W8 和 BF16 答 11，均未答出 37。
+保留 W8 对照，与 BF16 完全一致并不足以证明正确。
+见 `evidence/ref/summary` 和[长生成检查](../performance/context-scaling.md#packed-decoder-qualification-and-capacity)。
 
-### Decoder quality screen
+<a id="decoder-quality-screen"></a>
 
-December 21 review of 360 board answers. Each cell lists W4 / W6 / W8.
-Strict matches require the requested text and EOS. BF16 agreement compares
-all generated IDs, including template tokens. The last column counts
-answers that reached the cap. Use the same [scoring rules](#short-answer-controls)
-as the CPU references.
+### 解码质量检查
 
-| Model | C | Exact / 20 | Held-out exact / 5 | BF16 IDs / 20 | Hit cap / 20 |
+12 月 21 日复核 360 个板端回答。各单元按 W4/W6/W8 顺序。
+沿用 CPU 参考的[评分规则](#short-answer-controls)，严格命中需指定文本和 EOS。
+BF16 一致性比较含模板 token 的全部生成 ID。末列统计触及长度上限的回答。
+
+| 模型 | C | 完全正确/20 | 留出集正确/5 | BF16 ID 一致/20 | 达上限/20 |
 |---|---:|---|---|---|---|
 | Qwen3.5-0.8B | 2048 | 9 / 12 / 12 | 3 / 3 / 3 | 11 / 18 / 20 | 3 / 1 / 1 |
 | Qwen3.5-9B | 2048 | 19 / 19 / 19 | 4 / 4 / 4 | 19 / 20 / 20 | 0 / 0 / 0 |
@@ -1312,106 +1105,83 @@ as the CPU references.
 | Gemma4-12B | 512 | 20 / 20 / 20 | 5 / 5 / 5 | 20 / 20 / 20 | 0 / 0 / 0 |
 | Gemma4-14B-A4B | 512 | 2 / 5 / 5 | 0 / 2 / 1 | 1 / 3 / 4 | 11 / 8 / 6 |
 
-W6 and W8 returned identical text on the 9B dense model, E4B and 12B.
-They differed on 2/20 prompts for 0.8B, 8/20 for Qwen4 and 14/20 for
-14B. Keep W8 controls. Qwen4 W6 scored higher overall, yet continued
-after UNKNOWN on the owner question where W8 stopped correctly.
-14B W6 wrapped LAB-4B in JSON while W8 returned the required bare text.
-At 0.8B W4 the room answer contained A312 with extra prose and markup.
-The 14B BF16 reference itself passed only 5/20. Separate shared failures,
-formatting and truncation from precision-specific errors.
+9B 稠密模型、E4B 和 12B 的 W6、W8 文本完全相同，0.8B、Qwen4 和 14B 分别有
+2/20、8/20、14/20 题不同。保留 W8 对照。Qwen4 W6 总分更高，但在所有者题回答
+UNKNOWN 后继续输出，W8 及时停止。14B W6 把 LAB-4B 放进 JSON，W8 按要求只返回文本。
+0.8B W4 的房间答案含 A312，附带额外说明和标记。
+14B 的 BF16 参考自身也只通过 5/20。应区分共有错误、格式、截断及特定精度的错误。
 
-Evidence under `.cache/rk1828/` includes 300 decoded replies from
-`feature-1414/dispatch/evidence/replies.jsonl`, 20 W4 0.8B rows from its
-`answers.tsv` and 40 W6/W8 0.8B outputs from
-`baseline-1220-1012/evidence/ref/q08-w{6,8}.jsonl`. The original tokenizer
-decoded the missing W4 text on fpga03. The offline join by arm and fixture
-is in `release-review-BGvIiw/quality.jsonl`. No quality prompt was rerun.
+`.cache/rk1828/` 中的 `feature-1414/dispatch/evidence/replies.jsonl` 有 300 条已解码回复，
+相应 `answers.tsv` 有 20 条 W4 0.8B 记录。
+`baseline-1220-1012/evidence/ref/q08-w{6,8}.jsonl` 有 40 条 W6/W8 0.8B 输出。
+缺失的 W4 文本在 fpga03 用原始分词器补解码。离线按方案和夹具合并的结果见
+`release-review-BGvIiw/quality.jsonl`。没有重跑质量测试题。
 
-### Promotion criteria
+<a id="promotion-criteria"></a>
 
-- First measure complete M1 generation for W4 and W6 where supported.
-  Measure W8 on the same path as an upper-precision control. A W6 head
-  on a W4 decoder does not fill the W6 cell. Record conversion, placement
-  and correctness failures separately. Recompute graph budgets for each
-  precision before adding a second bank.
-- For quality, compare the same prompts, greedy policy, stopping rules and
-  BF16 reference. Score required facts, arithmetic, format, unsupported
-  additions, loops and truncation. Also retain exact token agreement.
-  Equal quality can include paraphrases. Two incorrect answers do not
-  support promotion.
-- Proposed screening rule per model: use 20 distinct tasks with varied
-  lengths and at least one held-out prompt per task type. Report wins,
-  ties, losses and shared failures against W8. Prefer W6 for regular
-  testing if it loses at most one case, loses no critical fact or
-  instruction that W8 gets right, introduces no new instability and saves
-  measured memory. Check for a repeatable W8 latency advantage before
-  dropping it from routine runs. Keep W8 artifacts and evidence. This
-  screen selects a precision for further testing. Score absolute quality
-  separately and inspect BF16 for shared failures.
-- Compare the same schedule at W4 and W6 first. If only W4 fits both
-  resident banks, separately report the best safe deployment for each
-  precision. Distinguish a memory-enabled gain from a faster kernel.
+### 选用条件
 
-## Workloads and evidence
+- 先对支持的 W4、W6 实测完整 M1 生成，再在相同路径用 W8 作高精度对照。
+  W4 解码层配 W6 头不能计为 W6。分别记录转换、放置和正确性失败。
+  添加第二组图前按精度重新计算预算。
+- 质量比较用相同提示、贪心策略、停止规则和 BF16 参考。评估必要事实、算术、格式、
+  无依据的补充、循环和截断，同时保留逐 token 一致性。等质回答允许改述，
+  两个错误回答不能作为选用依据。
+- 建议每模型用 20 个长度各异的不同任务，每类至少留出一题。对照 W8 报告胜、平、负和双方错误。
+  若 W6 至多输 1 题，未丢失 W8 答对的关键事实或指令，没有新增不稳定性且实测节约内存，
+  常规测试可优先 W6。减少 W8 测试前先确认其有无可复现的延迟优势。
+  保留 W8 产物和证据。这项筛选仅用于选择后续测试精度。绝对质量单独评分，
+  双方都错时核查 BF16。
+- W4、W6 先比同一调度。若只有 W4 可同时容纳两组常驻图，另报各精度最优安全部署，
+  区分容量改善带来的收益与内核提速。
 
-Use one request at a time. Match token IDs within a checkpoint and render
-native templates across families. Reuse the [nine archived requests](../../../tests/fixtures/rk1828/lengths.json)
-as a regression set. They represent **three** task templates at three
-lengths. Do not count a padded variant as an independent quality task.
-The following additions are planned, not measurements. Run the boundary
-screen on the two Gemma dense models first. Avoid a full Cartesian sweep.
+<a id="workloads-and-evidence"></a>
 
-| Question | Actual input tokens | Output cap | Controls |
+## 负载和证据
+
+每次一个请求。同一检查点匹配 token ID，跨系列按各自原生模板呈现。
+[9 个归档请求](../../../tests/fixtures/rk1828/lengths.json)用作回归测试，
+来自 **3 种任务模板各 3 个长度**，填充变体不能算独立质量题。
+下列是拟增加的测试，尚无测量。先在两个 Gemma 稠密模型上检查边界，避免遍历所有组合。
+
+| 问题 | 实际输入 token 数 | 输出上限 | 对照 |
 | --- | --- | ---: | --- |
-| Does the old baseline still work? | 64, 192, 384 at C512 | 16 | Same IDs and stop policy, include Qwen 96/16 where applicable |
-| When should M1 replace padding? | 383, 384, 385, 386, 417, 496 at C512 | 16 | First measure 384–386. Compare three M128 calls with one or two extra rows against a fourth padded call |
-| What happens when the answer is longer? | 64, 193, 377 at C512 | 128 | Short lookup, multi-field extraction, constrained rewrite and longer summary. Keep actual EOS and cap counts |
-| Does history remain correct across blocks? | 511, 512, 513, 768, 897, 991 at C1024 | 32 | Crossing the local window, six full blocks, seven plus one, seven plus 95. Compare retained and replayed prefixes |
-| What is the cost of eight full blocks? | 1024 at C1152 or larger | 16 | Use C1024 with 1024 input only for a first prediction where supported. Reserve output space for generation |
+| 旧基线仍可用吗 | C512 的 64、192、384 | 16 | 同 ID 和停止策略，适用时加入 Qwen 96/16 |
+| 何时用 M1 代替填充 | C512 的 383、384、385、386、417、496 | 16 | 先测 384–386。比较 3 次 M128 后多 1 或 2 行与第 4 次填充 |
+| 回答变长后表现如何 | C512 的 64、193、377 | 128 | 短检索、多字段提取、受限改写和长摘要，记录实际 EOS 及截断次数 |
+| 跨块历史是否正确 | C1024 的 511、512、513、768、897、991 | 32 | 跨局部窗口、6 整块、7 块加 1、7 块加 95。对比保留和回放前缀 |
+| 8 个整块开销多大 | C1152 或更高的 1024 | 16 | C1024 满输入仅在支持时测首个预测。生成须预留输出空间 |
 
-Start long tests with E4B. Verify window eviction, absolute rotary positions,
-shared-reader offsets, nonempty history, final valid state, memory and reset.
-Compare a 384-token overlap case at both capacities to isolate capacity cost.
-Time one long pilot before expanding to 12B. Skip unsupported lengths explicitly.
-No linear extrapolation from a short prompt counts as an actual request.
+长输入先测 E4B，核对窗口淘汰、绝对旋转位置、共用 KV 的读取偏移、非空历史、
+最后有效状态、内存和重置。两种容量都测 384 个 token 的重叠案例以分离容量开销。
+先测一个长例再扩大到 12B。明确跳过不支持的长度，不将短输入线性推算列为实际请求。
 
-Build the 20-task screen from the three archived tasks and 17 new cases,
-including Chinese and English, conflicting distractors, missing facts,
-arithmetic, structured extraction, multi-turn corrections and summaries.
-Vary evidence position and desired answer length independently. Keep the
-same content and output budget across precisions. For long answers allow
-up to 256 predictions when capacity permits and report truncation. Preserve
-unmodified text, first differing ID, reference answer and task score.
-Measure fixed-history continuation separately when answer lengths diverge.
-A schedule-only change must preserve same-precision state. For changed
-arithmetic, quantify state drift before promotion. Report unavailable
-Session internals and test observable reset and continuation behavior.
+拟用 3 个归档任务加 17 个新任务构成 20 题，覆盖中英文、冲突干扰、缺失事实、
+算术、结构化提取、多轮更正与摘要。独立改变证据位置和目标回答长度。
+不同精度保持相同内容和输出预算。容量允许时长答案最多预测 256 个 token 并报告截断。
+保留原文、首个不同 ID、参考答案和任务得分。答案长度分歧时另测固定历史续写。
+只改调度时须保持同精度状态一致。改变运算时，先测量状态偏差再决定是否采用。
+说明 Session 无法读取的内部量，检查可观察的重置和续写。
 
-- **Timing.** Follow the [measurement contract](../deployment/inference-roadmap.md#measurement-contract).
-  Use at least three warm, untraced requests per fixed case and reverse
-  order for a candidate improvement. Compare separate loads with no unused
-  benchmark graphs from another arm. Include embeddings, transfers, state
-  updates, selection and final synchronization. Time from prepared input IDs
-  to first selected ID and through completion. If a callback buffers text
-  or hides IDs, label the actual boundary. Report setup, reset, TTFT, wall,
-  output rate N/wall and Decode (N−1)/(wall−TTFT) for N>1. Use medians
-  and ranges. Trace off/on/off only to explain material gaps.
-- **Report.** For each model and path publish status (generation, fragment,
-  blocked or untried), ID of the configuration, cards, capacity, actual
-  input/output counts, TTFT, wall, both rates in tok/s, reset, setup,
-  memory, quality and the next missing requirement. Keep published vendor
-  figures, estimates and measurements in separate columns. Compare original
-  and optimized SpecFerry within each precision before comparing backends.
+- **计时。** 遵守[测量约定](../deployment/inference-roadmap.md#measurement-contract)。
+  每个固定案例至少 3 次热态、不跟踪的请求，候选改进需反向排序对照。
+  两方案独立加载，排除另一方案未用的测试图。包含嵌入、传输、状态更新、选词和最终同步。
+  从就绪的输入 ID 计至选出首个 ID 和请求完成。回调缓冲文本或隐藏 ID 时标明实际边界。
+  报告准备、重置、TTFT、总历时、输出速率 N/总历时和 N>1 时的
+  Decode 速率 (N−1)/(总历时−TTFT)。给出中位数和范围。仅在解释显著差距时做关/开/关跟踪。
+- **报告。** 各模型和路径列出状态（生成、片段、受阻、未试）、配置 ID、卡、容量、
+  实际输入输出、TTFT、总历时、两种速率（tok/s）、重置、准备、内存、质量及下一项缺失条件。
+  厂商公开数据、估算和实测分列。先在各精度内比较原始与优化 SpecFerry，再比较后端。
 
-## Safety and evidence retention
+<a id="safety-and-evidence-retention"></a>
 
-Use [storage rules](../deployment/storage.md) and the [board procedure](../deployment/inference-roadmap.md#before-any-future-board-work).
-Use fpga03 for independent exports and BF16 references, with isolated
-scratch and resource budgets. Serialize supervised board tests under one
-owner. Keep the 4 GiB reserve, stock CMA and all holds. Never retry the
-[repeated Qwen4 two-layer Session](../experiments/qwen4-decode-investigation-results.md#decision-and-outstanding-checks).
-First resolve the single-row error offline and establish a distinct safe
-path before considering a larger Qwen4 Session. Do not transfer this
-clearance to related checkpoints. Preserve failures and delayed release
-records. A device fault stops board work. Continue independent offline work.
+## 安全与证据保留
+
+遵守[存储规则](../deployment/storage.md)和[上板流程](../deployment/inference-roadmap.md#before-any-future-board-work)。
+独立导出和 BF16 参考使用 fpga03，隔离临时区与资源预算。
+受监护的板测由单一控制器串行执行，保留 4 GiB 余量、出厂 CMA 和全部停用限制。
+禁止重试[已重复出错的 Qwen4 两层 Session](../experiments/qwen4-decode-investigation-results.md#decision-and-outstanding-checks)。
+先离线解决单行错误，确认另一条安全路径后再考虑更大的 Qwen4 Session。
+不得将解除限制的结论推广到相关检查点。保留失败和延迟释放记录。
+设备故障时停止上板工作。仅在[项目规则](../../../AGENTS.md#rk3588-and-rk1828)允许时
+继续独立的离线工作。

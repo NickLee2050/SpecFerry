@@ -504,15 +504,11 @@ mod tests {
 
   #[test]
   fn validate_each_prompt_against_the_manifest_before_loading() {
-    use super::super::package::{tests::test_manifest, Package};
+    use super::super::package::{tests::manifest_for, Package};
 
-    let legacy = test_manifest();
-    let extended = legacy.replacen(
-      "specferry-qwen4-c128-v1\tW8A16",
-      "specferry-qwen4-v2\tW8A16\t512",
-      1,
-    );
-    let short = Package::parse(&legacy).unwrap();
+    let base = manifest_for("W8A16", "128");
+    let extended = manifest_for("W8A16", "512");
+    let short = Package::parse(&base).unwrap();
     let long = Package::parse(&extended).unwrap();
     let args = [
       "manifest",

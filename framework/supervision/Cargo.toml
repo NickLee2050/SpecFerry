@@ -4,13 +4,22 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+path = "lib.rs"
+
 [[bin]]
 name = "specferry_supervise"
 path = "supervise.rs"
 
 [dependencies]
 libc.workspace = true
-serde_json.workspace = true
+regex = "1"
+serde.workspace = true
+serde_json = {workspace = true, features = ["float_roundtrip"]}
+specferry-inference.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [[test]]
 name = "process_guard"

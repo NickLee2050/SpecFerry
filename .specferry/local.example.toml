@@ -6,9 +6,9 @@
 # rust_bin = "/opt/rust/bin"
 # cargo_home = ".cache/specferry/cargo"
 
-# Optional standalone executable matching the version in environment.yml.
+# Use a system installation unless this workspace requires a different version.
 [format]
-# ruff = ".cache/specferry/toolchain/ruff"
+# ruff = "/usr/local/bin/ruff"
 
 [rk1828]
 # compile_host = "fpga03"  # RK board after cross setup. Default without setup: local.
@@ -22,13 +22,9 @@
 # sdk_lib = "/usr/lib/ljmicro"
 
 [np101-soc]
-# toolchain = "/opt/riscv"
-# sdk_include = "/opt/snapshot/inc"
-# sdk_lib = "/opt/snapshot/lib"
-# Optional board snapshot and explicit target OpenSSL pair if missing from the sysroot.
-# board_root = "/opt/snapshot"
-# openssl_include = "/opt/snapshot/usr/include"
-# openssl_crypto = "/opt/snapshot/usr/lib/libcrypto.so.1.1"
+# toolchain = "/opt/np101/gcc-2.6.1"
+# sdk_include = "/opt/np101/sdk/include"
+# sdk_lib = "/opt/np101/sdk/drivers"
 
 # Optional workflow settings. See docs/cli/workflows.md before enabling a supervisor.
 # [scheduler]

@@ -1,6 +1,7 @@
 use super::read;
 use crate::common::{child, is_measurement_file, Query, Report};
 use serde_json::{json, Value};
+use specferry_inference::metrics::{decode_rate, output_rate, valid_intervals};
 use std::path::{Path, PathBuf};
 
 fn duration(data: &Value, key: &str) -> Query<f64> {
@@ -55,19 +56,21 @@ fn measurement(path: &Path, (mode, target): (&str, &str), setup: &Value) -> Quer
     return Err("Inconsistent token count or timing".into());
   }
   if let Some(times) = data["token_seconds"].as_array() {
-    if times.len() as u64 != n - 1
-      || times.iter().any(|v| !v.as_f64().is_some_and(|x| x > 0.0))
-      || first + times.iter().filter_map(Value::as_f64).sum::<f64>() > wall + 1e-6
-    {
+    let times = times
+      .iter()
+      .map(Value::as_f64)
+      .collect::<Option<Vec<_>>>()
+      .ok_or("Invalid intervals")?;
+    if !valid_intervals(n as usize, first, wall, &times) {
       return Err("Invalid per-token intervals".into());
     }
   }
   if data.get("prefill_seconds").is_some() && duration(&data, "prefill_seconds")? > first {
     return Err("Prefill exceeds TTFT".into());
   }
-  let decode = (n > 1).then(|| (n - 1) as f64 / (wall - first));
-  let output = n as f64 / wall;
-  if !output.is_finite() || decode.is_some_and(|d| !d.is_finite()) {
+  let decode = decode_rate(n as usize, first, wall);
+  let output = output_rate(n as usize, wall).ok_or("Invalid throughput")?;
+  if n > 1 && decode.is_none() {
     return Err("Invalid throughput".into());
   }
   // Consumed positions may include retained history. Do not infer prompt length from them.
@@ -158,7 +161,7 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
         (run.to_owned(), "unknown", vec![source])
       } else {
         let p = &j["performance"];
-        let count = p["requests"]
+        let count = p["measured_requests"]
           .as_u64()
           .filter(|n| *n > 0)
           .ok_or("No generation measurements in result.json")?;
@@ -179,7 +182,7 @@ pub fn load(path: &Path, report: &mut Report) -> Query<()> {
           "source": source,
           "runs": count,
           "output": output,
-          "ttft_s": duration(p, "first_token_seconds")?,
+          "ttft_s": duration(p, "ttft_seconds")?,
           "output_tok_s": duration(p, "output_tokens_per_second")?,
           "decode_tok_s": decode
         }));

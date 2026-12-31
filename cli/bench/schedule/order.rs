@@ -19,7 +19,7 @@ fn state(root: &Path, writable: bool) -> Result<File> {
     .write(writable)
     .custom_flags(libc::O_NOFOLLOW)
     .open(root.join("control/pending.json"))?;
-  lock(&file, 0)?;
+  lock(&file, true)?;
   Ok(file)
 }
 
@@ -49,17 +49,17 @@ pub(super) struct Dispatch<'a> {
 
 impl Drop for Dispatch<'_> {
   fn drop(&mut self) {
-    use std::os::fd::AsRawFd;
+    use rustix::fs::{flock, FlockOperation};
     // A child between fork and exec can keep a copy of the descriptor alive.
     // Release the controller lock immediately even if that child has not exec'd yet.
-    unsafe { libc::flock(self.live.as_raw_fd(), libc::LOCK_UN) };
+    let _ = flock(&self.live, FlockOperation::Unlock);
   }
 }
 
 impl<'a> Dispatch<'a> {
   pub fn open(root: &'a Path, jobs: impl Iterator<Item = (&'a str, &'a str)>) -> Result<Self> {
     let live = File::create_new(root.join("control/dispatch.lock"))?;
-    lock(&live, libc::LOCK_NB)?;
+    lock(&live, false)?;
     let pending = jobs
       .enumerate()
       .map(|(i, (name, kind))| (i, name, kind))
@@ -70,7 +70,7 @@ impl<'a> Dispatch<'a> {
       pending,
     };
     let file = File::create_new(root.join("control/pending.json"))?;
-    lock(&file, 0)?;
+    lock(&file, true)?;
     write(file, dispatch.snapshot())?;
     Ok(dispatch)
   }
@@ -126,7 +126,7 @@ impl<'a> Dispatch<'a> {
 pub(crate) fn edit(root: &Path, name: &str) -> Result<Report> {
   let mut file = state(root, true)?;
   let live = File::open(root.join("control/dispatch.lock"))?;
-  match lock(&live, libc::LOCK_NB) {
+  match lock(&live, false) {
     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
     Err(e) => return Err(e.into()),
     Ok(()) => return Err("Queue controller is no longer running".into()),

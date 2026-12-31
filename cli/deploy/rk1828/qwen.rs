@@ -1,10 +1,16 @@
 //! Offline Qwen recipes. Only ONNX checks, Torch and RKNN need a Python process.
-use super::Worker;
+mod conversion;
+use super::{topology, Worker, QWEN4_REVISION};
 use crate::deploy::graphs::Qwen4Inputs;
+use conversion::{check, publish, Conversion};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use specferry_inference::artifacts::write_json;
 use specferry_inference::Result;
-use std::{fs, path::PathBuf};
+use std::{
+  fs,
+  path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
@@ -102,29 +108,113 @@ fn precision(value: &str) -> Result<String> {
   }
 }
 
-// publish_model in the binding checks the graph before linking the result.
-// Directory creation deliberately fails when a build would overwrite an earlier one.
 fn graph(
   worker: &mut Worker,
   source: Option<PathBuf>,
   output: PathBuf,
-  edit: Value,
+  mut edit: Value,
   cores: Option<usize>,
   precision: Option<String>,
 ) -> Result<Value> {
-  let directory = cores.map(|_| &output);
-  if let Some(dir) = directory {
-    fs::create_dir(dir)?;
+  let build = |directory: Option<&Path>| -> Result<Value> {
+    let dest = directory
+      .map(|dir| dir.join("model.onnx"))
+      .unwrap_or_else(|| output.clone());
+    let (file, ports) = if edit.is_null() {
+      let file = source.ok_or("Missing ONNX source")?;
+      let ports = conversion::graph_file(worker, &file)?;
+      (file, ports)
+    } else {
+      if let Some(file) = source {
+        edit["source"] = json!(file.canonicalize()?);
+      }
+      let ports = publish(worker, &dest, edit)?;
+      (dest, ports)
+    };
+    if let (Some(dir), Some(n)) = (directory, cores) {
+      Conversion {
+        cores: n,
+        precision: precision.as_deref(),
+        fp16: false,
+        moe: None,
+        verbose: false,
+      }
+      .run(worker, &file, dir, &ports)?;
+    }
+    Ok(json!({"output":output}))
+  };
+  if cores.is_some() {
+    crate::deploy::publish(&output, |dir| build(Some(dir)))
+  } else {
+    build(None)
   }
-  let graph = directory
-    .map(|dir| dir.join("model.onnx"))
-    .unwrap_or_else(|| output.clone());
-  worker.call(
-    "common.graph",
-    json!({"source":source,"output":graph,"directory":directory,
-          "edit":edit,"cores":cores,"precision":precision}),
-  )?;
-  Ok(json!({"output":output}))
+}
+
+fn causal(
+  worker: &mut Worker,
+  checkpoint: PathBuf,
+  layer: usize,
+  rows: usize,
+  mixers: Option<PathBuf>,
+  output: &Path,
+  compile: bool,
+) -> Result<Value> {
+  crate::deploy::publish(output, |dir| {
+    let scratch = tempfile::tempdir_in(dir)?;
+    let raw = scratch.path().join("raw.onnx");
+    let errors = worker.call(
+      "qwen4.attention",
+      json!({"checkpoint":checkpoint,"revision":QWEN4_REVISION,
+      "layer":layer,"capacity":512,"rows":rows,"target":raw}),
+    )?;
+    let core = dir.join("core.onnx");
+    topology::current_rows(&raw, &core, rows)?;
+    check(worker, &core)?;
+    let mut sizes = json!({"core.onnx":core.metadata()?.len()});
+    let source = if let Some(root) = &mixers {
+      let pre = root.join("pre-source/pre.onnx");
+      let post = root.join("post-source/post.onnx");
+      let converted = scratch.path().join("core-v19.onnx");
+      worker.call(
+        "common.onnx_tools",
+        json!({"source":core,"action":"opset19","output":converted}),
+      )?;
+      let joined = dir.join("joined.onnx");
+      publish(
+        worker,
+        &joined,
+        json!({"action":"join-attention","source":converted,
+        "pre":pre,"post":post,"layer":layer,"rows":rows}),
+      )?;
+      for path in [&pre, &post, &joined] {
+        sizes[path.file_name().unwrap().to_str().unwrap()] = json!(path.metadata()?.len());
+      }
+      joined
+    } else {
+      core
+    };
+    let reference = if rows == 1 {
+      "checkpoint"
+    } else {
+      "serial_attention"
+    };
+    write_json(
+      &dir.join("manifest.json"),
+      &json!({"checkpoint_revision":QWEN4_REVISION,
+      "layer":layer,"rows":rows,"capacity":512,"source":source.file_name().and_then(|v|v.to_str()),
+      "source_bytes":sizes,"core_reference":reference,"core_max_abs_by_prefix":errors}),
+    )?;
+    if compile {
+      conversion::fp16_compile(
+        worker,
+        &source,
+        &dir.join("w8a16"),
+        "w8a16",
+        mixers.is_some().then_some(false),
+      )?;
+    }
+    Ok(json!({"output":output}))
+  })
 }
 
 fn delta(
@@ -183,11 +273,18 @@ impl Request {
         if check == output.is_some() {
           return Err("Supply exactly one of check=true or output".into());
         }
-        worker.call(
-          "qwen35.context",
-          json!({"source":source,"output":output,
-         "capacity":capacity,"check":check}),
-        )
+        if let Some(out) = output {
+          publish(
+            worker,
+            &out,
+            json!({"action":"widen","source":source,"capacity":capacity}),
+          )?;
+          Ok(json!({"output":out}))
+        } else {
+          let ports = topology::context(&source, capacity.try_into()?)?;
+          conversion::check(worker, &source)?;
+          Ok(json!({"ports":ports}))
+        }
       }
       Self::History { source, output } => graph(
         worker,
@@ -259,11 +356,26 @@ impl Request {
           precisions.push(value);
         }
         fs::create_dir_all(&output)?;
-        worker.call(
-          "qwen4.attention",
-          json!({"checkpoint":checkpoint,"target":target,
-         "layer":layer,"capacity":capacity,"compile":precisions}),
-        )
+        crate::deploy::publish(&target, |dir| {
+          let source = dir.join("core.onnx");
+          let errors = worker.call(
+            "qwen4.attention",
+            json!({"checkpoint":checkpoint,"revision":QWEN4_REVISION,"target":source,
+            "layer":layer,"rows":1,"capacity":capacity}),
+          )?;
+          write_json(
+            &dir.join("manifest.json"),
+            &json!({"checkpoint_revision":QWEN4_REVISION,
+            "layer":layer,"capacity":capacity,"max_abs_vs_reference_by_prefix":errors,
+            "onnx_bytes":source.metadata()?.len()}),
+          )?;
+          for precision in precisions {
+            let compiled = dir.join(&precision);
+            fs::create_dir(&compiled)?;
+            conversion::fp16_compile(worker, &source, &compiled.join("core"), &precision, None)?;
+          }
+          Ok(json!({"output":target}))
+        })
       }
       Self::CausalAttention {
         checkpoint,
@@ -284,29 +396,19 @@ impl Request {
             return Err("Mixer layer number does not match attention layer".into());
           }
         }
-        worker.call(
-          "qwen4.causal_attention",
-          json!({"checkpoint":checkpoint,"layer":layer,
-         "rows":rows,"mixers":mixers,"output":output,"compile":compile}),
-        )
+        causal(worker, checkpoint, layer, rows, mixers, &output, compile)
       }
       Self::DeltaPair {
         source,
         output,
         layer,
         compile,
-      } => worker.call(
-        "qwen4.delta_pair",
-        json!({"source":source,"output":output,"layer":layer,"compile":compile}),
-      ),
+      } => conversion::pair(worker, &source, &output, layer, compile),
       Self::DeltaPrefill {
         source,
         output,
         post,
-      } => worker.call(
-        "qwen4_delta_prefill",
-        json!({"source":source,"output":output,"post":post}),
-      ),
+      } => conversion::block(worker, &source, &output, post),
       Self::Inputs {
         checkpoint,
         output,
@@ -318,25 +420,20 @@ impl Request {
         if output.try_exists()? {
           return Err("Expected a new Qwen4 input directory".into());
         }
-        let rotary = output.with_file_name(format!(".rotary-{}", std::process::id()));
-        fs::create_dir(&rotary)?;
+        let tmp = tempfile::tempdir()?;
         worker.call(
-          "qwen4_inputs",
-          json!({"checkpoint":checkpoint,"output":rotary,
-        "capacity":capacity}),
+          "qwen4.rotary",
+          json!({"checkpoint":checkpoint,"output":tmp.path(),
+          "capacity":capacity}),
         )?;
         Qwen4Inputs {
           source: checkpoint,
           output: output.clone(),
           capacity,
           reuse_assets,
-          rotary: rotary.clone(),
+          rotary: tmp.path().to_owned(),
         }
         .run()?;
-        for name in ["rotary-cos.f16", "rotary-sin.f16"] {
-          fs::remove_file(rotary.join(name))?;
-        }
-        fs::remove_dir(rotary)?;
         Ok(json!({"output":output}))
       }
     }

@@ -1,697 +1,1033 @@
-# NP101 implementation and validation status
+<a id="np101-implementation-and-validation-status"></a>
 
-Updated: 2026-11-15. This page contains execution contracts, representative measurements and
-conclusions that affect engineering decisions. See [Build and run](getting-started.md),
-[code boundaries](development.md), [remaining work](../TODO.md) and the mandatory
-[recovery guide](np101-recovery.md).
+# NP101 实现与验证状态
 
-Evidence paths below are relative to ignored `.cache/runs/`. Logs, weights and binaries are not
-distributed with the source; a local path alone does not make an experiment reproducible elsewhere.
-Earlier technical detail is preserved in commit `23b7530b0c66b95203feb97424cf4930aa14a71b` and local
-`.cache/maintenance/pr-cleanup-20261110/`. The original incident timeline is archived without edits.
+本文记录 2026-11-15 的交付验收、后续实验和影响工程决策的结论。
+SoC预填充配置说明更新于2026-12-29。下文计时、部署与硬件验收均对应实验当时的版本。
+Rust执行器的板测范围见[SoC短请求](#rust-soc)。此后的源码变动只做了离线检查和编译。
+OPT-350M已经退役。文中的OPT配置、旧包路径和计时仅保留为历史记录。
+另见[构建与运行](getting-started.md)、[代码职责](development.md)、
+[待办事项](../TODO.md)和必须遵循的[恢复指南](np101-recovery.md)。
 
-## Measurement definitions
+下文证据路径相对未纳入版本控制的 `.cache/runs/`。日志、权重和二进制文件不随源码分发，仅凭本机路径无法在别处复现实验。
+早期技术细节保留在提交 `23b7530b0c66b95203feb97424cf4930aa14a71b` 和本机历史目录`.cache/maintenance/pr-cleanup-20261110/` 中。
+原始事故时间线已原样归档。下文`.cache/maintenance/`为历史路径，原件已移至`.cache/work/archive/layout-20261231/cache/maintenance/`。
 
-- Actual output throughput = generated token count / generation wall time, including prompt
-  processing and required token IO. A token is one unit of model text input/output.
-- Time to first token (TTFT) runs from request start to first output. Post-first-token decode rate
-  uses the remaining output count and its corresponding elapsed time.
-- Preparation, SDK Setup/Verify, reset, coarse diagnostic snapshots and logging are reported
-  separately; they are not operator execution or generation improvements.
-- `M` is the number of token rows processed by one matrix operation; `C` is context capacity.
-  M16 processes 16 known inputs, not 16 simultaneously generated unknown tokens.
-- Completion waits include outstanding computation. A high ioctl share does not establish an IO
-  bottleneck. Measure tracing perturbation with the same workload off/on/off. Identify historical,
-  different-request and different-boot comparisons explicitly.
+<a id="rust-soc"></a>
 
-Terms: NBG means Network Binary Graph, compiled offline by vendor tools; FCL means fully connected
-layer; FFN means feed-forward network; KV is the attention key/value cache; QKV are query/key/value
-projections; LN is layer normalization. EP runs host control through PCIe; SoC runs control on the
-board CPU. SDK refers to the vendor software development kit.
+## Rust执行器的SoC短请求
 
-## Offline integration checks
+2026-12-31，Qwen3.5-0.8B在NP101 SoC上使用同一份权重，编译容量为128个词元。
+下表的两个宽度分别指DeltaNet和前馈网络（FFN）每次处理的输入行数。四组部署均成功。
 
-The PR follow-up shares the existing native process guard with EP and verifies the selected SoC
-manifest and runner files before launch. Blocking health sampling cannot extend the EP child
-execution deadline. New SoC packages include the shared supervisor adapter in their deployment
-inventory and require repackaging/redeployment; frozen packages remain unchanged. Offline validation passed:
-160 Python tests (159 in the full suite plus the added standalone import check), three SDK-free
-C++ tests, five EP CPU tests, EP/SoC compilation and formatting checks. The 11-12 SoC deployment
-acceptance below covers the new adapter/identity contract; EP remains compile-only.
+| DeltaNet / FFN | 输入词元 | 实际输出词元 | 结果 |
+|---|---:|---:|---|
+| 1 / 1 | 17 | 4 | 数值、状态、退出和释放通过 |
+| 1 / 8 | 17 | 4 | 同一提示，输出与1 / 1逐词相同，检查通过 |
+| 8 / 8 | 16 | 1 | 预填充和首词通过，未覆盖后续解码 |
+| 16 / 8 | 33 | 0 | 准备阶段触及Linux预留内存下限64 MiB，监护程序终止进程 |
 
-All EP entry points now share preflight, runtime kernel monitoring, numerical/release checks
-and the 45-second delayed gate under one device lock. Offline tests cover recovered kernel faults,
-retained owners and interrupted observation; this wrapper change has not been retested on EP.
+最后一组记录停在第22层预填充混合器的准备阶段（层号从零开始），未进入推理。
+四组退出后均确认资源释放，延迟检查未发现新增内核故障。请求长度不同，不能据此比较吞吐。
 
-Qwen decoder diagnostics reject unpublished outputs and scalar mixer/normalization fields
-skipped by block prefill. Validity follows the last successful execution, including M1 tails
-and decode; committed recurrent/convolution state remains available. This adds no graph,
-buffer or tensor transfer. Offline contract checks cover publication and M1/M8 transitions;
-the normal formal-entry path passed the 11-15 hardware regression below. Rejected stale reads
-remain covered offline, without intentional device-fault injection.
+<a id="measurement-definitions"></a>
 
-The SDK-free `host` build and local checks are described in the [test guide](../tests/README.md).
+## 测量定义
 
-## Current delivery acceptance
+- 实际输出吞吐 = 生成的 token 数 / 生成总耗时，包含提示词处理和必要的 token IO。token 是模型输入和输出文本的基本单位。
+- 首 token 等待时间（TTFT）从请求开始计至首个输出。首 token 后的解码速率按其余输出数和对应耗时计算。
+- 准备、SDK Setup/Verify、重置、粗略诊断快照及日志耗时单列，不计作算子执行或生成的性能改善。
+- `M` 表示一次矩阵运算处理的 token 行数，`C` 表示上下文容量。M16 处理 16 个已知输入，无法同时生成 16 个未知 token。
+- 完成等待包含尚未结束的计算。ioctl 占比高不足以证明存在 IO 瓶颈。用同一负载按关/开/关顺序测量跟踪扰动。使用历史结果、不同请求或不同启动实例比较时须明确标注。
 
-The final planned core review added fail-closed partial release to the component OPT model and
-Qwen decoder. Seven CPU tests, 35 targeted Python tests and EP/SoC builds passed. The latest
-working-tree SoC entries passed OPT C256 17→16 and complete-M8 Qwen C512 241→16 twice with reset,
-using unchanged NBGs, weights and references. Checked snapshots matched prior accepted runs
-bitwise; owners/pools/GFP released and complete kernel/10 s checks found no new fault.
-OPT TTFT/actual output/decode were 1.747 s / 2.939 token/s / 4.058 token/s; Qwen averages were
-98.450 s / 0.138836 token/s / 0.893179 token/s. Preparation was 148.330/164.425 s, separately
-from inference. These are regression samples, not speedup claims or release-failure injection.
-EP hardware remains deferred. Evidence: `final-core-review-20261115/acceptance.json`.
+NBG 指厂商工具离线编译的网络二进制图（Network Binary Graph），FCL 指全连接层，FFN 指前馈网络，KV 指注意力的键值缓存，QKV 指查询、键和值的投影，
+LN 指层归一化。EP 由主机通过 PCIe 控制，SoC 由板上 CPU 控制。SDK 指厂商软件开发工具包。
 
-The 11-12 freshly packaged OPT/Qwen entries passed one SoC whole-model request per model, reusing
-the original NBGs, requests and CPU references. Both passed original numerical/state checks,
-resource release, complete kernel checks and 10 s observation with no new fault. Historical markers
-remain retained. This extends the earlier C++ runtime/supervision acceptance to the updated
-deployment identity and standalone supervisor adapter.
+<a id="offline-integration-checks"></a>
 
-| Configuration, input→output tokens | Preparation | TTFT | Actual output | Post-first-token decode | Sampled SYSTEM peak |
+## 离线集成检查
+
+PR 后续改动让 EP 复用现有原生进程监护程序，并在 SoC 启动前核实所选清单及执行器文件。即使健康采样阻塞，也不得延长 EP 子进程的执行时限。
+新 SoC 包的部署清单包含共用监护适配器，需重新打包和部署。冻结的包保持不变。
+离线验证通过 160 项 Python 测试（完整测试集 159 项，另加独立导入检查）、三项不依赖 SDK 的 C++ 测试、五项 EP CPU 测试、EP/SoC 编译和格式检查。
+下文 11-12 SoC 部署验收覆盖新适配器及身份核验约定。EP 仅验证编译。
+
+目前全部 EP 入口在同一设备锁下共用运行前检查、运行时内核监控、数值和释放检查及 45 秒延迟观察。离线测试覆盖已恢复的内核故障、仍有资源持有者和观察中断。该封装改动尚未在 EP 上复测。
+
+Qwen 解码器诊断拒绝读取未发布的输出，以及分块预填充跳过的单行混合器和归一化字段。有效性取决于最近一次成功执行，包括 M1 尾块及解码。已提交的递归状态和卷积历史仍可读取。
+此改动未增加图、缓冲区或张量传输。离线接口检查覆盖发布和 M1/M8 切换。常规正式入口通过下文 11-15 硬件回归测试。拒绝读取过期数据的行为仍由离线测试覆盖，未主动注入设备故障。
+
+不依赖 SDK 的 `host` 构建及本机检查见[测试指南](../tests/README.md)。
+
+<a id="current-delivery-acceptance"></a>
+
+## 当前交付验收
+
+最后一轮计划内核心审查后，组件化 OPT 模型和 Qwen 解码器在释放部分资源失败时会立即停止。七项 CPU 测试、35 项专项 Python 测试及 EP/SoC 构建通过。
+当时工作区最新的 SoC 入口通过 OPT C256 17→16 和完整 M8 Qwen C512 241→16 测试，后者在重置后重复一次。沿用原 NBG、权重和参考结果。
+抽查快照与此前验收记录逐位一致，持有者、内存池和 GFP 资源均已释放，完整内核及 10 s 检查未发现新故障。
+OPT 的 TTFT、实际输出速率和解码速率分别为 1.747 s / 2.939 token/s / 4.058 token/s，
+Qwen 平均为 98.450 s / 0.138836 token/s / 0.893179 token/s。准备耗时为 148.330/164.425 s，与推理分开。
+这些样本只用于回归测试，不足以宣称加速，也未注入释放故障。EP 硬件测试仍暂缓。证据见 `final-core-review-20261115/acceptance.json`。
+
+11-12 重新打包的 OPT/Qwen 入口各通过一次 SoC 整模请求，复用原 NBG、请求和 CPU 参考。
+两者均通过原有数值和状态检查、资源释放、完整内核检查及 10 s 观察，未出现新故障。保留历史标记。本轮将已有 C++ 运行时和监护验收扩展到更新后的部署身份及独立监护适配器。
+
+| 配置及输入→输出 token 数 | 准备 | TTFT | 实际输出 | 首 token 后解码 | SYSTEM 采样峰值 |
 |---|---:|---:|---:|---:|---:|
-| Qwen C128, M8 FFN + attention normalization fusion + FFN state commit, 96→16 | 147.327 s | 69.813 s | 0.185003 token/s | 0.899712 token/s | 1604.836 MiB |
-| OPT C256, four uncached convolution layers in M16 prefill, 17→16 | 148.895 s | 1.720 s | 2.954269 token/s | 4.058464 token/s | 1447.515 MiB |
+| Qwen C128，M8 FFN + 融合注意力归一化 + FFN 提交状态，96→16 | 147.327 s | 69.813 s | 0.185003 token/s | 0.899712 token/s | 1604.836 MiB |
+| OPT C256，M16 预填充使用四个无缓存卷积层，17→16 | 148.895 s | 1.720 s | 2.954269 token/s | 4.058464 token/s | 1447.515 MiB |
 
-Relative to the preceding accepted supervisor run, actual output changed +0.36%/−0.35%; sampled
-SYSTEM peaks were identical. Minimum available Linux memory was 291.797/445.574 MiB. These are
-single regression samples, not speedup claims. Native rates agree with independent Python
-aggregation. Evidence: `qwen-release-acceptance-20261112/acceptance.json`.
+与上一次通过验收的受监护运行相比，实际输出速率分别变化 +0.36%/−0.35%，SYSTEM 采样峰值相同。Linux 最低可用内存为 291.797/445.574 MiB。
+这些是单次回归测试样本，不能据此宣称加速。原生程序报告的速率与 Python 独立汇总一致。
+证据见 `qwen-release-acceptance-20261112/acceptance.json`。
 
-The independent C++ guard owns process groups, readiness, fixed deadlines and termination. The
-Python policy adapter still owns deployment/SDK identity, health sampling and recovery/release
-acceptance. Tests cover blocked policy sampling/publication, deadline phases, failed exec, stopped
-children, descendants and lost control channels; no new tracing was inserted into model execution.
-Evidence: `native-supervisor-20261111/acceptance.json`; prior comparison and runtime extraction:
-`runtime-contracts-20261111/acceptance.json`. Offline evidence lives under
-`.cache/maintenance/native-supervisor-20261111/` and `runtime-extraction-20261111/`.
+独立 C++ 监护程序负责进程组、就绪信号、固定时限和终止。Python 策略适配器仍负责部署与 SDK 身份、健康采样以及恢复和释放验收。
+测试覆盖策略采样或发布阻塞、分段时限、exec 失败、子进程暂停、后代进程和控制通道丢失。未在模型执行中添加新跟踪。
+证据见 `native-supervisor-20261111/acceptance.json`，
+先前的比较和运行时拆分见 `runtime-contracts-20261111/acceptance.json`。
+离线证据位于 `.cache/maintenance/native-supervisor-20261111/` 和 `runtime-extraction-20261111/`。
 
-The subsequent PR review fixed rejection of an overflowing final prompt token and propagation of
-buffered binary-output close failures. Valid model requests, operators and tensor/state layouts are
-unchanged; error-path fixes do not imply an inference speedup. Clean
-tracked-source EP/SoC builds, 154 Python tests, five native CPU tests and 18 command help entries
-passed; evidence is in `.cache/maintenance/pr-readiness-20261111/`. The checks use the installed
-Conda environment and explicitly supplied SDK/toolchain, not a newly provisioned machine.
+后续 PR 审查修复了提示词末 token 数值溢出时未正确拒绝，以及缓冲二进制输出关闭失败时错误未传递的问题。有效模型请求、算子和张量及状态布局未变。修复错误路径不代表推理提速。
+仅用已跟踪源码从头构建 EP/SoC，154 项 Python 测试、五项原生 CPU 测试和 18 个命令帮助入口均通过。
+证据见 `.cache/maintenance/pr-readiness-20261111/`。检查使用已安装的 Conda 环境和显式提供的 SDK 与工具链，未使用全新配置的机器。
 
-The earlier directory migration passed 142 Python tests, four C++ CPU tests, 18 tool entries and
-both builds including explicit device-check binaries. The subsequent clean Ninja rebuild retained
-compiler/SDK/flags and produced byte-identical tested SoC binaries; see
-`ninja-switch-20261111/acceptance.json`. Cache-hit build times do not establish clean-build speedup.
-EP acceptance remains compilation-only by user instruction; hardware regression is pending.
+此前目录迁移通过 142 项 Python 测试、四项 C++ CPU 测试、18 个工具入口和两种构建，包括显式设备检查程序。
+随后用 Ninja 从头重建时保持编译器、SDK 和编译参数不变，受测 SoC 二进制文件逐字节一致。见 `ninja-switch-20261111/acceptance.json`。
+缓存命中时的构建耗时无法证明从头构建更快。遵照用户要求，EP 仅验收编译，硬件回归测试待做。
 
-## Closed EP exploration
+<a id="closed-ep-exploration"></a>
 
-Accepted EP configurations remain frozen. Optional exploration reopens only for a new requirement
-or evidence; historical implementations are regression/diagnostic references, not automatic retries.
+## 已结束的 EP 探索
 
-| Model/path | Configuration | Accepted scope and performance |
+已验收的 EP 配置保持冻结。只有出现新需求或证据时才重启可选研究。历史实现供回归测试和诊断参考，不自动重试。
+
+| 模型或路径 | 配置 | 验收范围和性能 |
 |---|---|---|
-| OPT-350m recommended NBG combination | NBG QKV/output projections, fused M1 FFN/final LN and one head; optional M16 prefill; hand-written attention; mapped token readback | C64 and bounded C256. C64 17→16: M1/M16 actual 1.21641/1.95893 token/s, decode 2.35418/2.34884 token/s. |
-| OPT historical fastest combination | FCL attention projections, fused NBG FFN/final LN and NBG head; direct FCL validation subsequently stopped | Historical C64/C128 scope. C64 maximum actual 1.96582 token/s and decode 3.63403 token/s; do not combine with current-period results. |
-| Cached Qwen3.5-0.8B text model | GATHER_ND, zero-based layer 9 MatMul FFN, 18 DeltaNet + 23 FFN NBGs, mapped readback; fastest explicit combination adds full shared FCL head, broadcast outer product, fused input RMSNorm and joint state commit | C64, two 23→16 requests: actual 0.287186 token/s, decode 0.610743 token/s. Conservative defaults remain available. |
+| OPT-350m 推荐 NBG 组合 | NBG QKV/输出投影，融合的 M1 FFN/最终 LN 和一个输出头，可选 M16 预填充，手写注意力，映射回读 token | C64 和限定范围的 C256。C64 17→16 时，M1/M16 实际输出为 1.21641/1.95893 token/s，解码为 2.35418/2.34884 token/s。 |
+| OPT 历史最快组合 | FCL 注意力投影、融合的 NBG FFN/最终 LN 和 NBG 输出头。此后停止直接验证 FCL | 历史范围为 C64/C128。C64 实际输出最高 1.96582 token/s，解码最高 3.63403 token/s。不得与当前阶段结果混合。 |
+| 带缓存的 Qwen3.5-0.8B 文本模型 | GATHER_ND、从零编号的第 9 层 MatMul FFN、18 个 DeltaNet + 23 个 FFN NBG、映射回读。最快的显式组合还包括完整共享 FCL 输出头、广播外积、融合输入 RMSNorm 和联合状态提交 | C64，两次 23→16 请求，实际输出 0.287186 token/s，解码 0.610743 token/s。保守默认配置仍可用。 |
 
-Different models, lengths and request counts are not cross-model speed comparisons. Preparation,
-reset and coarse snapshots are excluded from generation time. Packages bind graphs, source weights,
-ports and five library identities; keep original contents and do not silently re-export them.
+模型、长度和请求数均不一致，不能用这些结果直接比较模型速度。生成时间不含准备、重置和粗略快照。部署包绑定了图、源权重、端口及五个库的身份信息。保留原始内容，不得静默重新导出。
 
-| Accepted local package | manifest.json SHA256 |
+| 已验收的本机部署包 | manifest.json 的 SHA256 |
 |---|---|
 | `opt-entry-integration-20261014/ffn-head-package` | `ec99e136f8458c301ed4165a582ade84751c468b596fcd3ef5431d0d96cf64fd` |
 | `opt-fast-prefill-20261016/nbg-projections-prefill-package` | `910f4918102fc6569280e126aac3dc4d93d7f14320fb9fc409dade8e5438c450` |
 | `opt-qwen-integration-20261014/qwen-compiled-blocks-package` | `9ccdf15e4c8e783b5e875af8ae03960a918563326a9529c2a57e2cd0d2e7f0be` |
 
-These packages bind v105 `srcversion=F53A3E6EFBB7D0FD7D4617C`. Checkpoints, NBGs and fixed accepted
-binaries remain ignored; reject manifest/source mismatches. Qwen's conservative Python/C++ defaults
-remain; shared FCL head and recurrent optimizations are explicit. OPT retains its component fallback.
-Packages with complete QKV/output artifacts default to NBG; old head-only packages retain FCL.
-CPU contracts cover this default selection; hardware evidence used the same explicit NBG settings.
-The fastest EP Qwen also uses `qwen-deltanet-optimization-20261015/outer-normalized-package`, manifest
-`4c9d1100efd57e751318f0e74a5dee53bd01fca6f678db058ec6b21abc6bbd35`.
+这些包绑定 v105 `srcversion=F53A3E6EFBB7D0FD7D4617C`。检查点、NBG 和固定的已验收二进制文件仍不纳入版本控制。清单与来源不匹配时应拒绝执行。
+Qwen 保留 Python/C++ 的保守默认配置，共享 FCL 输出头和递归优化需显式开启。OPT 保留组件化备用路径。
+QKV/输出产物完整的包默认选用 NBG，只有输出头的旧包保留 FCL。CPU 接口测试覆盖该默认选择。硬件验证显式使用了相同的 NBG 设置。
+EP 上最快的 Qwen 还使用 `qwen-deltanet-optimization-20261015/outer-normalized-package`，
+清单哈希为 `4c9d1100efd57e751318f0e74a5dee53bd01fca6f678db058ec6b21abc6bbd35`。
 
-## SoC deployment and memory
+<a id="soc-deployment-and-memory"></a>
 
-The standard Qwen package targets 768 MiB for Linux and 2048 MiB for SYSTEM. Linux System RAM is
-`0x40200000–0x6fffffff`; driver `contiguousBase=0x70000000`, `contiguousSize=0x80000000`, ending at
-`0xefffffff`. Actual Linux MemTotal is about 672.4 MiB, not the full configured window.
-`/np101_driver/go.sh` is loaded explicitly, not automatically; reboot does not imply it ran.
+## SoC 部署与内存
 
-The scaled DeltaNet experiment uses 640 MiB for Linux (546.15 MiB MemTotal). System RAM ends at
-`0x67ffffff`; the loaded driver reports a 2176 MiB SYSTEM pool at `0x68000000–0xefffffff`.
-Both layouts include the device tree's 256 MiB `dla_dma` reservation at `0xd0000000–0xdfffffff`
-inside the driver range. Concurrent use with another DLA consumer has not been validated.
+2026-12-31，eth1可协商到1000 Mb/s，百兆和千兆的以太网控制器（MAC）内部环回均通过。
+物理层芯片（PHY）每组配置96帧，百兆两组各观察到96次MAC接收启动，千兆三组均为0。
+未观察到锁相环失锁。故障集中在板内接收路径，千兆引脚时序尚未确认，千兆通信未恢复。
+自动回退到100 Mb/s全双工后，双向ping各3次均通过，SSH往返2 MiB内容一致。
+旧卡和官方镜像的原始Linux设备树均将两个网口限为100 Mb/s。现有资料缺少板级引脚
+与接收时钟说明，也没有已验证千兆收发的固件可供比对。千兆排查暂缓，保留百兆自动回退。
+此前看门狗复位后板卡系统重新启动，主机保持运行。本次未验证NPU恢复。
 
-| Pool/limit | Meaning |
+标准 Qwen 包给 Linux 配置 768 MiB，给 SYSTEM 配置 2048 MiB。
+Linux System RAM 范围为 `0x40200000–0x6fffffff`，驱动设置 `contiguousBase=0x70000000`、
+`contiguousSize=0x80000000`，末地址为 `0xefffffff`。Linux 实际 MemTotal 约为 672.4 MiB，低于配置窗口总容量。
+需显式加载 `/np101_driver/go.sh`，不能假定重启后已经运行。
+
+扩大规模的 DeltaNet 实验为 Linux 配置 640 MiB（MemTotal 为 546.15 MiB）。System RAM 末地址为 `0x67ffffff`。
+已加载驱动报告 SYSTEM 池为 2176 MiB，范围 `0x68000000–0xefffffff`。
+两种布局的驱动地址范围内都包含设备树为 `dla_dma` 预留的 256 MiB，位于 `0xd0000000–0xdfffffff`。未验证与其他 DLA 使用者并发运行。
+
+| 内存池或限制 | 含义 |
 |---|---|
-| SYSTEM | Reserved contiguous NPU pool containing application tensors and SDK allocations. |
-| VIRTUAL | Linux-backed memory; do not add it again to reserved SYSTEM capacity. |
-| EXTERNAL / EXCLUSIVE | No validated configuration for the current model; names do not imply const/nonconst. |
-| Application const/nonconst | Each capped at 1 GiB, counting shared backing once. Both consume physical pools; they are not separate physical regions. |
-| Reserved/unregistered addresses | Require ownership evidence before allocation. Logical corruption offsets are not physical addresses. |
+| SYSTEM | 预留的 NPU 连续内存池，包括应用张量和 SDK 分配。 |
+| VIRTUAL | 由 Linux 内存提供，不得再次计入 SYSTEM 预留容量。 |
+| EXTERNAL / EXCLUSIVE | 当前模型没有已验证的配置，名称不能说明属于常量还是非常量。 |
+| 应用常量/非常量 | 默认各限 1 GiB，底层共享存储只计一次，计入临时峰值。显式选择 SoC Qwen 完整 M8 预填充时常量上限为 1408 MiB，C128 常驻 M16 和混合宽度预填充为 1472 MiB。两类张量都消耗物理池，没有各自独立的物理区域。 |
+| 保留或未登记地址 | 分配前须有所有权证据。数据损坏的逻辑偏移不能视为物理地址。 |
 
-Standard Qwen bundles pin the 768 MiB Linux layout. OPT packaging still pins the historical 512 MiB Linux /
-2304 MiB pool by default and cannot be deployed unchanged onto the Qwen layout. Keep accepted
-bundles immutable; do not edit a manifest to pretend compatibility. C512 long requests failed with
-512 MiB Linux and both 2304/1792 MiB pools; neither Linux capacity nor address layout is proven causal.
+Qwen 包默认要求 Linux 768 MiB。C128 常驻 M16 和混合宽度预填充使用 Linux 640 MiB、
+SYSTEM 池 2176 MiB。启动前分别核算应用载荷、设备池、SDK 工作区和 Linux 可用余量。
+OPT 打包默认仍固定使用历史布局，即 Linux 512 MiB、内存池 2304 MiB，无法原样部署到 Qwen 布局。已验收的包保持不变，不得修改清单来伪造兼容性。
+Linux 为 512 MiB 时，C512 长请求在 2304/1792 MiB 两种池大小下都失败，尚不能确定 Linux 容量或地址布局是原因。
 
-Payload hashes are checked at deployment. Launch checks receipt, metadata, ports, sources, budgets
-and SDK identity. Preparation ≤240 s; OPT inference ≤300 s; Qwen defaults to 300 s and can explicitly
-select 600 s before launch. Never extend a live deadline. SoC exit observation is 10 s; reread the
-complete kernel before the next run. Successful output does not replace release/health checks.
-Only isolated SoC NP hangs qualify for bounded retries, stopping after three consecutive failures
-of the same experiment. Storage faults and Oops do not qualify.
+已有部署记录按当时流程生成。依赖摘要的旧入口已按[长期禁用规则](../AGENTS.md#no-sha256)移除。启动须检查部署记录、元数据、端口、来源、预算和 SDK 身份。准备 ≤240 s，OPT 推理 ≤300 s，Qwen 默认 300 s，启动前可显式选择 600 s。
+运行中禁止延长时限。SoC 退出后观察 10 s，下次运行前重读完整内核记录。输出正确不能替代释放和健康检查。
+SoC发生NPU卡死时，先暂停该板负载和队列。满足安全条件可用板载看门狗独立复位，
+按[恢复指南](np101-recovery.md#soc-watchdog)检查通过后继续。EP仍需人工断电恢复。
 
-## Maintained SoC model paths
+<a id="maintained-soc-model-paths"></a>
 
-| Path | Implementation and boundary |
+## 维护中的 SoC 模型路径
+
+| 路径 | 实现和适用范围 |
 |---|---|
-| Conservative OPT | FP16 KV, no Verify cache; first four M16-prefill FFNs use locally compiled convolution, the rest shared FCL/compiled decoders. C256 long/short/long and original-layout bounded C512 passed historically, not current-layout long-request or persistent stability. |
-| Qwen M1 | 18 DeltaNet NBGs, six hand-written attention layers, fixed-weight FFNs; shared FCL QKV/output and layer 10 FFN, full shared vocabulary head; MatMul fallback retained. |
-| Batched Qwen FFN | One M8 or M16 NBG per each of 24 layers, zero-padded reuse during decode; optional mapped KV append, attention input-normalization fusion and FFN state commit; no extra M1 weight copy. |
-| Two-layer M8 DeltaNet candidate | Shares M1 next-state output buffers; one request validated, not formal-entry or two-turn/reset acceptance. |
+| 保守 OPT | FP16 KV，不使用 Verify 缓存。M16 预填充的前四个 FFN 使用本地编译的卷积，其余使用共享 FCL 或已编译解码器。历史上通过 C256 长/短/长及原布局下限定范围的 C512，未验证当前布局的长请求或持续稳定性。 |
+| Qwen M1 | 18 个 DeltaNet NBG、六个手写注意力层、固定权重 FFN。QKV、输出投影和第 10 层 FFN 使用共享 FCL，词表输出头完整共享。保留 MatMul 备用路径。 |
+| Qwen 批量 FFN | 24 层各有一个 M8 或 M16 NBG，解码时补零复用。可选映射 KV 追加、融合注意力输入归一化及由 FFN 提交状态。无需额外的 M1 权重副本。 |
+| 双层 M8 DeltaNet 候选 | 与 M1 共用下一状态的输出缓冲区。仅验证一次请求，未通过正式入口或两轮对话及重置验收。 |
 
-For Qwen C128 96→16, the earlier shared-FCL path had TTFT 100.293 s and actual 0.1328 token/s.
-The matched mapped-KV comparison improved TTFT 100.201→90.281 s and actual 0.132680→0.146514 token/s,
-with zero runtime KV reverifications.
+Qwen C128 96→16 早期共享 FCL 路径的 TTFT 为 100.293 s，实际输出为 0.1328 token/s。
+条件匹配的映射 KV 比较中，TTFT 从 100.201 降至 90.281 s，实际输出从 0.132680 提高到 0.146514 token/s。运行时无需重新验证 KV。
 
-| Qwen configuration | Request | TTFT | Actual output | Comparison scope |
+| Qwen 配置 | 请求 | TTFT | 实际输出 | 比较范围 |
 |---|---|---:|---:|---|
-| Joint DeltaNet state reads, M1 FFN | 96→16 | 82.749 s | 0.159380 token/s | Historical mapped-KV baseline, not same-boot A/B. |
-| M8 FFN | 96→16 | 77.413 s | 0.168200 token/s | One weight set; decode essentially unchanged. |
-| M16 FFN | 96→16 | 76.565 s | 0.169778 token/s | About 0.9% over M8, not a robust advantage. |
-| M8 + attention normalization fusion | 96→16 | 71.993 s | 0.180081 token/s | Same-boot baseline 77.557 s / 0.167861 token/s. |
-| Add FFN state commit | 96→16 | 70.069 s | 0.184747 token/s | Same-boot prior commit 73.081 s / 0.177784 token/s. |
-| Above M8 combination, two clear-and-replay turns | 28→20, 66→49 | Mean 34.661 s | Aggregate 0.480163 token/s | 69 outputs / 143.701 s; both EOS; tails/reset covered. |
-| Add two M8 DeltaNet layers, experimental | 96→16 | 66.340 s | 0.192707 token/s | Decode 0.898862 token/s; model multi-turn untested. |
+| 联合读取 DeltaNet 状态，M1 FFN | 96→16 | 82.749 s | 0.159380 token/s | 历史映射 KV 基线，未在同一次启动中做 A/B 比较。 |
+| M8 FFN | 96→16 | 77.413 s | 0.168200 token/s | 一套权重，解码基本不变。 |
+| M16 FFN | 96→16 | 76.565 s | 0.169778 token/s | 比 M8 高约 0.9%，未显示稳定优势。 |
+| M8 + 融合注意力归一化 | 96→16 | 71.993 s | 0.180081 token/s | 同次启动的基线为 77.557 s / 0.167861 token/s。 |
+| 增加 FFN 状态提交 | 96→16 | 70.069 s | 0.184747 token/s | 同次启动下此前提交方式为 73.081 s / 0.177784 token/s。 |
+| 上述 M8 组合，清空后回放两轮 | 28→20、66→49 | 平均 34.661 s | 合计 0.480163 token/s | 69 个输出 / 143.701 s。两轮均以 EOS 结束，覆盖尾块和重置。 |
+| 再加两层 M8 DeltaNet，实验配置 | 96→16 | 66.340 s | 0.192707 token/s | 解码 0.898862 token/s，未测模型多轮对话。 |
 
-C512 reuses all 24 M8 FFNs, attention normalization fusion and FFN state commit, without recompiling
-NBGs or duplicating weights. Both same-boot bounded requests passed original tolerances, unwritten-KV
-zero checks, release, full kernel and 10 s observation:
+C512 复用全部 24 个 M8 FFN、注意力归一化融合和 FFN 状态提交，无需重编 NBG 或复制权重。
+同次启动中的两个限定请求都通过原容差、未写入 KV 零值、释放、完整内核及 10 s 观察检查。
 
-| Capacity, input→output | Preparation | TTFT | Actual output | Decode | SYSTEM peak |
+| 容量及输入→输出 | 准备 | TTFT | 实际输出 | 解码 | SYSTEM 峰值 |
 |---|---:|---:|---:|---:|---:|
-| C512, 96→16 | 148.127 s | 70.261 s | 0.184288 token/s | 0.905794 token/s | 1612.617 MiB |
-| C512, 241→16 | 146.059 s | 175.641 s | 0.083262 token/s | 0.907773 token/s | 1612.617 MiB |
+| C512，96→16 | 148.127 s | 70.261 s | 0.184288 token/s | 0.905794 token/s | 1612.617 MiB |
+| C512，241→16 | 146.059 s | 175.641 s | 0.083262 token/s | 0.907773 token/s | 1612.617 MiB |
 
-Compared with the 11-10 C128 96→16 result (69.745 s / 0.185252 token/s), TTFT increased about 0.74%
-and actual output fell about 0.52%; a single sample does not establish regression. SYSTEM peak rose
-7.781 MiB; KV itself grew from 1.5 to 6 MiB. Long-request minimum Linux availability was 282.012 MiB.
-Increasing input from 96 to 241 tokens made TTFT about 2.50× longer, with nearly unchanged decode.
-Token-by-token prefill dominates long requests. The 241→16 run consumes 256 positions, not full C512
-capacity. Evidence: `qwen-context-512-20261110/comparison.json`; the long CPU reference ran alongside
-the short board test.
+与 11-10 的 C128 96→16 结果（69.745 s / 0.185252 token/s）相比，TTFT 增加约 0.74%，实际输出降低约 0.52%，单个样本不能证明性能退化。
+SYSTEM 峰值增加 7.781 MiB，KV 本身从 1.5 增至 6 MiB。长请求中 Linux 最低可用内存为 282.012 MiB。
+输入从 96 增至 241 个 token 后，TTFT 约为此前的 2.50×，解码几乎不变。逐 token 预填充占长请求的主要耗时。
+241→16 运行消耗 256 个位置，未用满 C512。证据见 `qwen-context-512-20261110/comparison.json`。
+长请求的 CPU 参考与短请求的板测同时进行。
 
-On 11-12 the updated deployment passed two 241→16 requests in one process at C512. Mean TTFT
-was 176.494 s; 32 outputs over 386.315 s gave 0.082834 token/s, with 0.900147 token/s post-first-token
-decode. Both generations and all collected reset snapshots matched bitwise. A separate 512-input
-request filled every KV position, returned the matching first token and stopped with `capacity`
-before another consume; TTFT was 373.757 s. Hidden/recurrent state and full written KV matched
-the existing CPU tolerances. This boundary probe is not an ordinary output-throughput benchmark.
-Preparation took 145.653/146.470 s, sampled SYSTEM peaks were 1612.620/1612.617 MiB, and Linux
-availability stayed above 291 MiB. Both released pools/owners/GFP and passed complete kernel and
-10 s checks. This is bounded repetition and full-capacity coverage, not hours of stability testing.
-Evidence: `qwen-release-acceptance-20261112/acceptance.json`.
+11-12 更新后的部署在同一个进程中通过两次 C512 241→16 请求。
+平均 TTFT 为 176.494 s，386.315 s 内生成 32 个输出，速率 0.082834 token/s，首 token 后解码为 0.900147 token/s。
+两次生成及所有采集的重置快照逐位一致。另一次输入 512 个 token 的请求填满所有 KV 位置，返回匹配的首个 token，在再次消费 token 前以 `capacity` 停止。
+TTFT 为 373.757 s。隐藏状态、递归状态和完整已写 KV 均符合现有 CPU 容差。这项边界探针不用于常规输出吞吐基准测试。
+准备分别耗时 145.653/146.470 s，SYSTEM 采样峰值分别为 1612.620/1612.617 MiB，Linux 可用内存始终高于 291 MiB。
+两次运行的内存池、持有者和 GFP 资源均释放，通过完整内核和 10 s 检查。仅覆盖有限次数重复和满容量，未做数小时稳定性测试。
+证据见 `qwen-release-acceptance-20261112/acceptance.json`。
 
-In the earlier 11-09 two-turn test, output matched CPU but the second answer omitted the rice
-question: numerical acceptance is not answer quality or speculative acceptance. Original pipeline
-tolerances remain; strict FP32
-state differences in M4/M8 DeltaNet are recorded separately. M8 model SYSTEM peak is about
-1604.836 MiB; the two-layer DeltaNet candidate adds about 55.8 MiB during execution. Expanding to all
-18 layers was initially estimated at 1347.632 MiB const and about 2043 MiB physical runtime use.
-The later authorized full-coverage trial below passed with a temporary const-policy exception,
-but only 6.265 MiB physical pool headroom. Shared state output is not shared weights.
+在更早的 11-09 两轮测试中，输出与 CPU 匹配，但第二个回答漏掉了米饭问题。通过数值验收并不能证明回答质量或推测解码接受率。
+保留原流水线容差，单列 M4/M8 DeltaNet 在严格 FP32 检查下的状态差异。
+M8 模型 SYSTEM 峰值约为 1604.836 MiB，双层 DeltaNet 候选在执行期间增加约 55.8 MiB。
+初步估算扩至全部 18 层需 1347.632 MiB 常量，运行时物理内存占用约 2043 MiB。
+下文后续获准的完整覆盖试验在临时放宽常量限制后通过，但物理池只剩 6.265 MiB 余量。共享状态输出不代表共享权重。
 
-**Graph-boundary lesson:** adding state-copy source/destination as external ports of the FFN wrapper
-produced Inf hidden values and zero token selection. Keeping the original two inputs/one output with
-fixed internal copy bindings passed. Ordering, lifetimes and port permutations are execution contracts,
-not cleanup details. Evidence: `qwen-ffn-state-diagnosis-20261110/`,
-`qwen-block-progress-20261110/`, `qwen-shared-state-output-20261110/`.
+**图边界的影响。** 将状态复制的源和目标暴露为 FFN 封装的外部端口时，隐藏状态出现 Inf，选出的 token 为零。保持原来的两个输入和一个输出，固定内部复制绑定后通过。
+顺序、生命周期和端口排列都会影响执行，必须按约定保持。证据见 `qwen-ffn-state-diagnosis-20261110/`、
+`qwen-block-progress-20261110/` 和 `qwen-shared-state-output-20261110/`。
 
-### Retained conversation state
+<a id="retained-conversation-state"></a>
 
-The 11-12 C512 diagnostic used the formal M8 FFN combination and one model instance for
-reset/replay turn 1, reset/replay turn 2, reset turn 1, then retained turn 2. Both turns matched the
-CPU tokens and ended at EOS: 28→20 and 72→36. Each two-turn sequence generated 56 tokens.
+### 保留对话状态
 
-| Mode | Mean TTFT | Total generation time | Actual output | Decode |
+11-12 的 C512 诊断采用正式 M8 FFN 组合，在同一模型实例中依次执行重置并回放第 1 轮、重置并回放第 2 轮、重置后执行第 1 轮、保留历史执行第 2 轮。
+两轮 token 都与 CPU 一致，均在 EOS 结束，分别为 28→20 和 72→36。每组两轮生成 56 个 token。
+
+| 模式 | 平均 TTFT | 生成总耗时 | 实际输出 | 解码 |
 |---|---:|---:|---:|---:|
-| Clear and replay | 36.320 s | 132.501 s | 0.422639 token/s | 0.902105 token/s |
-| Retain exact history | 19.640 s | 98.943 s | 0.565982 token/s | 0.905067 token/s |
+| 清空后回放 | 36.320 s | 132.501 s | 0.422639 token/s | 0.902105 token/s |
+| 完整保留原历史 | 19.640 s | 98.943 s | 0.565982 token/s | 0.905067 token/s |
 
-Second-turn TTFT fell 52.021→18.495 s (64.45%); aggregate output throughput improved 33.92%.
-The gain avoids repeated prompt processing, not faster decode kernels. Preparation was 146.116 s,
-SYSTEM peak 1612.617 MiB, minimum Linux availability 291.387 MiB, application const/nonconst peaks
-930.435/623.907 MiB. No runtime KV Verify occurred. Collected layer-23 hidden/KV and layer-22
-recurrent snapshots matched CPU tolerances; retained versus replay snapshots matched bitwise.
-Release, full kernel and 10 s checks passed. This validates two turns, not arbitrary conversations
-or speculative rollback. No new hang or storage fault occurred.
+第二轮 TTFT 从 52.021 降至 18.495 s（下降 64.45%），总体输出吞吐提高 33.92%。收益来自避免重复处理提示词，未观察到解码内核加速。
+准备耗时 146.116 s，SYSTEM 峰值 1612.617 MiB，Linux 最低可用内存 291.387 MiB，应用常量和非常量峰值分别为 930.435/623.907 MiB。
+运行时没有执行 KV Verify。采集的第 23 层隐藏状态和 KV 快照及第 22 层递归状态快照都符合 CPU 容差。保留历史与回放的快照逐位一致。
+释放、完整内核和 10 s 检查通过。仅验证两轮，未覆盖任意长度对话或推测解码回退。没有新卡死或存储故障。
 
-`Model::generate(..., HistoryMode::Retain)` reuses model-owned KV, recurrent and convolution state
-and requires the unchanged full token prefix. The next prompt includes the previous final output,
-which has not yet been consumed. Here 47 positions were committed after turn 1, so turn 2 processed
-25 additional tokens rather than replaying all 72. Preserve raw generated/template tokens; rendering
-the text history again can omit the empty non-thinking template prefix and invalidate reuse.
-Default generation still resets; the persistent CLI/protocol remains deferred.
+`Model::generate(..., HistoryMode::Retain)` 复用模型持有的 KV、递归状态和卷积历史，要求完整 token 前缀保持不变。
+下一条提示词包含尚未消费的上一轮末输出。本例在第 1 轮后已提交 47 个位置，因此第 2 轮只处理新增的 25 个 token，省去对全部 72 个 token 的回放。
+保留原始生成和模板 token。重新渲染文本历史可能遗漏非思考模式的空模板前缀，导致无法复用。默认生成仍会重置，常驻 CLI 和协议暂缓。
 
-Attention reset is a **logical length reset**, not physical zeroing. The initial diagnostic oracle
-incorrectly required a zero stale suffix after the long→short reset. Saved evidence instead proves
-the written 47-position prefix matches the first turn, positions 47–106 retain exactly the previous
-request's masked bytes, and the never-written suffix is zero. No tolerance or model code was changed
-to resolve this oracle mismatch, and no board rerun was needed. The earlier missing-oracle-file
-packaging failure and initial comparison are preserved in local incident records and evidence.
-Evidence: `qwen-release-acceptance-20261112/{acceptance.json,conversation-complete-test/}`; the
-diagnostic entry changes request sequencing only and is retained under ignored evidence paths.
+注意力重置只**重置逻辑长度**，不会将物理内存清零。初始诊断参考错误地要求长请求重置为短请求后，过期后缀必须全零。
+留存证据表明，已写入的 47 个位置前缀与第一轮相同，位置 47–106 完整保留了上一请求被掩码屏蔽的字节，从未写入的后缀为零。解决此参考不匹配问题无需更改容差或模型代码，也未重新上板。
+此前因缺少参考文件导致的打包失败及首次比较均保留在本机事故记录和证据中。
+见 `qwen-release-acceptance-20261112/{acceptance.json,conversation-complete-test/}`。
+诊断入口只改变了请求顺序，保存在未纳入版本控制的证据目录下。
 
-## Current bottlenecks and candidate results
+<a id="current-bottlenecks-and-candidate-results"></a>
 
-On 11-10, the two-layer M8 DeltaNet + all-layer M8 FFN candidate was profiled on 96→16 using
-in-memory timing off/on/off, excluding preparation/snapshots/logging. Off runs took 83.028/83.262 s;
-on took 83.309 s, +0.198% over their mean, below the off-run span of 0.282%. Tokens and four snapshots
-matched bitwise; execution/release/kernel/10 s checks passed. This measures SDK calls and explicit IO,
-not device pipeline counters; RunGraph time cannot be assigned wholly to movement or waiting.
+## 当前瓶颈和候选结果
 
-| Segment | Before first token: 66.465 s | Following 15 steps: 16.844 s |
+11-10 在 96→16 请求上，对两层 M8 DeltaNet + 全部层 M8 FFN 候选使用关/开/关的内存计时，排除准备、快照和日志。
+两次关闭时耗时 83.028/83.262 s，开启时为 83.309 s，相对关闭时均值变化 +0.198%，小于两次关闭时的差幅 0.282%。
+token 和四份快照逐位一致，执行、释放、内核及 10 s 检查通过。测量覆盖 SDK 调用和显式 IO，没有设备流水线计数器数据。不能把 RunGraph 耗时全部算作搬运或等待。
+
+| 环节 | 首 token 前共 66.465 s | 随后 15 步共 16.844 s |
 |---|---:|---:|
-| Remaining 16 token-by-token DeltaNet layers | 33.434 s (50.30%, 1536 calls) | All 18 layers: 6.023 s (35.76%, 270 calls) |
-| Independent state copy | 14.873 s (22.38%, 1344 calls) | Included in FFN wrapper |
-| Two M8 DeltaNet layers | 2.630 s (3.96%, 24 calls) | Not used |
-| Attention input projections / rotary positions | 5.478 s (8.24%) | 0.910 s (5.40%) |
-| Attention reads / output projection | 5.461 s (8.22%) | 0.837 s (4.97%) |
-| FFN wrapper including state commit | 2.795 s (4.21%) | 3.760 s (22.32%) |
-| Language-model output head | 0.320 s (0.48%) | 4.811 s (28.56%) |
-| Explicit decoder IO + mapped KV | 0.370 s (0.56%) | 0.163 s (0.97%) |
+| 其余 16 个逐 token 执行的 DeltaNet 层 | 33.434 s（50.30%，1536 次调用） | 全部 18 层为 6.023 s（35.76%，270 次调用） |
+| 独立复制状态 | 14.873 s（22.38%，1344 次调用） | 包含在 FFN 封装中 |
+| 两个 M8 DeltaNet 层 | 2.630 s（3.96%，24 次调用） | 未使用 |
+| 注意力输入投影和旋转位置编码 | 5.478 s（8.24%） | 0.910 s（5.40%） |
+| 注意力读取和输出投影 | 5.461 s（8.22%） | 0.837 s（4.97%） |
+| 含状态提交的 FFN 封装 | 2.795 s（4.21%） | 3.760 s（22.32%） |
+| 语言模型输出头 | 0.320 s（0.48%） | 4.811 s（28.56%） |
+| 解码器显式 IO + 映射 KV | 0.370 s（0.56%） | 0.163 s（0.97%） |
 
-The remainder includes embedding/final normalization; uncovered time is 0.155/0.037 s. FFN wrapper
-time is not pure matrix multiplication. Each independent commit copies a logical 1.047 MiB in an
-average 11.07 ms, about 1407 MiB cumulatively; actual internal traffic is unknown. Token-by-token
-DeltaNet and independent commits account for 72.68% before the first token. Eliminating only commits
-has a mathematical TTFT ceiling of 22.38%, not a several-fold end-to-end gain.
+其余部分包括嵌入和最终归一化，未覆盖时间为 0.155/0.037 s。FFN 封装耗时还包含矩阵乘法以外的工作。
+每次独立提交逻辑复制 1.047 MiB，平均 11.07 ms，累计约 1407 MiB。内部实际流量未知。
+逐 token 执行的 DeltaNet 与独立提交占首 token 前时间的 72.68%。只消除提交耗时，理论上 TTFT 最多降低 22.38%，无法使端到端速度提高数倍。
 
-### Memory attribution
+<a id="memory-attribution"></a>
 
-Initialization ownership snapshots show 976.283 MiB application const + 611.059 MiB nonconst =
-1587.342 MiB resident. Weight/NBG accounting is about 1545.288 MiB:
+### 内存占用构成
 
-| Component | Accounted size |
+初始化时按所有权统计的快照显示，应用常量 976.283 MiB + 非常量 611.059 MiB = 常驻 1587.342 MiB。权重和 NBG 合计约 1545.288 MiB。
+
+| 组件 | 计入大小 |
 |---|---:|
-| Shared embedding/head | 485 MiB |
-| Original attention weights | 84.006 MiB |
-| 18 M1 DeltaNet NBGs | 362.921 MiB |
-| 24 M8 FFN NBGs | 566.753 MiB |
-| Two extra M8 DeltaNet NBGs | 46.419 MiB |
-| Other constants | 0.191 MiB |
-| Double-buffered recurrent state | 36 MiB |
-| Double-buffered convolution history | 1.688 MiB |
-| C128 attention KV | 1.5 MiB |
-| Other ordinary tensors | 2.865 MiB |
+| 嵌入和输出头共享权重 | 485 MiB |
+| 原注意力权重 | 84.006 MiB |
+| 18 个 M1 DeltaNet NBG | 362.921 MiB |
+| 24 个 M8 FFN NBG | 566.753 MiB |
+| 额外两个 M8 DeltaNet NBG | 46.419 MiB |
+| 其他常量 | 0.191 MiB |
+| 双缓冲递归状态 | 36 MiB |
+| 双缓冲卷积历史 | 1.688 MiB |
+| C128 注意力 KV | 1.5 MiB |
+| 其他普通张量 | 2.865 MiB |
 
-NBG accounting conservatively covers files/source weights, not bytewise internal allocations. SYSTEM
-sampling constrains extra SDK workspace/copies. Duplicate DeltaNet weights, not KV, currently limit
-batch coverage. Shared head does not allocate another 485 MiB vocabulary matrix.
+NBG 按文件和源权重保守估算，无法逐字节确定内部分配。SYSTEM 采样可用于约束 SDK 额外工作区和副本的大小。
+当前批量处理覆盖范围主要受重复的 DeltaNet 权重限制，KV 尚未成为主要限制。共享输出头无需另分配一份 485 MiB 的词表矩阵。
 
-### Shared projections and decode candidates
+<a id="shared-projections-and-decode-candidates"></a>
 
-These serial tests followed recovery controls. Final accepted runs released resources and passed
-full kernel/10 s checks. Keep the initial two Verify rejections and trailing head-control preparation
-timeout as failures, even though revisions later passed. Formal defaults are unchanged.
+### 共享投影与解码候选
 
-| Single-layer candidate | Prefill collection | M1 continuation collection | SYSTEM resident | Decision |
+完成恢复对照后串行执行这些测试。最终通过验收的运行均释放资源，通过完整内核及 10 s 检查。即使后续修订通过，仍要将最初两次 Verify 被拒及末尾输出头对照的准备超时记为失败。
+正式默认配置未变。
+
+| 单层候选 | 一组预填充耗时 | 一组 M1 续写耗时 | SYSTEM 常驻 | 判断 |
 |---|---:|---:|---:|---|
-| Shared input/output projections; separate M1/M8 recurrence | 1.497→1.662 s | 0.524→0.712 s | 51.701→34.273 MiB | Saves memory, slower. |
-| Also fuse output projection and state commit | 1.496→1.579 s | 0.523→0.594 s | 51.701→34.277 MiB | Recovers some submission cost; not integrated. |
-| CPU mapped state copy | 3.136→4.399 s | 0.531→0.754 s | Both 51.576 MiB | Rejected. |
+| 输入和输出投影共享，M1/M8 分别执行递归 | 1.497→1.662 s | 0.524→0.712 s | 51.701→34.273 MiB | 节省内存，速度下降。 |
+| 进一步融合输出投影与状态提交 | 1.496→1.579 s | 0.523→0.594 s | 51.701→34.277 MiB | 降低部分提交成本，未集成。 |
+| 在 CPU 上映射复制状态 | 3.136→4.399 s | 0.531→0.754 s | 均为 51.576 MiB | 不采用。 |
 
-Collections use 96 prefill rows followed by 16 M1 steps. Projection baselines use M8 prefill; the
-CPU-copy baseline uses M1. Do not mix baselines or call these output throughput. All passed original
-pipeline tolerance; shared projections had two strict-state outliers after M1, maximum 0.0004578,
-without relaxed thresholds. CPU copy also passed strict tolerance. Shared constants fell
-43.355→23.392 MiB per layer; all-18-layer const of 987.993 MiB is an untested extrapolation.
-Projection/commit fusion keeps original NBG ports and internal DATACONVERT bindings. Its M1 is
-about 16.5% faster than separate submission, but 13.7% slower than original M1; this does not prove
-hardware parallelism.
+每组先预填充 96 行，再执行 16 个 M1 步。投影基线使用 M8 预填充，CPU 复制基线使用 M1。不能混用基线或把这些测量称为输出吞吐。各方案均通过原流水线容差检查。
+共享投影在 M1 后的严格状态检查中出现两个离群值，最大为 0.0004578，未放宽阈值。CPU 复制也通过严格容差。
+共享方案每层常量从 43.355 降至 23.392 MiB，全部 18 层常量为 987.993 MiB 只是未经测试的推算。
+融合投影和提交后保留原 NBG 端口及内部 DATACONVERT 绑定。其 M1 比分别提交快约 16.5%，但比原始 M1 慢 13.7%。不能据此证明硬件并行。
 
-An isolated layer-zero DeltaNet test used identical projected inputs and a nonzero initial state,
-two eight-row blocks, then one unchanged FP32-recurrence M1 step. Over 12 timed M8 calls per
-configuration, FP32 controls averaged 105.81/104.90 ms and agreed bitwise. Lowering the recurrence
-math to FP16 with FP32 state ports took 29.29 ms. The compiler also changed the GEMM implementation.
-State passed the pipeline tolerance but pre-projection gated activations failed (maximum absolute
-difference 0.3035 from the device control). Broad FP16 compilation took 28.90 ms and produced
-nonfinite activations. Both candidates remain diagnostic. Times cover only recurrence RunGraph;
-host transfers, projections, and full-model inference are outside the measurement.
+独立的第零层 DeltaNet 测试使用相同投影输入和非零初始状态，先运行两个八行块，再执行一个保持原 FP32 递归的 M1 步。
+各配置计时 12 次 M8 调用，两组 FP32 对照平均 105.81/104.90 ms，结果逐位一致。将递归运算降为 FP16 且状态端口保持 FP32 时耗时 29.29 ms。
+编译器同时改变了 GEMM 实现。状态通过流水线容差，投影前门控激活未通过，与设备对照的最大绝对差为 0.3035。更大范围采用 FP16 编译时耗时 28.90 ms，激活出现非有限值。
+两种候选仅供诊断。计时仅含递归 RunGraph，不含主机传输、投影和整模推理。
 
-Lowering only the joint recurrent-state read MatMul to FP16 kept the state update and gate
-calculation in FP32. It averaged 69.74 ms per eight rows (1.51× the FP32 rate). Against the same
-device control, both block-end states and the M1 continuation passed pipeline tolerances, but
-8 and 15 of 16,384 gated values in the two blocks exceeded tolerance. This variant remains
-diagnostic.
+仅将联合读取递归状态的 MatMul 降为 FP16 时，状态更新和门控计算保留 FP32。每八行平均 69.74 ms，速率为 FP32 的 1.51×。
+与同一设备对照比较，两个块末状态和 M1 续写均通过流水线容差，但两块各 16,384 个门控值中分别有 8 个和 15 个超差。该变体仅供诊断。
 
-Intermediate outputs reproduced both blocks' original gated activations, recurrent state and
-convolution history bitwise. At all 23 gated outliers, the FP16 joint MatMul already returned
-signed zero on the query read. Across 32,768 query reads the FP32 control had 14,008 nonzero
-values below the FP16 normal threshold (2⁻¹⁴); the candidate had no nonzero values below it.
-RMS normalization amplified the pre-normalization differences at the outliers by 729–998×,
-with identical gate factors. This is consistent with subnormal flushing on the compiled read
-path; the measurement does not distinguish accumulation, conversion, or result storage.
+引出中间输出后，两个块的门控激活、递归状态和卷积历史都与原结果逐位一致。在全部 23 个门控离群位置，FP16 联合 MatMul 读取查询时就已返回带符号零。
+32,768 次查询读取中，FP32 对照有 14,008 个非零值低于 FP16 正规数下限（2⁻¹⁴），候选没有低于该下限的非零值。
+门控因子相同，RMS 归一化将离群位置在归一化前的差异放大 729–998×。这一现象与编译后的读取路径将次正规数置零相符，测量无法区分差异出在累加、转换还是结果存储。
 
-Scaling the joint query/key operand by 256 before the FP16 MatMul and multiplying the widened
-result by 1/256 cleared all 23 gated outliers on those two blocks. No new pipeline outliers
-appeared; both block-end states and the subsequent original M1 step passed pipeline tolerance.
-Strict fixed-input checks still had isolated differences. Without intermediate taps, the scaled
-graph averaged 70.22 ms over 12 eight-row calls versus 69.74 ms unscaled and 105.36 ms for FP32.
-This covers only the first layer and the two tested blocks.
+在 FP16 MatMul 前将联合查询/键操作数放大 256 倍，再将扩展精度后的结果乘以 1/256，两个块的 23 个门控离群值均消失。
+流水线未出现新离群值，两个块末状态及随后的原始 M1 步均通过流水线容差。严格的固定输入检查仍有个别差异。
+未引出中间结果时，缩放图在 12 次八行调用中平均耗时 70.22 ms，未缩放为 69.74 ms，FP32 为 105.36 ms。仅覆盖第一层和所测的两个块。
 
-With input normalization and both projection stages restored to the first-layer M8 graph, the
-same two blocks took 109.45 ms per block with FP32 reads and 73.06 ms with scaled FP16 reads
-(12 timed calls each). Both block outputs, recurrent states and the continuation through the
-original complete M1 passed pipeline tolerances against the CPU and device controls. Maximum
-hidden-output differences from the device control were 0.00178, 0.00253 and 0.00049 at steps
-8, 16 and 17.
+在首层 M8 图中恢复输入归一化和两段投影后，仍用同样的两个块。每种配置计时 12 次，FP32 读取每块耗时 109.45 ms，缩放后的 FP16 读取耗时 73.06 ms。
+两个块的输出和递归状态、接入原完整 M1 的续写都通过 CPU 和设备对照的流水线容差。
+第 8、16 和 17 步隐藏输出与设备对照的最大差分别为 0.00178、0.00253 和 0.00049。
 
-On the 96-input/16-output C128 request, replacing only the first complete M8 DeltaNet reduced
-prefill from 38.74 to 38.34 s and TTFT from 39.08 to 38.67 s. Twelve blocks predict a saving of
-0.44 s from the layer timings, close to the observed 0.40 s. Actual output rates were 0.2874 and
-0.2888 token/s. Both runs matched all 16 reference tokens and passed hidden, recurrent and KV
-checks. The sampled SYSTEM pool peak increased from 2041.16 to 2041.98 MiB out of 2048 MiB.
-These are single-request observations per variant. The original deployment remains the fallback.
+在输入 96 个、输出 16 个 token 的 C128 请求上，仅替换首个完整 M8 DeltaNet，预填充从 38.74 降至 38.34 s，
+TTFT 从 39.08 降至 38.67 s。按层耗时推算，十二个块可节省 0.44 s，接近实测的 0.40 s。实际输出速率分别为 0.2874 和 0.2888 token/s。
+两次运行的 16 个 token 均匹配参考，隐藏状态、递归状态和 KV 检查通过。在 2048 MiB 的 SYSTEM 池中，采样峰值从 2041.16 增至 2041.98 MiB。
+每个变体仅测一次请求。原部署保留为备用方案。
 
-With 640 MiB Linux and a 2176 MiB SYSTEM pool, the same 96/16 request passed all original CPU
-checks with zero, two and four scaled M8 layers. Four reduced TTFT from 39.31 to 37.80 s and
-increased actual output from 0.2856 to 0.2941 token/s. With eight, TTFT reached 36.05 s and all
-16 tokens still matched, but one of 56,832 visible keys and one of 56,832 visible values in the
-last attention layer exceeded tolerance. Its driver-recorded SYSTEM peak was 2052.48 MiB.
+Linux 使用 640 MiB、SYSTEM 池为 2176 MiB 时，同一 96/16 请求在零层、两层和四层 M8 使用缩放时均通过原 CPU 检查。
+四层方案使 TTFT 从 39.31 降至 37.80 s，实际输出从 0.2856 增至 0.2941 token/s。
+使用八层时 TTFT 为 36.05 s，16 个 token 仍全部匹配，但最后一个注意力层的 56,832 个可见键和 56,832 个可见值中各有一个超差。
+驱动记录的 SYSTEM 峰值为 2052.48 MiB。
 
-Scaling all 18 DeltaNet prefill layers on this request reduced TTFT from 39.31 to 31.84 s and
-generation time from 56.02 to 48.51 s (0.2856 to 0.3298 output token/s). M1 decode remained
-near 0.90 token/s. The SYSTEM high-water mark rose from 2045.98 to 2060.61 MiB. All 16 greedy
-tokens matched the CPU reference. Against the original tolerances, 3 of 262,144 recurrent-state
-elements and 8 of 56,832 visible keys failed, reaching 1.38 and 1.29 times their elementwise
-limits. Final hidden and visible values passed. This single-request diagnostic does not establish
-long-context or multi-turn accuracy.
+同一请求的 18 个 DeltaNet 预填充层全部使用缩放后，TTFT 从 39.31 降至 31.84 s，生成时间从 56.02 降至 48.51 s，
+实际输出从 0.2856 增至 0.3298 token/s。M1 解码仍约为 0.90 token/s。SYSTEM 历史峰值从 2045.98 增至 2060.61 MiB。
+全部 16 个贪心 token 匹配 CPU 参考。按原容差，262,144 个递归状态元素中 3 个、56,832 个可见键中 8 个未通过，
+误差最高分别为对应元素上限的 1.38 和 1.29 倍。最终隐藏状态及可见值通过。这次单请求诊断不能证明长上下文或多轮精度。
 
-At capacity 512 with a 64-token output cap, the original and all-18 scaled variants produced
-identical dinner invitations for a 96-token prompt. With 250 input tokens, outputs first differed
-at token 37 ("the perfect way" versus "a great way") and matched again from token 39 through 64.
-All four runs reached the cap. TTFT fell from 39.01 to 32.13 s and from 102.13 to 82.73 s,
-respectively. Actual output rates rose from 0.590 to 0.628 and from 0.373 to 0.420 token/s.
-Both variants missed the exact dinner start time in both prompts. Scaled state snapshots exceeded
-the original numerical tolerances in both runs.
+在容量 512、输出上限 64 个 token 时，原始方案和全部 18 层缩放方案对 96 个 token 的提示词生成了相同的晚餐邀请。
+输入 250 个 token 时，输出首次在第 37 个 token 出现差异（"the perfect way" 与 "a great way"），第 39 至 64 个 token 又一致。
+四次运行均达到上限。两种长度的 TTFT 分别从 39.01 降至 32.13 s、从 102.13 降至 82.73 s，实际输出速率分别从 0.590 增至 0.628、
+从 0.373 增至 0.420 token/s。两种方案在两条提示词中都没答准晚餐开始时间。缩放方案的状态快照在两次运行中都超出原数值容差。
 
-Retain both deployments. Use the original FP32 state reads as the numerical baseline and fallback.
-Use the 18-layer scaled FP16 state reads for lower prefill latency. Both use the same M1 decode
-path. The observed rounding and wording differences are an accepted trade-off for the scaled
-deployment; keep reporting them against the original tolerances.
+保留两种部署。原 FP32 状态读取作为数值基线和备用方案。降低预填充延迟时使用 18 层缩放 FP16 状态读取。两者采用相同的 M1 解码路径。
+缩放部署已接受观测到的舍入和措辞差异，仍需按原容差报告。
 
-### Complete-block Qwen prefill
+<a id="complete-block-qwen-prefill"></a>
 
-The standard JSON/C++ entry offers complete eight-token (M8) DeltaNet graphs for all 18
-linear-attention layers; original M1 graphs remain resident for decode/tails and as the default
-fallback. All 24 FFNs use M8. Shared FCL projections/head, mapped KV, fused normalization,
-shared residual blocks and FFN state commits remain enabled; unnecessary intermediate outputs
-are not republished. M1/M8 sequentially write shared next-state tensors, distinct from their
-current-state inputs. FFN commits once per block; this is not in-place or parallel recurrence.
+### Qwen 完整块预填充
 
-The complete graphs embed projection weights again. Their explicit SoC profile permits
-1408 MiB const / 1024 MiB nonconst; other configurations retain separate 1024 MiB caps.
-Neither const flags nor driver pools change. The original tokenwise model remains available.
+标准 JSON/C++ 入口为全部 18 个线性注意力层提供完整八 token（M8）DeltaNet 图。原 M1 图继续常驻，用于解码、尾块处理和默认回退。
+全部 24 个 FFN 使用 M8。保留共享 FCL 投影和输出头、映射 KV、融合归一化、共享残差块及 FFN 状态提交，不再发布不必要的中间输出。
+M1/M8 按顺序写入共享的下一状态张量，当前状态输入使用不同张量。FFN 每块提交一次，不执行原地或并行递归。
 
-EP/SoC builds and offline contracts pass. The 11-14 formal process passed two C512 241→16
-requests: CPU acceptance, bitwise diagnostic/state and reset comparisons, release and complete
-kernel/10 s observation. No runtime KV revalidation occurred. Historical fault markers remain
-under an explicitly authorized soft-restart diagnostic exception; this does not establish
-general storage recovery or waive new-fault checks.
+完整图再次内嵌投影权重。这一显式 SoC 配置允许常量 1408 MiB、非常量 1024 MiB。C128 M16 配置另有预算。常量标志和驱动内存池均不变。原逐 token 模型仍可用。
 
-| Accepted complete-block workload | Preparation | Prefill | TTFT | Generation wall time | Actual output | Post-first-token decode |
+EP/SoC 构建及离线接口测试通过。11-14 正式进程通过两次 C512 241→16 请求，包括 CPU 验收、诊断和状态及重置结果的逐位比较、释放、完整内核及 10 s 观察。
+运行时没有重复验证 KV。此次仅获明确批准在保留历史故障标记的情况下进行软重启诊断，不能据此认定存储已全面恢复，也不能免除新故障检查。
+
+| 已验收的完整块负载 | 准备 | 预填充 | TTFT | 生成总耗时 | 实际输出 | 首 token 后解码 |
 |---|---:|---:|---:|---:|---:|---:|
-| C128, 96→16 | 163.504 s | 39.274 s | 39.610 s | 56.326 s | 0.284059 token/s | 0.897342 token/s |
-| C512, 96→16 | 164.716 s | 39.022 s | 39.355 s | 56.134 s | 0.285030 token/s | 0.893927 token/s |
-| C512, 241→16 | 163.931 s | 98.611 s | 98.948 s | 115.656 s | 0.138342 token/s | 0.897772 token/s |
-| Formal C512, 2 × 241→16, mean | 165.098 s, once | 98.468 s | 98.800 s | 115.530 s | 0.138492 token/s | 0.896593 token/s |
-| C512, 496→16 | 164.296 s, shared process | 202.654 s | 202.982 s | 219.906 s | 0.072758 token/s | 0.886317 token/s |
-| ↳ reset, 512→1 capacity stop | same process | 209.008 s | 209.328 s | 209.328 s | 0.004777 token/s | Not applicable |
-| ↳ reset, 96→16 | same process | 39.294 s | 39.626 s | 56.454 s | 0.283417 token/s | 0.891378 token/s |
+| C128，96→16 | 163.504 s | 39.274 s | 39.610 s | 56.326 s | 0.284059 token/s | 0.897342 token/s |
+| C512，96→16 | 164.716 s | 39.022 s | 39.355 s | 56.134 s | 0.285030 token/s | 0.893927 token/s |
+| C512，241→16 | 163.931 s | 98.611 s | 98.948 s | 115.656 s | 0.138342 token/s | 0.897772 token/s |
+| 正式 C512，2 × 241→16，均值 | 165.098 s，仅一次 | 98.468 s | 98.800 s | 115.530 s | 0.138492 token/s | 0.896593 token/s |
+| C512，496→16 | 164.296 s，共用进程 | 202.654 s | 202.982 s | 219.906 s | 0.072758 token/s | 0.886317 token/s |
+| ↳ 重置，512→1 达到容量停止 | 同一进程 | 209.008 s | 209.328 s | 209.328 s | 0.004777 token/s | 不适用 |
+| ↳ 重置，96→16 | 同一进程 | 39.294 s | 39.626 s | 56.454 s | 0.283417 token/s | 0.891378 token/s |
 
-Each workload was accepted once. The formal row aggregates 32 outputs over two generations;
-preparation/snapshots are excluded. The full post-ready phase including release was 248.549 s
-within 300 s. Application const/nonconst peaks were 1348.403/623.548 MiB. Sampled SYSTEM/VIRTUAL
-peaks were 2026.689/23.008 MiB (combined 2049.697 MiB); driver SYSTEM high-water was 2030.756 MiB.
-Linux availability stayed above 251.547 MiB. Aggregate timing reproduced the diagnostic within 0.2%.
+各项负载验收一次。正式测试一行汇总两次生成的 32 个输出，不含准备和快照。就绪后含释放的整个阶段耗时 248.549 s，未超过 300 s。
+应用常量和非常量峰值为 1348.403/623.548 MiB。
+SYSTEM/VIRTUAL 采样峰值为 2026.689/23.008 MiB（合计 2049.697 MiB），驱动记录的 SYSTEM 峰值为 2030.756 MiB。
+Linux 可用内存始终高于 251.547 MiB。汇总计时与诊断结果的差异在 0.2% 以内。
 
-The last three rows form a separate resident boundary/reset collection: 503.561 s post-ready
-within an explicitly selected 600 s limit. Earlier tokenwise DeltaNet 241→16 measured TTFT
-176.494 s, output 0.082834 token/s and decode 0.900147 token/s. Complete-block prefill reduced
-TTFT by about 44%, increased actual output by 67%, and left decode essentially unchanged.
-This is a historical comparison, not an interleaved trial or long-duration reliability claim.
+最后三行是另一组常驻模型边界和重置测试。就绪后耗时 503.561 s，未超过显式选择的 600 s 时限。
+此前逐 token 执行 DeltaNet 的 241→16 请求实测 TTFT 为 176.494 s，输出为 0.082834 token/s，解码为 0.900147 token/s。
+完整块预填充使 TTFT 降低约 44%，实际输出提高 67%，解码基本不变。这里使用历史结果比较，未交错运行两种方案，不能据此推断长期可靠性。
 
-**Reset contract:** reset changes visible length, not physical KV contents. Compare the new
-valid prefix to the CPU reference, preserved masked slots to their previous snapshot and
-never-written slots to zero. The original boundary oracle wrongly required physical clearing;
-corrected acceptance of saved evidence required no rerun or tolerance change. Retained-history
-acceptance is recorded below; C1024 remains unvalidated.
+**重置约定。** 重置只改变可见长度，KV 的物理内容保持不变。新的有效前缀与 CPU 参考比较，保留的掩码槽位与上次快照比较，从未写入的槽位与零比较。最初的边界参考错误地要求物理清零。
+修正后使用留存证据完成验收，无需重跑或调整容差。保留历史的验收见下文。C1024 仍未验证。
 
-Evidence under `.cache/runs/`: `qwen-full-block-coverage-20261113/const-trial/`,
-`qwen-full-block-context-512-20261113/`, `qwen-full-block-long-20261113/`,
-`qwen-full-block-boundary-20261113/` (including `reset-review.json`),
-`qwen-release-acceptance-20261112/context-repeat-test/`, `qwen-block-prefill-formal-20261113/`
-and `qwen-block-prefill-soft-restart-20261114/` (`comparison.json`, `native-run/`).
+证据位于 `.cache/runs/` 下的 `qwen-full-block-coverage-20261113/const-trial/`、
+`qwen-full-block-context-512-20261113/`、`qwen-full-block-long-20261113/`、
+`qwen-full-block-boundary-20261113/`（含 `reset-review.json`）、
+`qwen-release-acceptance-20261112/context-repeat-test/`、
+`qwen-block-prefill-formal-20261113/` 和 `qwen-block-prefill-soft-restart-20261114/`（`comparison.json`、
+`native-run/`）。
 
-### Complete-block conversation and bounded repetition
+<a id="four-layer-qwen-decode-graphs"></a>
 
-On 11-14, the same C512 all-18 M8 configuration passed two sequential processes using existing
-requests and CPU references. A cached diagnostic entry changed request sequencing only, reusing
-the committed model libraries. No operator, weight, default configuration or tolerance changed.
+### Qwen 四层解码图
 
-| Request | Input → output tokens | Prefill | TTFT | Generation wall time | Actual output | Post-first-token decode |
-|---|---:|---:|---:|---:|---:|---:|
-| Conversation turn 1, reset | 28→20 | 12.734 s | 13.066 s | 34.198 s | 0.584835 token/s | 0.899109 token/s |
-| Turn 2, retained history | 72→36, 25 new input | 10.513 s | 10.845 s | 49.933 s | 0.720967 token/s | 0.895415 token/s |
-| Turn 2, reset/replay | 72→36 | 29.230 s | 29.558 s | 68.550 s | 0.525164 token/s | 0.897616 token/s |
-| Long, reset | 241→16 | 97.964 s | 98.288 s | 114.840 s | 0.139324 token/s | 0.906238 token/s |
-| Short, reset | 96→16 | 38.904 s | 39.240 s | 55.872 s | 0.286367 token/s | 0.901879 token/s |
-| Long, reset again | 241→16 | 98.375 s | 98.695 s | 115.387 s | 0.138664 token/s | 0.898639 token/s |
+在 SoC 上，每张图按顺序包含三个DeltaNet层和一个全注意力层，各层保留前馈网络、残差和状态更新。
+六张图覆盖24层，将每生成一个 token 的解码器图提交次数从 54 降至 6。
+从相同的真实 96 token M8 提示词状态开始，在最终归一化图内由设备复制状态时，接下来 15 个解码步耗时 13.45 s。
+前后两次层内分图对照分别为 16.76 s 和 16.54 s。若经板上 CPU 复制状态则为 20.89 s。
+全部 16 个贪心 ID 一致，最终隐藏向量、抽样递归状态、KV 和 logit 均通过预先固定的流水线容差。
 
-Conversation turns ended at EOS. Turn 2 reused 47 committed positions, correctly including the
-previous final unconsumed token in the remaining 25-token input. Retained/replay outputs were
-identical. Checked hidden/recurrent/KV snapshots passed the original CPU and comparison tolerances,
-but were not bitwise identical: maximum retained/replay absolute differences were
-0.007813/0.001802/0.026367/0.023438 for hidden/recurrent/K/V. No runtime KV revalidation occurred.
+普通的 1024 MiB 常量预算无法同时容纳六张解码图（计入 951.1 MiB）和现有 M8 预填充产物。
+六张图从空状态逐 token 预填充时，TTFT 为 56.63 s，生成 16 个输出耗时 70.05 s。原批量路径分别为 39.35 s 和 56.11 s。
+解码结果支持将状态保留在设备上。对 96→16 的完整请求，批量路径仍更快。
 
-The first turn was executed once and reused in both logical two-turn summaries. Each mode generated
-56 tokens: retained history took 84.131 s (0.665631 token/s), replay 102.748 s
-(0.545024 token/s). Mean TTFT was 11.955 versus 21.312 s; second-turn TTFT fell 63.3%.
-There were three physical generations, totaling 92 output tokens, not two independent pairs.
-The long/short/long process generated 48 tokens. Both long outputs and checked snapshots matched
-bitwise, reset prefix/stale-suffix checks passed, and long TTFT changed by only +0.41%.
-The 16-token long/short outputs were length-limited, not complete answers.
+<a id="balanced-deltanet-prefill-on-soc"></a>
 
-Both processes peaked at application const/nonconst 1348.403/623.548 MiB and sampled
-SYSTEM/VIRTUAL 2026.689/23.008 MiB (simultaneous combined 2049.697 MiB).
-Minimum Linux availability was 251.516 MiB for conversation and 247.563 MiB for repetition.
-Preparation was 164.336/164.047 s; post-ready phases including release were 170.257/303.630 s,
-within separately preselected 300/360 s limits. Preparation, coarse snapshots and release are
-excluded from generation throughput. Both exited normally, released owners/pools and passed
-complete-kernel plus 10 s observation without new faults. Historical markers remain; this bounded
-acceptance does not establish hours of stability or recovery from future faults.
+### SoC 上采用平衡三角求解的 DeltaNet 预填充
 
-Evidence: `.cache/runs/qwen-complete-block-sessions-20261114/`, with
-`conversation/comparison.json` and `stress/comparison.json` containing actual text, numerical
-checks, timings and memory; each `native-run/` preserves execution and full kernel evidence.
+在 Qwen 第 0 层，用平衡三角求解替代八次串行递归更新，完整 M8 混合器图耗时从 109.43 降至 29.11 ms（各 12 次调用）。
+两张图都包含归一化、投影、因果卷积和门控。导出器要求传递矩阵的平方运算使用两个不同的操作数，因此将其中一个操作数与全一矩阵逐元素相乘。状态端口保留 FP32。
+测试程序每次都上传并回读完整状态，总耗时从 134.31 降至 54.18 ms。正式路径采用不同的交接方式。
 
-### Local endpoint correction
+从非零状态开始的连续两块以及随后一个不变的 M1 续写步，通过 CPU 流水线容差和与设备串行对照的严格比较。与该对照的最大状态差为 0.0000461。
+含 M1 的逻辑载荷分别为 45.30 和 45.29 MiB。同一会话中单独回放注意力并计入 KV 写入，八个 M1 步为 157.46 ms，M8 为 11.13 ms。
+这些测试无法确定整模耗时或精度。
 
-The [C++ correction interface](endpoint-correction.md) separates accepted logical history from
-consumed device state. A revision-bound decision retains an accepted prefix and optionally inserts
-a replacement/bonus token. Full-history continuation retains state; changed history resets and
-replays the corrected prefix. No model graph, default generation behavior, SDK binding, weight
-copy or device snapshot was added. No target model or communication service participates.
+<a id="batched-attention-prefill-on-soc"></a>
 
-On 11-14, one C512 all-18 M8 model instance passed the following serial collection using the
-existing 28-token rice-and-eggs prompt and new CPU references for the corrected prefixes:
+### SoC 上的批量注意力预填充
 
-| Step | Input → generated tokens | New text | Prefill | TTFT | Generation | Response including reset | Actual output |
-|---|---:|---|---:|---:|---:|---:|---:|
-| Initial proposal | 28→4 | `Combine the rice and` | 12.607 s | 12.939 s | 16.311 s | 16.311 s | 0.245230 token/s |
-| Reject all; insert `Try` | 29→2 | ` making a` | 13.524 s | 13.853 s | 14.985 s | 15.124 s | 0.133470 token/s |
-| Accept ` making`; replace ` a` with ` rice` | 31→2 | ` and eggs` | 14.862 s | 15.190 s | 16.318 s | 16.459 s | 0.122561 token/s |
-| Accept both; retain 32 consumed positions | 33→2 | ` together in` | 0.776 s | 1.117 s | 2.213 s | 2.213 s | 0.903931 token/s |
-| Fresh reset/replay of the same prefix | 33→2 | ` together in` | 13.859 s | 14.195 s | 15.292 s | 15.422 s | 0.130791 token/s |
+Qwen C128 输入 96 个、输出 16 个 token 时，18 层 M8 DeltaNet 路径在 DeltaNet 上耗时 23.72 s，
+逐 token 注意力 10.73 s（含 KV 写入 0.060 s），前馈块 3.82 s，嵌入 0.88 s。
+按关/开/关切换计时，预填充分别耗时 38.96/39.16/39.20 s。三次运行生成的 ID 完全一致。
 
-There were 12 physical output tokens; inserted correction tokens are not generated output.
-Generation throughput excludes reset, preparation and coarse snapshots; the response column
-includes reset. The final fresh-replay response is the sum of reset and generation timers.
-Post-first-token decode was 0.912407/0.912331 token/s for the matched final pair, but each has only
-one decode interval: these short correctness fixtures do not establish a new throughput baseline.
-The main measured difference is avoided prefix replay, not a faster decode kernel.
+在相同的 96 行参考隐藏状态上回放首个注意力层，每八行耗时从 154.78 ms（16 次图调用）降至 12.19 ms（一张编译图），包含输入、输出和 KV 写入。
+每个均值取自一次验证后的 36 个块。使用匹配的 M1 历史和独立累积的历史时，输出、键和值均通过固定 FP16 容差。
+独立进程中 SYSTEM 池采样峰值分别为 21.18 和 17.01 MiB。保留 M1 用于解码时，每张新增 M8 图增加 15.69 MiB 常量载荷。
+若无其他改动，剩余 60.17 MiB 常量预算仅能容纳三张。下文整模比较测试了两种 M16 加载策略。
 
-All tokens match the CPU reference. Checked hidden/recurrent/visible-KV snapshots pass original
-tolerances; retained versus fresh-replay maximum absolute differences are
-0.002075/0.001293/0.013672/0.015625 for hidden/recurrent/K/V, not bitwise equality. Masked stale
-KV slots and never-written regions obey the existing reset contract. No runtime KV revalidation
-occurred. CPU tests additionally cover EOS, capacity, replacements/bonus tokens, stale/invalid
-requests, poisoned sessions after callback failure, and recurrence-aware replay equivalence.
+<a id="qwen-prefill-width-comparison"></a>
 
-Preparation was 163.754 s and the complete post-ready phase 83.046 s, within 240/300 s budgets.
-Application const/nonconst peaks stayed 1348.403/623.548 MiB; sampled SYSTEM/VIRTUAL peaks stayed
-2026.689/23.008 MiB. Linux availability stayed above 244.020 MiB. Exit 0, released owners/pools
-and complete kernel/10.032 s observation passed without faults. No automatic retry was used.
-Host CPU tests and EP/SoC builds pass; OPT device correction and long correction sessions remain
-unvalidated. Evidence: `.cache/runs/qwen-local-correction-20261114/trial/comparison.json`,
-`native-run/`, CPU fixtures, deployment audit and final health record in the parent directory.
+### Qwen 预填充宽度比较
 
-### Split-projection findings and limits
+在两个独立上下文中分别测试首个 DeltaNet 和首个注意力混合器，使用相同的 96 行提示词，每种宽度计时三轮。表中列出每 96 行的图耗时 / 含主机传输耗时，单位为 ms。
+DeltaNet 诊断每次调用传输完整状态。注意力耗时包含 KV 写入。
 
-Sharing projection graphs between M1/M8 recurrence saves duplicated embedded weights but did not
-provide a reliable whole-model path. The single-layer 96-row + 16-step collection improved
-3.644→2.453 s (32.7%); prefill improved 46.0% while continuation regressed 46.4%. Existing pipeline
-tolerances passed with recorded stricter-state outliers. Two/four/eight-layer model trials passed
-once, but the identical eight-layer package subsequently failed; coverage is not a safe threshold.
-All 18 layers initialized at 988.490 MiB const / 646.960 MiB nonconst and 1811.321 MiB SYSTEM,
-then failed inference. Do not report failed elapsed time as throughput.
-
-Private state/device copies, mapped handoffs, separate FFN commits and M1-only recurrence with
-or without resident M8 all still hung. The last failed after accepted cold-boot recovery, while
-complete-M8 graphs passed on the same boot. This rejects split projections as a reliable path,
-without proving an internal SDK cause. RunGraph is blocking and static audit found no established
-early free or missing wait. Some recurrence calls returned after about 24 s before a later hang;
-logging changes did not consistently repair it. Do not add arbitrary sleeps/fences or restore
-these variants without a discriminating hypothesis or new SDK/IR support.
-
-Local incident records retain each fault, exact SDK/kernel timeline, identities, evidence paths
-and retry boundaries. Apply the [recovery guide](np101-recovery.md) before another experiment.
-
-### FFN marginal cost and head grouping
-
-The same collection was repeated 32 times, with uploads/readback/logging outside graph timing.
-Hidden output and final committed states matched bitwise. FFN-only omits state update and is diagnostic.
-
-| Path | 384 prefill calls | 512 decode calls | SYSTEM resident |
+| 混合器 | M8 | M16 | M32 |
 |---|---:|---:|---:|
-| FFN with internal commit, surrounding-control mean | 3.747 s | 5.068 s | 28.514 MiB |
-| FFN only | 3.721 s | 4.924 s | 26.418 MiB |
-| FFN + independent commit | 7.590 s | 10.603 s | 26.418 MiB |
+| 平衡三角求解 DeltaNet | 337.53 / 636.00 | 252.64 / 406.47 | 243.97 / 322.28 |
+| 注意力 | 134.78 / 143.75 | 68.46 / 77.51 | 45.12 / 52.39，未通过 |
 
-Removing internal commit changed decode 2.85%, below the 4.26% control span. An isolated copy's
-roughly 10 ms cannot simply be added to fused execution. Focus on still-independent prefill commits.
+DeltaNet 通过 CPU 流水线检查，覆盖随后的一个 M1 步。宽度超过 M16 后，实测总耗时节省大多来自主机传输次数减少。
+注意力须先将以头为主序的结果变形为 [8, rows, 256]，再转置。修正后 M16 通过。
+尽管 M32 的 K/V 与 M8 完全一致且 CPU ONNX 回放通过，但 98,304 个输出元素中仍有 583 个未通过。
 
-Grouping eight→16 vocabulary blocks per head graph, without weight copies, reduced a 16-selection
-collection 5.103→4.787 s with bitwise logits. The following same-boot 96→16 model pair passed original
-numerical/state/KV checks:
+<a id="streamed-and-resident-fp16-prefill-on-soc"></a>
 
-| Metric | Eight blocks/graph | 16 blocks/graph |
+### SoC 上的流式与常驻 FP16 预填充
+
+Qwen C128 的每次 96→16 请求在 18 个 DeltaNet 层和六个注意力层中，每层运行六个 16 行块。
+两种 M16 方案在同一次启动中使用相同二进制，每块调用两次 M8 FFN，使用 FP32 递归状态和 M1 解码。流式方案在请求期间逐张加载图。
+常驻实验在就绪前准备全部 24 张图，常量上限为 1472 MiB。M8 对照取自另一次启动中的两个未插桩请求，SDK、驱动设置、输入和 CPU 参考相同。计时使用板端时钟。
+
+| 指标 | M8 DeltaNet，逐 token 注意力 | 流式 M16 | 常驻 M16 |
+|---|---:|---:|---:|
+| 计时请求数 | 2 | 1 | 3 |
+| 准备至就绪 | 168.67 s | 148.56 s | 166.99 s |
+| 平均预填充耗时，含按需准备 | 39.08 s | 30.35 s | 9.39 s |
+| 平均 TTFT | 39.40 s | 30.68 s | 9.71 s |
+| 平均生成总耗时 | 55.95 s | 47.29 s | 26.29 s |
+| 输出 / 首 token 后解码（token/s） | 0.286 / 0.906 | 0.338 / 0.903 | 0.609 / 0.905 |
+| 逻辑常量 / 非常量峰值（MiB） | 1347.83 / 618.62 | 953.70 / 618.98 | 1453.16 / 618.98 |
+| SYSTEM / VIRTUAL 采样峰值（MiB） | 2041.91 / 0 | 1604.84 / 0 | 2131.12 / 0 |
+| Linux 最低可用内存采样值（MiB） | 149.03 | 158.36 | 152.72 |
+
+每次 M16 请求运行 144 个块，全部 16 个 ID 匹配参考。三次重置历史的请求中，隐藏输出、从零编号的第 22 层递归状态及最终键、值均与流式快照逐字节一致。
+相对 CPU 的最大绝对误差依次为 0.00391、0.00248、0.03369 和 0.03125。全部检查通过，包括未写入 KV 槽位和资源释放。
+驱动记录的 2176 MiB SYSTEM 池最低空闲量为 44.33 MiB。
+
+加载、Setup 和 Verify 在流式方案中每次请求耗时 21.02 s，在常驻方案准备阶段一次耗时 21.20 s。
+两次运行从进程启动到首次生成结束分别为 195.85 和 193.21 s，不含清理。后续常驻请求复用图。
+常驻方案 TTFT 中位数为 9.72 s（9.65–9.78），输出速率中位数为 0.609 token/s（0.607–0.610）。
+常驻预填充平均耗时中，DeltaNet 占 4.60 s，注意力含 KV 占 0.55 s，FFN 占 3.29 s，其他工作占 0.95 s。
+比较仅覆盖一条提示词，未分开测量文件访问与 SDK 准备，也未验证长会话稳定性。
+
+就地验证避免了重传 552,207,202 字节。两次部署检查之间的主机耗时从 146.17 s 降至 57.19 s。此前传输遇到存储超时，不能把差值视作同条件下的加速。
+两次启动中，主机计时间隔均约为板端单调时钟间隔的 1.23 倍。工作流程和模型计时各用自身时钟。
+
+<a id="resident-m16-integration"></a>
+
+### 常驻 M16 集成
+
+集成后的 C128 配置常驻全部 24 张预填充图。重试后通过一次 96→16 请求，预填充耗时 9.38 s，TTFT 为 9.71 s，输出为 0.606 tokens/s，
+首 token 后为 0.898 tokens/s。2176 MiB 的 SYSTEM 池峰值为 2131.12 MiB。仅覆盖一条固定请求，未验证保留历史或持续可靠性。
+
+同时启用分组嵌入及每块仅调用一次 M16 FFN 后，相同的 96→16 请求通过 token 和抽样状态检查。
+预填充 7.230 s，TTFT 7.549 s，生成 24.177 s（输出 0.662 tokens/s，首 token 后 0.902 tokens/s）。准备 185.28 s。
+SYSTEM 峰值为 2140.41 MiB，VIRTUAL 峰值为零。Linux 最低可用内存为 116.58 MiB。两项改动同时启用。
+
+仅将六张注意力图改为按需加载可节省约 82 MiB，但两次无跟踪请求的预填充耗时增至 12.91 和 10.35 s（合计输出 0.561 tokens/s）。
+中间一次开启跟踪的请求中，准备这些图耗时 1.00 s，DeltaNet 4.57 s，FFN 3.27 s，嵌入 0.89 s，注意力 0.56 s。
+三次运行的 token 和抽样状态均与常驻方案逐字节一致。随后的续写失败，整个会话未通过验收。按需加载路径已停用，该失败无法证明与图加载有因果关系。
+
+<a id="qwen-m16-prefill-component-comparisons"></a>
+
+### Qwen M16 预填充组件比较
+
+以下 SoC 独立计时回放了常驻方案比较所用的同一组 96 行提示词。不能用这些数据推断端到端吞吐。
+
+- **嵌入。** 提示词用到了 13 个词表分片。按分片将行分组，每次调用最多收集 16 行，再恢复提示词顺序，调用和读取次数均从 96 降至 16。
+  两条路径都读取 192 KiB，与检查点逐字节一致。含传输的耗时中位数分别为 910.74 和 137.18 ms（预热后单行四个样本、分组三个样本）。
+  额外 13 张图使用 426,816 个逻辑字节。若全部 61 张图都启用，在 SDK 开销之外预计还需 1.91 MiB。
+- **首个解码层。** 使用相同的 M16 DeltaNet，实际提交状态。
+  用一次 M16 FFN 替代两次 M8 FFN 后，该层处理 96 行的耗时从 402.41 降至 334.06 ms。
+  随后 15 个单行步分别耗时 481.99 和 506.33 ms。以上均值来自一次插桩运行前后各一次无插桩运行。解码耗时范围有重叠。
+  准备完成后 SYSTEM 采样值分别为 75.75 和 76.05 MiB。不同宽度的输出行及抽样状态逐字节一致，均通过 CPU 容差。
+- **状态复制。** 在第 96 和 111 步，按就近舍入、中点取偶的规则清除源值小数部分最低八位后，与每个 FP32 递归状态目标值一致。最大绝对变化为 0.0000515。
+  卷积历史完全复制。该现象是在此 SDK 上跨 FFN 提交边界观测到的，无法作为普遍的精度保证。
+
+在此前一次按需加载注意力的跟踪中，混合器和 FFN 的 7.84 s 耗时中有 0.285 s 位于 RunGraph 之外，其中还包括传输以外的工作。
+尚未分开测量 RunGraph 内的设备端复制和同步。若图执行时间不变，单独消除显式主机交接的收益有限。
+
+在 CPU 上回放首层的 16 行 ONNX 图，输入八行真实数据，从空状态开始并在左侧补零时通过。
+已有 80 行历史时，尽管当前输出符合要求，左侧和右侧填充仍分别使 3,451 和 3,233 个递归状态元素超差。此例中右侧填充保留了首个注意力层的有效输出和 KV 行。
+在验证状态正确的实现之前，短尾块继续使用单 token 混合器。
+
+<a id="qwen-m16-weight-precision-offline"></a>
+
+### Qwen M16 权重精度（离线）
+
+24 个 FP16 M16 混合器二进制合计 523.29 MiB（DeltaNet 428.90 MiB，注意力 94.40 MiB），
+替代了原 417.97 MiB 的 M8 DeltaNet 图集。常量常规上限仍为 1024 MiB。该常驻 M16 预填充实验显式允许 1472 MiB 常量。
+
+保持浮点图，只将投影权重换成非对称 UINT8，所有端口描述符不变。仿真器生成的首个 DeltaNet 为 11.52 MiB，首个注意力层为 7.23 MiB。
+由此推算逻辑常量约为 1181 MiB，仍超过常规上限。原始和修改后的二进制均未通过独立仿真器导入检查。设备导入、数值结果和速度仍待验证。
+DeltaNet 二进制中的五条神经网络（NN）操作记录全部消失，压缩可能改变执行路径。
+
+在输入 96 个、输出 16 个 token 的请求中，CPU 回放先将 M16 投影权重反量化为 FP16，再接入原 M1 解码器。
+按张量量化的 UINT8 匹配全部 16 个 token，但最终快照中有 689 个递归状态元素、13047 个键元素和 7294 个值元素超出流水线容差。
+有符号动态定点方案在第 12 个 token 首次出现差异。两种候选都不能直接替换原路径。
+
+<a id="why-the-projection-path-changes"></a>
+
+#### 投影路径为何改变
+
+在 SDK 仿真器中，批量全连接层转为卷积前，`vxoGraphOptimization_getKernelType` 会调用 `vxnneIsNNSupportFormat`。
+输出为 FP16 时，激活/权重为 FP16/FP16 或 UINT8/UINT8 的组合通过检查，FP16/UINT8 未通过，仍由着色器（SH）执行投影。
+显式 1×1 卷积在 Setup 阶段也拒绝同一混合组合。仿真器与指定 SoC 库的卷积类型表完全相同。
+
+两个输入均量化后重新生成了神经网络（NN）命令。下表统计首个 DeltaNet 和首个注意力混合器的 NN 与张量处理器（TP）静态记录，包括非投影操作。记录数不能代表设备延迟或图提交次数。
+
+| M16 投影布局 | DeltaNet NN / TP | 注意力 NN / TP |
 |---|---:|---:|
-| TTFT / generation | 66.948 / 83.768 s | 66.582 / 82.882 s |
-| Actual output / decode | 0.1910 / 0.8918 token/s | 0.1930 / 0.9202 token/s |
-| Preparation | 149.744 s | 213.177 s |
-| Whole-run / ready-state SYSTEM peak | 1604.836 / 1596.727 MiB | 1652.623 / 1596.719 MiB |
+| FP16 全连接 | 5 / 400 | 10 / 87 |
+| 仅权重使用 UINT8 | 0 / 390 | 6 / 79 |
+| 两个操作数均为 UINT8，卷积批量为 16 | 80 / 398 | 70 / 87 |
+| 两个操作数均为 UINT8，卷积宽度为 16 | 5 / 420 | 10 / 103 |
+| 两个操作数均为 UINT8，全连接层共享输入转换 | 5 / 408 | 10 / 95 |
 
-One pair gives about 1.07% actual-output improvement, not a robust gain, at about 63 s extra preparation
-and 48 MiB extra initialization peak; not adopted. Evidence:
-`qwen-shared-projection-resume-20261110/{comparison,ffn-cost-comparison,head-model-comparison}.json`
-and archived `diagnostic-sources.tar.gz`; attribution/initial offline artifacts:
-`qwen-performance-capacity-20261110/`. Temporary tools are retired, their measurement sources retained.
+后三种方案使用前 80 行校准，在参考历史下分别用仿真器执行第 81–96 行。混合器输出和状态逐字节一致。只量化输出投影时，同层状态不变，下游层发生变化。
+在这一次 96→16 CPU 回放中，混合器全部投影量化时前 10 个 token 匹配，仅输出投影量化时前 11 个 token 匹配。两者均保留原 M1 解码器。独立校准仍待验证。
 
-### Sustained SoC FP16 and device-copy measurements
+首个 DeltaNet 的普通仿真器选中目标 `0xc5`，与二进制的 `0x1000001d` 不同。
+FP16 和共享输入的 UINT8 FCL 二进制都在生成模式下通过导入和验证，该模式跳过执行。两个二进制分别为 23.80 和 7.64 MiB。文件大小不能代表设备分配量。
 
-Alternating two independent source/destination pairs in serial device copy graphs sustained
-0.79, 3.36 and 4.13 GB/s of logical read-plus-write traffic at 4, 16 and 64 MiB per copy.
-On a subsequent boot, 64, 128 and 256 MiB copies took 32.46, 60.49 and 120.47 ms
-(median of five collections of eight synchronous copies). Logical read-plus-write rates were
-4.135, 4.437 and 4.456 GB/s; payload rates were 2.067, 2.219 and 2.228 GB/s. Doubling the
-block beyond 128 MiB improved bandwidth by only 0.43%. At 256 MiB the two buffer pairs used
-1 GiB of mutable tensor storage. Initialization discarded private zero-filled host pages before
-tensor upload; timing excluded initialization and validation. Full destination contents matched
-after changing the source, and allocations were released. These SDK copy rates describe one
-outstanding copy. The physical memory bandwidth and concurrent copy rate remain unmeasured.
+<a id="uint8-prefill-projections"></a>
 
-The four SoC Linux CPUs streamed a fixed 128 MiB array at 0.145, 0.289 and 0.568 GB/s
-with one, two and four pinned threads reading disjoint ranges. Each collection checked the
-sum of three passes using unrolled scalar 64-bit loads. These rates measure application reads.
+### UINT8 预填充投影
 
-Splitting the real layer-10 Qwen gate projection (1024 inputs, 3584 outputs, 7 MiB of FP16
-weights total) across one, two, four and eight concurrent FCL graphs increased M1 latency
-from 10.31 to 18.87, 39.64 and 77.53 ms. The corresponding M8 times were 10.58, 19.58,
-39.23 and 76.22 ms. Every projection waited for all shards. Input upload, output readback
-and joining were outside these timings; a separate eight-shard measurement timed readback
-and joining at 0.24 ms for M1 and 1.16 ms for M8. All outputs matched the unsharded run
-bitwise and passed the CPU tolerance. All eight IRQ lines advanced in the eight-shard case.
-This establishes completion routing; hardware overlap and physical memory traffic remain unknown.
-Keep the unsharded FCL for these shapes. Evidence: `soc-read-and-shard-20261121/`.
+**仅量化投影的对照。** 全部 24 个常驻 M16 混合器的投影权重和激活使用非对称 UINT8，配合分组嵌入及 FP16 M16 FFN。使用匹配的 FP16 混合器包作为数值参考。
+输入 96 个、输出 16 个 token 时，预填充 7.161 s，TTFT 7.477 s，生成 23.941 s（输出 0.668 tokens/s，
+首 token 后 0.911 tokens/s）。SYSTEM 采样峰值从 2140.41 降至 1793.58 MiB。速度相差约 1%，尚无定论。
 
-With Setup, Verify, warmup and explicit host transfers outside timing, a graph containing eight
-independent fixed-weight FP16 GEMMs sustained 125.26 GFLOP/s at M/K/N = 64/1024/4096 and
-15.97 GFLOP/s at 1024/1024/1024 (median of five timed collections). A separately compiled single GEMM
-at the former shape reached 51.22 GFLOP/s; two and four independently pinned workers reached
-52.08 and 53.70 GFLOP/s in aggregate. All sampled rows matched FP32 references within tolerance.
-The standalone Qwen layer-10 gate/up FCL projections (1024 to 3584), alternating two fixed
-weights, delivered 0.68, 5.60 and 12.15 GFLOP/s at one, eight and sixteen rows respectively;
-one submission took about 10 ms in each case. All projection outputs passed their original tolerance.
-These rates describe the tested graphs and public SDK. They do not measure physical engine
-occupancy or establish model decode throughput. Local timings and contracts: `soc-sustained-limits-20261120/`.
+第四条提示词出现一次孤立的 NP 卡死，五条提示词分两个进程运行，最后两条在重试时一起完成。短邀请与 FP16 CPU 回答一致，会议回答多了一个逗号，两个版本的算术题都答错。
+两个回答被截断。较长的邀请与校准数据有重叠。观测到的回答质量仅获接受用于实验。严格数值等价和持续可靠性仍未验证。
 
-A broader SoC sweep found a higher sustained FP16 rate with spatial reuse: a single submission
-of 1, 4, 8 and 16 dependent 56×56, 256-channel 3×3 convolutions with ReLU reached 318, 653,
-734 and 784 GFLOP/s. These figures count two FLOPs per in-bounds multiply-add, excluding ReLU
-and zero padding. The 16-layer graph took 73.74 ms (five collections, 761–794 GFLOP/s).
-On identical 64×1024 by 1024×4096 inputs and weights, single-graph ordinary GEMM, transposed
-GEMM and equivalent 1×1 convolution reached 18.61, 48.22 and 45.65 GFLOP/s. Supplying the
-convolution with prepacked input and consuming packed output gave 45.76 GFLOP/s.
+Qwen3.5-0.8B 文本检查点提供 284 个 BF16 张量，在本地转为 FP16。另有 36 个 FP32 张量保持 FP32。
+仅对选定的 M16 混合器在本地量化投影权重、在设备上量化激活。FFN、M1 解码器、语言模型输出头和 FP32 递归不变。24 个混合器二进制从 523.29 缩至 175.78 MiB。
 
-With independent contexts and one graph per thread, increasing workers from one to twelve
-reduced aggregate throughput from 54.57 to 37.82 GFLOP/s for 64×4096 by 4096×1024 GEMM and
-from 169.34 to 133.43 GFLOP/s for a 28×28, 256-to-512-channel 3×3 convolution. The heavier
-16-layer convolution graph scaled from 0.806 to 1.524 and 2.640 TFLOP/s at 1/2/4 workers.
-Across five four-worker collections only galcore IRQ lines 0–3 advanced: 28/25/27/35 for the
-heavy graph and 30/37/31/42 for GEMM. IRQ distribution shows completion traffic; it cannot
-give per-engine busy cycles. OpenVX
-reported one logical device and graph device index zero. A separate four-process GEMM run
-encountered a driver hang and contributed no accepted multi-process rate. Per-worker output
-samples were checked against CPU references. Shape definitions, per-collection timings and
-diagnostic source are archived under `soc-fp16-saturation-20261120/`.
+在首个 DeltaNet 上，三次各 96 行的图执行平均耗时为 FP16 262.03 ms、UINT8 257.91 ms，两者范围重叠。
+含 M1 的逻辑常量从 41.69 降至 25.52 MiB。与量化 CPU 参考比较，第 96 和 97 步各检查 262144 个递归状态值，每步均有 2 个超差。
+与设备 FP16 比较，第 96 步有 376 个递归状态值和 287 个卷积历史值出现偏差。混合器输出在每个采样点都通过，包括下一个 M1 步。状态比较未通过。
 
-Keeping eight 16-layer convolution graphs, weights and IO buffers resident throughout, each
-collection executed all eight graphs three times. Median aggregate FP16 throughput was
-0.838, 2.820 and 4.563 TFLOP/s with 1, 4 and 8 simultaneous submissions (five collections per
-level). Each engine's IRQ count increased by 15 at every level. All 257 sampled outputs per
-graph matched the reference tolerance at each level; the observed SYSTEM pool peak was
-196.6 MiB, and the pool and GFP allocations returned to baseline. The harness enabled SDK
-multithreading once and reused a thread per graph. This run establishes scaling at fixed
-residency; it does not isolate the cause of earlier network losses.
+<a id="uint8-projection-and-ffn-baseline"></a>
 
-## Retired paths and interface limits
+#### UINT8 投影和 FFN 基线
 
-| Path | Conclusion / reopening condition |
+采用常驻 Qwen3.5-0.8B C128 配置。M16 混合器投影和全部 24 个 M16 FFN 的权重、激活均量化为 UINT8。
+解码保留 FP16 M1 混合器，通过补零复用量化 FFN。递归保持 FP32。该 UINT8 配置是唯一的性能基线和回退目标。FP16 模型只作数值参考，仅量化投影的运行保留为历史对照。
+
+同一 96→16 请求的准备耗时为 157.61 s，预填充 7.182 s，TTFT 7.501 s，生成 24.157 s（总体 0.662 tokens/s，
+首 token 后 0.901 tokens/s）。SYSTEM 采样峰值为 1398.83 MiB，比仅量化投影的对照降低 394.75 MiB。VIRTUAL 峰值为零。
+单次运行速度差异在 1.2% 以内。选用此配置的依据是容量。被截断的邀请与仅量化投影的对照从第 2 个 token 开始出现分歧。
+token、隐藏状态、递归状态及 KV 都未通过 FP16 参考检查。该提示词与校准数据重叠，不能据此判定回答质量。设备释放和内核检查通过。
+
+<a id="first-layer-ffn-quantization"></a>
+
+#### 首层 FFN 量化
+
+两种方案使用相同的 UINT8 预填充混合器，回放 96 行提示词和 15 行固定解码输入。
+量化 M16 FFN 的三个投影后，预填充结束时 SYSTEM 读数从 57.77 降至 41.35 MiB。
+两次无跟踪运行中，完整解码层的预填充平均耗时分别为 343.78 和 338.12 ms，解码分别为 494.36 和 508.41 ms。以上为单层计时，不能据此认定吞吐提高。
+
+两种方案的输出均符合各自的 CPU 容差。两种设备方案相互比较时，预填充 149 个和解码 35 个输出元素超出更严格的固定输入容差。
+与 CPU 比较，两种方案在第 96 步均有两个递归状态值出现偏差，第 111 步各有三个。设备间状态比较通过。
+
+<a id="uint8-prefill-experiments"></a>
+
+#### UINT8 预填充实验
+
+在相同 C128 请求上，按关/开/关切换跟踪，预填充耗时分别为 7.002 / 7.032 / 7.118 s。
+两次关闭跟踪时，平均 TTFT 7.380 s，输出 0.672 tokens/s，首 token 后 0.914 tokens/s。
+token、隐藏状态、递归状态和 KV 与此前 UINT8 运行匹配。
+开启跟踪时，预填充耗时中 DeltaNet 占 64.30%，FFN 占 27.25%，注意力占 6.48%，嵌入占 1.93%。FFN 图时间包含状态提交。
+在 DeltaNet 和 FFN 阶段，图调用外的 0.318 s 包括主机处理和传输。
+
+常驻模型逻辑常量峰值为 1313.19 MiB，其他张量载荷峰值为 623.73 MiB。该组跟踪实验中 SYSTEM 采样峰值为 1398.96 MiB。
+Linux 可用内存最低为 112.76 MiB。以上为不同口径的独立测量。
+
+首个完整解码层回放了 96 行输入和 15 行固定 M1 输入。
+按 DeltaNet/FFN 的宽度组合，M16/M16 预填充 345.68 ms，M32/M16 为 342.72 ms，M32/M32 为 278.75 ms。
+预填充结束后 SYSTEM 从 41.35 增至 44.42 MiB。与设备 M16 对照比较，直至 M1 均符合容差。与 CPU 比较的状态差异仍存在。
+另测 M32 注意力，与 M16 的 K/V 匹配，但 381 个输出元素未通过。
+
+另一次首层融合回放中，交替执行两张固定图，96 行耗时从 289.94 降至 241.38 ms。预填充后 SYSTEM 从 24.27 增至 45.28 MiB。
+原图单独提交状态耗时 42.38 ms，常驻 M16 路径已在 FFN 内提交。两次融合运行与 CPU 比较仍各有两个递归状态值不匹配。
+直接串联两张 M32 导入图时，VerifyGraph 在执行前失败。
+
+<a id="qwen-u8-mixed-results"></a>
+
+#### UINT8 混合宽度整模
+
+[C128 混合宽度实验配置](getting-started.md#qwen-c128-mixed-prefill)按层选择预填充宽度。
+18 个 DeltaNet 层及其 FFN 使用 M32，6 个注意力层及其 FFN 仍使用 M16。
+各版均使用量化投影、按词表分片批量查表和层内状态提交。逐词解码复用本层的 FFN。
+前三组在同一次启动下测试，最后一组在看门狗复位和单层恢复对照通过后测试。
+每种配置加载一次，从空状态生成三次。下表为同一条 96 输入、16 输出的晚餐邀请，
+时间和速度取中位数，内存取采样峰值。准备时间不计入生成。严格数值检查均未通过。
+
+| 配置 | 准备 | 预填充（范围） | TTFT | 实际输出 | 首词后解码 | SYSTEM |
+|---|---:|---:|---:|---:|---:|---:|
+| M16 对照 | 157.80 s | 7.077 s（7.077–7.106） | 7.397 s | 0.671 token/s | 0.914 token/s | 1398.47 MiB |
+| M32 与 M16 混用 | 156.88 s | 5.302 s（5.299–5.327） | 5.614 s | 0.730 token/s | 0.921 token/s | 1461.13 MiB |
+| 混合宽度，四项卷积分别乘加，省去末层中间块的 FFN | 157.42 s | 4.987 s（4.982–5.030） | 5.309 s | 0.736 token/s | 0.913 token/s | 1408.65 MiB |
+| 再将 K 的转置改成二维 | 158.54 s | 4.875 s（4.844–4.887） | 5.186 s | 0.742 token/s | 0.916 token/s | 1408.15 MiB |
+
+最后一组相对 M16 的预填充时间缩短 31.1%，三次均低于 5 s，实际输出速度提高 10.6%。
+解码速度范围重叠。常量均为 1313.19 MiB，非常量由 623.73 增至 626.54 MiB。
+四组均未使用 VIRTUAL，Linux 最少可用量依次为 116.22、115.06、126.98 和 127.25 MiB。
+应用记录的张量大小不包含所有设备工作区，不能据此推算实际占用。
+
+原混合版为每行展开四项卷积窗口，新图改用四组切片和逐项乘加。单层预填充后
+SYSTEM 从 44.59 降到 41.66 MiB。末层注意力依旧写入全部 KV，只在最后 16 行运行 FFN。
+末层独立回放从 141.29 降到 97.39 ms，135 项检查与原设备输出逐位一致。
+这两项改动合用后，整模比原混合版少用 52.48 MiB，预填充缩短 5.9%。
+
+K 原为 32×16×128，将后两维视为一维，做一次 32×2048 的转置，再按 16×128×32 读取。
+每个 DeltaNet 图中这一处的静态转置记录由 128 条减至 1 条，权重数据不变。
+第三、四组的整模中位数相差 0.112 s，跨启动的小差别仍可能受运行状态影响。
+
+每组重置后三次的选词及四类末状态快照逐位相同，三组混合版之间也逐位相同。
+相对 M16，第 2 个输出 token 已分歧，16 个输出都在问候语处截断。
+提示词区的 K 和 V 分别有 21378 和 14915 个元素超出容差，各比较 49152 个元素。
+另用相同的真实输入回放前五层，首层 96 行输出逐位相同，第二层第 77 行开始出现差异。
+不把生成历史不同后的末状态用作定位首次偏差的证据。
+
+另测 49 个输入、允许自然结束的邀请。M16、原混合版、二维 K 并在首块前补零的版本
+预填充分别为 4.294、12.162、3.990 s，输出分别为 33、51、28 个 token（含结束标记）。
+M16 答全，后两者分别漏掉明天、自制意面。单个样例不足以证明质量等价，保留 M16。
+更早的四项乘加版在这条邀请上曾卡死。二维 K 版成功一次，仍不能证明已排除故障。
+
+<a id="qwen-u8-delta-profile"></a>
+
+### 首层预填充的分段计时
+
+原对照曾在第 4 轮卡死。复位后用相同打点分别重测原对照和共享缓冲版，均完成。
+96 行预填充中，DeltaNet 到 FFN 的三次交接合计从 7.98 降至 2.01 ms。
+含 FFN 的首层中位数从 228.11 降至 219.30 ms，样本范围有重叠。
+两版导出结果逐位一致，但各有 8 组递归状态在提交前后存在舍入差异，严格检查未通过。
+
+另将同一 UINT8 首层 DeltaNet 拆为四段，回放三个真实的 32 行块和对应历史。
+每段预热后测四轮，只计每轮三个 RunGraph 的总时间，中位数依次为输入投影及归一化
+27.28 ms、卷积等前处理 51.01 ms、FP32 递归 99.76 ms、门控及输出投影 21.66 ms。
+拆分前后两次完整图分别为 176.33、178.32 ms，均不含 FFN。四段之和高出约 12.6%，
+可用于选择优化顺序，不能直接换算为完整图的精确占比。24 项输出和状态比对一致。
+
+离线保留设备前处理，将各头递归状态按 16 个输出列分块，连续推进三块。
+相对原设备结果，状态最大绝对误差为 8.11×10⁻⁵，未超出固定输入的 FP32 状态容差。
+若连前处理一起改写，末块有 575/262144 个状态元素超差。
+
+#### SoC 自定义计算内核
+
+本次板端 SDK 中，`vxQueryTensor` 查询维数和各维长度时使用 `vx_uint32`。
+同一二维张量，传 8 字节查询维数返回 −10，传 4 字节返回成功且维数为 2。
+创建和拷贝张量的尺寸数组仍用 `vx_size`。修正验图回调后，OpenVX 源码内核完成
+8 KiB 分块的交换和算术，2048 个 FP32 元素全部精确匹配。
+
+首版递归用工作组共享的 8 KiB 数组，验图成功，但输出和状态均保持预写值。
+11 组尺寸、端口及线程布局对照通过。保留同一程序、6 个输入、2 个输出和工作组尺寸，
+仅把状态列改为线程私有即可写回。小型共享数组仍可用，原写法失败的底层原因未定。
+
+用同一首层的 96 行真实输入测 FP32 递归。每组 16 个线程协作处理 4 列状态，
+将串行求和改为并行求和并分摊值向量读取，耗时从 142.46 降至 92.73 ms。
+相比原分段图的 99.76 ms，耗时减少 7.05%。每种实现预热一次、计四轮，取中位数。
+另用主机转交每块的实际末状态，连续三块的输出与状态最大绝对误差分别为
+9.70×10⁻⁶ 和 8.12×10⁻⁵，均在原容差内。计时不含显式读写。
+节省的 7.04 ms 小于此前拆图增加的约 22 ms，尚未替换完整层或整模。
+
+#### 动态状态读取与前处理合图
+
+同样的首层 96 行，固定第 0、32、64 行的实际历史。两行一起计算键投影，
+用键的内积补偿前一行的状态更新，每块同步从 128 次降至 64 次。
+结果符合容差，但递归耗时增加到 131.56 ms，保留逐行的四列并行实现。
+
+离线编译每头 [32,128] × [128,128] 的矩阵乘时，无论第二个操作数固定或动态，
+16 头 FP32 生成 1 条 SH、0 条 NN，FP16 生成 16 条 SH、16 条 NN。
+将原递归图的两处状态读取改为带 256 倍缩放的 FP16 矩阵乘，保留 FP32 状态和更新，
+NN 从 0 增至 32 条，SH 从 61 增至 100 条。耗时 96.71 ms，原图 99.76 ms。
+输出符合容差，末状态有 10 个元素超差。指令条数不能说明各计算单元的实际利用率。
+
+前处理和递归改用同一张图，每轮均调用三次。厂商编译版 149.85 ms，
+自定义版 124.49 ms，耗时减少 16.9%。卷积历史逐位一致。按编译图合并 Swish，
+在卷积及归一化的 FP16 转换处向零截断，状态超差由 634 减至 115 / 786432，
+输出仍有 2 / 196608 个元素超差。以上为诊断数据，不含投影、FFN 和生成，未替换正式模型。
+
+#### 含 UINT8 投影的完整首层 DeltaNet
+
+Qwen3.5-0.8B，C128。固定第 0、32、64 行的真实初态，回放 96 个输入 token。
+原版每块调用一次编译图。候选依次执行 UINT8 输入投影、OpenCL 前处理与 FP32 递归、
+UINT8 输出投影。每次对照先测原版再测候选，各预热一轮，计四轮同步执行。
+排除准备、外部读写和 FFN。两次对照分别使用各自的原版时间。
+
+| 首层实现 | 每轮调用 | 中位耗时（范围） | 平均耗时 | SYSTEM 释放前 / 采样最高 |
+|---|---:|---:|---:|---:|
+| 分图对照的原版 | 3 | 173.30 ms（168.78–174.24） | 172.40 ms | 14.28 / 14.28 MiB |
+| 三图共享设备张量 | 9 | 170.72 ms（164.20–188.85） | 173.62 ms | 10.77 / 21.51 MiB |
+| 合图对照的原版 | 3 | 174.32 ms（172.85–176.33） | 174.45 ms | 14.28 / 14.28 MiB |
+| 两端投影与 OpenCL 同图 | 3 | 155.04 ms（152.64–157.94） | 155.16 ms | 10.77 / 19.20 MiB |
+
+三图版中段平均 121.06 ms，两端投影连同调用平均共 52.56 ms，整体时间差小于波动。
+合图后每块只提交一次，单层中位耗时较同批原版下降 11.1%。这是图级合并，
+尚不能判断设备内部合并了多少计算。VIRTUAL 均为零，内存采样含准备，可能漏掉瞬时峰值。
+
+两种候选的输出和状态逐位一致。相对原版，投影后 98304 个元素均符合固定输入容差，
+最大绝对差 0.00281。卷积历史逐位一致，投影前 2 / 196608 个元素和递归末状态
+115 / 786432 个元素超差。下文的整模对照使用真实连续历史，未逐层采集中间结果。
+
+**混合图的端口绑定。** 旧实现先用 Setup 建立临时边界，再通过
+`vxIdentifyGraphInputsAndOutputs` 指定整图的三个输出。此版 SDK 在 Verify 时用
+输入投影 NBG 的第四个输出索引读取这张表，越界后触发用户态段错误。修订版使用
+`vxSetParameterByIndex` 逐节点绑定，省略显式整图端口表，同时用 `vxCreateTensor2`
+明确指定浮点张量无量化。两个 NBG 和两个 OpenCL 内核保留独立的节点端口。
+该做法只验证过此版 SoC SDK 的固定输入推理，未验证导出整图或其他图的适用性。
+
+<a id="qwen-u8-opencl-model"></a>
+
+#### 18 层 DeltaNet 混合图整模对照
+
+复用[二维 K 版](#qwen-u8-mixed-results)的 96 输入、16 输出请求和量化参数。
+仅替换 18 层 DeltaNet 的 M32 预填充，每层合并 UINT8 两端投影与 OpenCL 前处理、
+FP32 递归。6 层注意力仍为 M16，FFN、状态提交与逐词解码不变。原版使用已有结果。
+两版分别在不同启动下加载一次，取三次清空历史后生成的中位数，准备不计入生成。
+
+| 实现 | 准备 | 预填充（范围） | TTFT | 实际输出 | 首词后解码 | SYSTEM 采样峰值 |
+|---|---:|---:|---:|---:|---:|---:|
+| 原版 | 158.54 s | 4.875 s（4.844–4.887） | 5.186 s | 0.742 token/s | 0.916 token/s | 1408.15 MiB |
+| 18 层混合图 | 171.28 s | 4.575 s（4.564–4.620） | 4.894 s | 0.751 token/s | 0.913 token/s | 1343.18 MiB |
+
+预填充缩短 6.16%，实际输出速度提高 1.20%。驱动记录的 SYSTEM 最高用量分别为
+1408.48 和 1343.60 MiB，VIRTUAL 均为零。Linux 最低可用量为 127.25 和 120.43 MiB。
+混合图首次试验完成一轮后在第二轮出现 NPU 卡死，未计入表中。看门狗复位和恢复对照通过后，
+同一部署包完成三轮，选词及四类快照与故障前首轮逐位一致。未证明长期稳定。
+
+两版均未通过严格 CPU 数值检查。从第 2 个输出 token 开始分歧。只比较相同提示词的
+末层注意力缓存，混合图相对原版的 K/V 相对 L2 误差为 17.97% / 7.39%。
+相对 CPU 参考，原版为 22.22% / 9.18%，混合图为 21.98% / 9.12%。
+两份输出均在问候语处截断，不能判断完整回答质量。保留原版，混合图仅作实验。
+
+#### 混合图的预填充耗时与首层对照
+
+同一套 C128 混合图和 96 输入、16 输出请求，依次关闭、开启、关闭分段计时。
+预填充为 4.583、4.698、4.627 s，计时轮比两侧均值慢 2.03%，含自然波动。
+三轮选词及状态快照与此前混合图逐位一致。计时轮的 175 次同步图调用中，
+54 次 DeltaNet 用时 2.974 s（占预填充 63.3%），85 次 FFN 用时 0.781 s（16.6%），
+36 次注意力用时 0.427 s（9.1%）。剩余 0.517 s 中，显式读写、KV 追加及状态确认等
+合计 0.255 s。DeltaNet 包含两端投影、前处理和递归，图调用计入等待完成的时间。
+
+首层对照复用第 0、32、64 行的真实历史。预热后，DeltaNet 取四轮中位数，FFN 取六轮。
+
+- OpenCL 每组从 4 列扩到 8 列，完整 DeltaNet 从 158.08 增至 168.95 ms。
+  两版结果逐位一致，沿用 4 列。
+- FFN 由三次 M32 改为一次 M96，前两块状态须提前单独提交。
+  M96 本身耗时 18.30 ms，计入两次提交后，图时间从 20.65 增至 31.18 ms。
+  再计入激活读写和拼接，从 27.66 增至 38.53 ms。输出与提交后状态逐位一致。
+- 每头把键和查询上下拼接，把转置的键和状态左右拼接，用一次带缩放的 FP16 矩阵乘
+  代替四次乘法，状态更新仍用 FP32。递归主体从原 FP32 的 99.76 降至 86.98 ms，
+  输出符合容差，末状态 9 / 786432 项超差。
+  加回 UINT8 投影与 OpenCL 前处理后，在同一进程依次测得原编译图 173.77 ms、
+  4 列版 155.72 ms、合并版 141.98 ms。合并版相对 4 列版耗时减少 8.82%，
+  SYSTEM 驻留从 10.78 增至 14.58 MiB。两版投影输出均在原图容差内，
+  三块末状态相对原图的超差数从 115 增至 237 / 786432，最大绝对差均约 0.00358。
+  单层各块使用相同初态，未覆盖误差跨块传播。
+
+12-30，以同一次启动的18层合并矩阵乘版做后续研究对照。Qwen3.5-0.8B 使用 UINT8
+投影和 FFN，容量128，输入96、输出16个token。三轮重置中位数相比4列版，预填充从
+4.575 降至 4.245 s，首词延迟从 4.894 降至 4.569 s，实际输出从 0.751 增至
+0.764 token/s，首词后从 0.913 变为 0.916 token/s。SYSTEM 采样峰值从
+1343.18 增至 1411.45 MiB。两版各自重置结果一致，均未通过严格 CPU 数值检查。
+两版从第2个输出token分歧。只比较相同输入的96行，末层K、V相对4列版的相对L2
+误差分别为18.39%、7.60%。保留原版，不能由截断回答推断质量相同。
+
+#### 合并矩阵乘后的首层对照
+
+12-30，同一启动下，每项均与合并版在同一进程内依次测量。固定三个32行块的输入与
+初态，预热后计四轮，取每轮完整首层DeltaNet三次同步调用之和的中位数。表中内存为
+图仍驻留时读取的SYSTEM用量，不是两版共用进程的采样峰值。
+
+| 单项改写 | 对照 → 候选 | SYSTEM驻留 | 结论 |
+|---|---:|---:|---|
+| OpenCL按列计算衰减传递矩阵及首尾系数 | 144.10 → 134.72 ms | 14.54 → 13.43 MiB | 耗时减少6.51%，值得交换顺序复测 |
+| 用前代法解三角系统 | 141.25 → 143.82 ms | 14.54 → 16.74 MiB | 无明确收益 |
+| 保留二维K，提前拼接K与Q并按头写V | 142.52 → 141.03 ms | 14.54 → 15.44 MiB | 两组时间范围重叠，不扩大 |
+
+三项相对设备合并版，固定初态、连续三块及接回一次M1的输出和状态均在容差内。
+严格CPU对照均有超差，递归状态基线为262/786432，直接计算衰减为260，其余仍为262。
+这些是单层回放，未据此换算整模速度。
+
+独立OpenCL访存实验固定读取16 MiB逻辑数据。连续读取中位数42.46 ms，步长128个
+FP32元素为43.40 ms，步长2048个为83.92 ms。仅用于筛选布局，不代表物理带宽。
+同一上下文两张独立图各测九轮，先提交投影时，逐张等待与一起提交再等待分别为
+29.61 和 25.86 ms，反序为28.87 和 28.61 ms。收益受提交顺序影响，无法证明设备并行。
+
+#### SoC 驱动通知与完成等待
+
+Qwen3.5-0.8B首层UINT8前馈网络存在明显的周期性等待。原驱动下，48次阻塞等待
+均在4 ms整数倍之后的0.2 ms内返回。实验驱动的两次测试中，这一现象分别只出现4次和2次。
+
+在相同的32行输入下，关闭探针后，96次图调用的平均耗时从10.017 ms降至4.887 ms，
+复位后复测为4.875 ms。输出与原驱动逐位一致，通过CPU容差检查，SYSTEM池采样峰值
+均为8.04 MiB。另一次单图测试中，提交和完成的事件均为166个，硬件中断为153次。
+两类计数不必相等，仅凭中断数无法判断是否丢失事件。
+
+单图等待缩短，整模稳定性仍未解决。首次整模测试在词表准备阶段发生NP hang，
+未进入推理。另一组实验在全部144次调用正常返回后于退出阶段卡死，恢复对照失败。
+继续使用原驱动，不将单图加速计入整模收益。禁止在同次启动中卸载后重载驱动。
+
+<a id="complete-block-conversation-and-bounded-repetition"></a>
+
+### 完整块对话与有限次数重复测试
+
+11-14，同一 C512 全部 18 层 M8 配置使用已有请求和 CPU 参考，通过两个依次运行的进程测试。缓存中的诊断入口只改变请求顺序，复用了已提交的模型库。
+算子、权重、默认配置及容差均未改变。
+
+| 请求 | 输入 → 输出 token 数 | 预填充 | TTFT | 生成总耗时 | 实际输出 | 首 token 后解码 |
+|---|---|---:|---:|---:|---:|---:|
+| 对话第 1 轮，重置 | 28→20 | 12.734 s | 13.066 s | 34.198 s | 0.584835 token/s | 0.899109 token/s |
+| 第 2 轮，保留历史 | 72→36，新增输入 25 个 | 10.513 s | 10.845 s | 49.933 s | 0.720967 token/s | 0.895415 token/s |
+| 第 2 轮，重置并回放 | 72→36 | 29.230 s | 29.558 s | 68.550 s | 0.525164 token/s | 0.897616 token/s |
+| 长请求，重置 | 241→16 | 97.964 s | 98.288 s | 114.840 s | 0.139324 token/s | 0.906238 token/s |
+| 短请求，重置 | 96→16 | 38.904 s | 39.240 s | 55.872 s | 0.286367 token/s | 0.901879 token/s |
+| 长请求，再次重置 | 241→16 | 98.375 s | 98.695 s | 115.387 s | 0.138664 token/s | 0.898639 token/s |
+
+对话两轮都在 EOS 结束。第 2 轮复用了 47 个已提交位置，剩余 25 个输入 token 正确包含上一轮尚未消费的末 token。保留历史与回放的输出完全一致。
+抽查的隐藏状态、递归状态和 KV 快照均符合原 CPU 容差及两种路径之间的比较容差，但未逐位一致。
+保留历史与回放的隐藏状态、递归状态、K、V 最大绝对差依次为 0.007813/0.001802/0.026367/0.023438。运行时没有重复验证 KV。
+
+第一轮只执行一次，两种模式的两轮汇总共用该次结果。每种模式计入 56 个生成 token。
+保留历史耗时 84.131 s（0.665631 token/s），回放 102.748 s（0.545024 token/s）。
+平均 TTFT 分别为 11.955 和 21.312 s。第二轮 TTFT 降低 63.3%。实际执行三次生成，共输出 92 个 token，不能按两组独立的两轮测试统计。
+长/短/长进程生成 48 个 token。两次长请求的输出及抽查快照均逐位一致，重置后的前缀和过期后缀检查通过，长请求 TTFT 仅变化 +0.41%。
+长、短请求的 16 个 token 输出都已触及长度上限，未形成完整回答。
+
+两个进程的应用常量和非常量峰值均为 1348.403/623.548 MiB，
+SYSTEM/VIRTUAL 采样峰值均为 2026.689/23.008 MiB（同时合计 2049.697 MiB）。
+对话和重复测试中 Linux 最低可用内存分别为 251.516 MiB 和 247.563 MiB。
+准备耗时 164.336/164.047 s，就绪后包含释放分别耗时 170.257/303.630 s，均未超过各自预选的 300/360 s 时限。生成吞吐不计准备、粗略快照和释放。
+两个进程均正常退出，持有者和内存池均释放，完整内核及 10 s 观察未发现新故障。保留历史标记。上述有限范围的验收不能证明数小时稳定性或未来发生故障后能顺利恢复。
+
+证据见 `.cache/runs/qwen-complete-block-sessions-20261114/`。
+其中 `conversation/comparison.json` 和 `stress/comparison.json` 记录实际文本、数值检查、计时及内存，
+每个 `native-run/` 都保留执行过程和完整内核证据。
+
+<a id="local-endpoint-correction"></a>
+
+### 本地端点纠正
+
+本节数据来自原C++执行器。[当前Rust接口](endpoint-correction.md)同样区分已接受的历史和设备已消费的状态。与修订号绑定的决策保留已接受前缀，可选择插入一个替换或额外 token。
+沿用完整历史续写时保留状态，历史改变时重置并回放纠正后的前缀。未新增模型图、默认生成行为、SDK 绑定、权重副本或设备快照。没有目标模型或通信服务参与。
+
+11-14，一个 C512 全部 18 层 M8 的模型实例使用现有的 28 token 米饭和鸡蛋提示词，以及针对纠正后前缀的新 CPU 参考，通过以下串行测试。
+
+| 步骤 | 输入 → 生成 token 数 | 新增文本 | 预填充 | TTFT | 生成 | 含重置的响应耗时 | 实际输出 |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 初始候选 | 28→4 | `Combine the rice and` | 12.607 s | 12.939 s | 16.311 s | 16.311 s | 0.245230 token/s |
+| 全部拒绝，插入 `Try` | 29→2 | ` making a` | 13.524 s | 13.853 s | 14.985 s | 15.124 s | 0.133470 token/s |
+| 接受 ` making`，将 ` a` 换成 ` rice` | 31→2 | ` and eggs` | 14.862 s | 15.190 s | 16.318 s | 16.459 s | 0.122561 token/s |
+| 两个都接受，保留 32 个已消费位置 | 33→2 | ` together in` | 0.776 s | 1.117 s | 2.213 s | 2.213 s | 0.903931 token/s |
+| 同一前缀从头重置并回放 | 33→2 | ` together in` | 13.859 s | 14.195 s | 15.292 s | 15.422 s | 0.130791 token/s |
+
+实际生成 12 个输出 token，插入的纠正 token 不计入生成输出。生成吞吐排除重置、准备和粗略快照，响应列包含重置。最后一次从头回放的响应时间为重置与生成计时之和。
+末两次匹配测试的首 token 后解码分别为 0.912407/0.912331 token/s，但各只有一个解码间隔。这些短正确性样例不能确立新吞吐基线。
+主要实测差异来自避免回放前缀，不能说明解码内核更快。
+
+全部 token 匹配 CPU 参考。抽查的隐藏状态、递归状态及可见 KV 快照符合原容差。
+保留历史与从头回放的隐藏状态、递归状态、K、V 最大绝对差分别为 0.002075/0.001293/0.013672/0.015625，未逐位一致。
+被掩码屏蔽的过期 KV 槽位和从未写入的区域符合既有重置约定。运行时没有重复验证 KV。
+CPU 测试还覆盖 EOS、容量、替换及额外 token、过期或无效请求、回调失败后的会话失效和考虑递归状态的回放等价性。
+
+准备 163.754 s，就绪后完整阶段 83.046 s，分别在 240/300 s 预算内。
+应用常量和非常量峰值仍为 1348.403/623.548 MiB，SYSTEM/VIRTUAL 采样峰值仍为 2026.689/23.008 MiB。
+Linux 可用内存始终高于 244.020 MiB。退出码 0，持有者和内存池均释放，完整内核及 10.032 s 观察未发现故障。未使用自动重试。
+主机 CPU 测试及 EP/SoC 构建通过。OPT 设备端纠正和长时间纠正会话尚未验证。
+证据见 `.cache/runs/qwen-local-correction-20261114/trial/comparison.json`、
+`native-run/` 以及上级目录中的 CPU 样例、部署审查和最终健康记录。
+
+<a id="split-projection-findings-and-limits"></a>
+
+### 拆分投影的结果和限制
+
+M1/M8 递归共用投影图可减少重复内嵌的权重，但未形成可靠的整模路径。
+单层 96 行 + 16 步测试耗时从 3.644 降至 2.453 s（改善 32.7%），预填充改善 46.0%，续写退化 46.4%。原流水线容差通过，保留更严格状态检查的离群值。
+两层、四层和八层模型试验各通过一次，之后相同的八层包又失败，不能把已覆盖的层数当作安全阈值。
+全部 18 层初始化时常量 988.490 MiB、非常量 646.960 MiB、SYSTEM 1811.321 MiB，随后推理失败。不得用失败运行的耗时计算吞吐。
+
+使用私有状态和设备复制、映射交接、单独由 FFN 提交，以及只用 M1 递归（无论 M8 是否常驻）均仍出现卡死。最后一种在完成冷启动恢复验收后失败，而完整 M8 图在同次启动中通过。
+由此排除拆分投影作为可靠路径，但未证明 SDK 内部原因。RunGraph 为阻塞调用，静态审查未确认存在提前释放或遗漏等待。部分递归调用约 24 s 后返回，随后仍卡死。
+改变日志方式未能稳定修复。没有能区分可能原因的假设或新 SDK/IR 支持时，不得随意加入休眠、同步屏障或恢复这些变体。
+
+本机事故记录保留每次故障、精确 SDK 和内核时间线、身份信息、证据路径及重试范围。下一次实验前遵循[恢复指南](np101-recovery.md)。
+
+<a id="ffn-marginal-cost-and-head-grouping"></a>
+
+### FFN 边际成本与输出头分组
+
+同一组测试重复 32 次，上传、回读及日志不计入图耗时。隐藏输出和最终提交的状态逐位一致。仅运行 FFN 的路径省略了状态更新，仅供诊断。
+
+| 路径 | 384 次预填充调用 | 512 次解码调用 | SYSTEM 常驻 |
+|---|---:|---:|---:|
+| FFN 内部提交，前后对照均值 | 3.747 s | 5.068 s | 28.514 MiB |
+| 仅 FFN | 3.721 s | 4.924 s | 26.418 MiB |
+| FFN + 独立提交 | 7.590 s | 10.603 s | 26.418 MiB |
+
+移除内部提交后，解码耗时变化 2.85%，小于对照差幅 4.26%。独立复制约 10 ms 的成本不能直接加到融合执行上。应优先研究预填充中仍独立进行的提交。
+
+在不复制权重的情况下，每张输出头图由八个词表块扩至 16 个，选词 16 次的耗时从 5.103 降至 4.787 s，logit 逐位一致。
+随后同次启动下的两组 96→16 模型测试均通过原数值、状态和 KV 检查。
+
+| 指标 | 每图八块 | 每图 16 块 |
+|---|---:|---:|
+| TTFT / 生成 | 66.948 / 83.768 s | 66.582 / 82.882 s |
+| 实际输出 / 解码 | 0.1910 / 0.8918 token/s | 0.1930 / 0.9202 token/s |
+| 准备 | 149.744 s | 213.177 s |
+| 全程 / 就绪状态 SYSTEM 峰值 | 1604.836 / 1596.727 MiB | 1652.623 / 1596.719 MiB |
+
+一组比较中实际输出提高约 1.07%，尚无稳定收益，准备增加约 63 s，初始化峰值增加约 48 MiB，未采用。
+证据见 `qwen-shared-projection-resume-20261110/{comparison,ffn-cost-comparison,head-model-comparison}.json` 及归档的 `diagnostic-sources.tar.gz`。
+开销分析和初始离线产物见 `qwen-performance-capacity-20261110/`。临时工具已停用，保留测量源码。
+
+<a id="sustained-soc-fp16-and-device-copy-measurements"></a>
+
+### SoC 持续 FP16 运算和设备复制测量
+
+在串行设备复制图中交替使用两对独立的源和目标，每次复制 4、16 和 64 MiB 时，持续逻辑读写合计速率分别为 0.79、3.36 和 4.13 GB/s。
+后续一次启动中，复制 64、128 和 256 MiB 分别耗时 32.46、60.49 和 120.47 ms（五组中位数，每组八次同步复制）。
+逻辑读写合计速率为 4.135、4.437 和 4.456 GB/s，载荷速率为 2.067、2.219 和 2.228 GB/s。块大小从 128 MiB 翻倍，带宽只提高 0.43%。
+每块 256 MiB 时，两对缓冲区使用 1 GiB 可变张量存储。初始化时在上传张量前丢弃主机私有的全零页，计时排除初始化和验证。更改源数据后，目标的全部内容均匹配，分配的资源已释放。
+这些 SDK 复制速率对应一次仅有一个未完成的复制操作。物理内存带宽和并发复制速率尚未测量。
+
+在 SoC 的四个 Linux CPU 上，分别将一个、两个和四个线程绑定到核，分段顺序读取固定的 128 MiB 数组，各段互不重叠，速率为 0.145、0.289 和 0.568 GB/s。
+每组使用循环展开的 64 位标量加载，核对三遍读取的总和。这些速率衡量应用层读取。
+
+将 Qwen 第 10 层真实门控投影（1024 个输入、3584 个输出、共 7 MiB FP16 权重）分配到一、二、四和八张并发 FCL 图上，M1 延迟从 10.31 增至 18.87、
+39.64 和 77.53 ms。对应 M8 耗时为 10.58、19.58、39.23 和 76.22 ms。每次投影都等待所有分片完成。计时排除输入上传、输出回读和拼接。
+另测八分片回读与拼接，M1 为 0.24 ms，M8 为 1.16 ms。所有输出与未分片结果逐位一致且符合 CPU 容差。
+八分片时八条 IRQ 线的计数都增加，证实了完成中断的路由，硬件执行是否重叠及物理内存流量仍未知。这些形状继续使用未分片 FCL。
+证据见 `soc-read-and-shard-20261121/`。
+
+计时排除 Setup、Verify、预热和显式主机传输。一张包含八个独立固定权重 FP16 GEMM 的图，在 M/K/N = 64/1024/4096 时持续达到 125.26 GFLOP/s，
+在 1024/1024/1024 时为 15.97 GFLOP/s（五组计时的中位数）。
+前一种形状下，单独编译的一个 GEMM 达到 51.22 GFLOP/s，两个和四个分别绑核的工作线程合计分别达到 52.08 和 53.70 GFLOP/s。
+全部抽样行均符合 FP32 参考容差。单独测试 Qwen 第 10 层 gate/up FCL 投影（1024 到 3584），交替使用两组固定权重。
+一行、八行和十六行的速率分别为 0.68、5.60 和 12.15 GFLOP/s，每次提交均约 10 ms。全部投影输出通过原容差。
+这些速率只适用于受测图和公开 SDK，无法衡量物理引擎占用率或确定模型解码吞吐。本机计时和测量约定见 `soc-sustained-limits-20261120/`。
+
+扩大 SoC 测试范围后发现，利用空间复用可获得更高的持续 FP16 速率。
+一次提交相互依赖的 1、4、8 和 16 层卷积，每层为 56×56、256 通道、3×3 卷积并带 ReLU，速率分别为 318、653、734 和 784 GFLOP/s。
+按有效范围内每次乘加两个浮点操作计数，不计 ReLU 和补零。16 层图耗时 73.74 ms（五组，761–794 GFLOP/s）。
+输入和权重相同，矩阵形状为 64×1024 乘 1024×4096 时，单图普通 GEMM、转置 GEMM 及等价 1×1 卷积分别达到 18.61、48.22 和 45.65 GFLOP/s。
+为卷积提供预打包输入并直接使用打包输出时为 45.76 GFLOP/s。
+
+每个线程使用独立上下文和一张图，工作线程从一个增至十二个时，64×4096 乘 4096×1024 的 GEMM 总吞吐从 54.57 降至 37.82 GFLOP/s，28×28、
+256 输入通道、512 输出通道的 3×3 卷积从 169.34 降至 133.43 GFLOP/s。
+计算量更大的 16 层卷积图在 1/2/4 个工作线程下分别达到 0.806、1.524 和 2.640 TFLOP/s。
+五组四线程测试中，只有 galcore IRQ 线 0–3 的计数增加。大卷积图分别增加 28/25/27/35，GEMM 为 30/37/31/42。
+IRQ 分布反映完成中断，无法给出各引擎的忙碌周期。OpenVX 报告一个逻辑设备，图的设备索引为零。另一次四进程 GEMM 运行遇到驱动卡死，未产生可采纳的多进程速率。
+各工作线程的输出样本均与 CPU 参考核对。形状定义、分组计时及诊断源码归档于 `soc-fp16-saturation-20261120/`。
+
+将八张 16 层卷积图、权重和 IO 缓冲区全程常驻，每组将全部八张图各执行三次。
+并发提交数为 1、4 和 8 时，FP16 总吞吐中位数分别为 0.838、2.820 和 4.563 TFLOP/s（每档五组）。每档中每个引擎的 IRQ 计数均增加 15。
+各档每张图抽查的 257 个输出都符合参考容差。观测到 SYSTEM 池峰值 196.6 MiB，内存池及 GFP 分配回到基线。测试程序仅启用一次 SDK 多线程，每张图复用一个线程。
+这次运行证实固定常驻条件下吞吐随并发提高，未能区分此前网络性能下降的原因。
+
+<a id="retired-paths-and-interface-limits"></a>
+
+## 已停用路径和接口限制
+
+| 路径 | 结论或重启条件 |
 |---|---|
-| SoC Qwen single-token INT8 MatMul | The three layer-10 FFN projections took 12.70 ms in FP16, 76.71 ms with prequantized INT8 inputs and FP16 outputs, and 76.74 ms with explicit input conversion. The INT8 outputs matched each other bitwise. In the tested SDK, the VX GEMM-to-convolution path admits UINT8 or FP16 as its first input and rejects signed INT8 during Setup. The next eligible EVIS kernel is `gemm_I8I8toF16`; the SoC run did not capture its selected kernel. Re-encoding both operands as asymmetric UINT8 with zero point 128 preserves the quantized values. Its device dispatch and speed remain unverified. |
-| FFN Verify cache | Saves preparation only; alternating long/short requests and historical-success reruns were unstable. Retired; old bundles require original runner/binary. |
-| Shared residual blocks / omitted intermediate publication | About 0.17% model change, no useful gain; SDHCI during release prevented health acceptance. Removed from source/CLI. |
-| Transpose–GEMM–transpose (TTGT) | In the native Qwen M1 FFN, ordinary MatMul took 488.27 ms, TTGT took 248.16 ms and shared FCL took 10.41 ms. Each row used one synchronous RunGraph with explicit IO outside timing. For the separately compiled FFN, the compiler emitted identical commands and execution payloads for both layouts. See the [RK1828 comparison](rk1828/performance/qwen.md#calibrated-activations-and-ttgt-on-rk1828). |
-| Dynamic external FFN weights | Public Conv/FCL filter ports do not establish dynamic-weight semantics. NaN occurred; MatMul workaround correct but slow. Wait for a new contract/IR. |
-| CPU copy, fixed-row copy, more small graphs | No useful gain; some numerical differences. Evidence retained, no formal experimental modes. |
-| Parallel Verify | Thread safety unvalidated; v105 Contexts share a process shader-slot table, so separate Contexts do not isolate its 1024-slot budget. |
-| Private Verify instrumentation | Tied to x86 library offsets; retired. Public-API timing and numerical/release acceptance remain; the dependent `--lifecycle-check` option is explicitly unavailable. |
-| Vendor profiler / VPD output | Collection works on SoC, but old full-model overhead was approximately 127–148×. Pipeline timing and counter units/meaning remain untrustworthy. |
+| SoC Qwen 单 token INT8 MatMul | 第 10 层 FFN 的三个投影使用 FP16 时耗时 12.70 ms，使用预量化 INT8 输入和 FP16 输出时为 76.71 ms，显式转换输入时为 76.74 ms。两种 INT8 方案的输出逐位一致。受测 SDK 的 VX GEMM 转卷积路径允许首个输入为 UINT8 或 FP16，在 Setup 阶段拒绝有符号 INT8。下一个符合条件的 EVIS 内核为 `gemm_I8I8toF16`，SoC 运行未捕获实际选择的内核。将两个操作数重新编码为零点为 128 的非对称 UINT8 可保留量化值，设备派发和速度仍待验证。 |
+| FFN Verify 缓存 | 仅节省准备时间，交替运行长短请求和重跑历史成功用例均不稳定。已停用，旧包须使用原执行器和二进制。 |
+| 共享残差块 / 省略中间结果发布 | 模型表现变化约 0.17%，无实际收益。释放期间发生 SDHCI 异常，未通过健康验收。已从源码和 CLI 移除。 |
+| 转置–GEMM–转置（TTGT） | 原生 Qwen M1 FFN 上，普通 MatMul 耗时 488.27 ms，TTGT 248.16 ms，共享 FCL 10.41 ms。每行同步调用一次 RunGraph，显式 IO 不计时。单独编译 FFN 时，编译器为两种布局生成相同的命令和执行载荷。见 [RK1828 比较](rk1828/performance/qwen.md#calibrated-activations-and-ttgt-on-rk1828)。 |
+| 动态外置 FFN 权重 | 公开的 Conv/FCL 滤波器端口不能保证动态权重语义。曾出现 NaN，替代的 MatMul 结果正确但较慢。等待新的接口约定或 IR。 |
+| CPU 复制、固定行复制、增加小图数 | 无实际收益，部分结果出现数值差异。保留证据，不作为正式实验模式。 |
+| 并行 Verify | 线程安全未经验证。v105 的 Context 共用进程级着色器槽表，分设 Context 无法隔离 1024 个槽位的预算。 |
+| 私有 Verify 插桩 | 依赖 x86 库偏移，已停用。保留公开 API 计时及数值和释放验收，依赖此插桩的 `--lifecycle-check` 选项明确不可用。 |
+| 厂商性能分析器 / VPD 输出 | SoC 可以采集，但旧版整模开销约为 127–148×。流水线计时及计数器的单位和含义仍不可信。 |
 
-Public/internal NBG port permutations must agree; ONNX order alone is insufficient. MatMul and FCL
-may select different hardware paths; mathematical equivalence does not imply equal speed or precision,
-and EP/SoC optimal combinations differ. Flush/completion waits include execution; static disassembly
-shows boundaries, not root causes. Preserve FP32 recurrent state. FP16 ADD flushes subnormal values,
-so arithmetic is not a bit-copy substitute. Vendor IR is not ready; no preemptive MLIR, custom
-instruction set or kernel framework.
+公开和内部 NBG 端口排列必须一致，仅凭 ONNX 顺序不足以判断。MatMul 和 FCL 可能选择不同硬件路径。数学等价不能保证速度或精度相同，EP 与 SoC 的最佳组合也不同。
+刷新和完成等待包含执行时间。静态反汇编可以确定边界，不能据此推断根本原因。保留 FP32 递归状态。FP16 ADD 会将次正规数置零，不能用算术运算替代逐位复制。
+厂商 IR 尚未就绪，不提前引入 MLIR、自定义指令集或内核框架。
 
-## Evidence index and remaining boundaries
+<a id="evidence-index-and-remaining-boundaries"></a>
 
-| Topic | Evidence directory |
+## 证据索引和待验证范围
+
+| 主题 | 证据目录 |
 |---|---|
-| EP completion and throughput definitions | `ep-baseline-finalization-20261015/`, `output-throughput-review-20261009/` |
-| OPT NBG/M16 | `opt-fast-prefill-20261016/`, `opt-entry-integration-20261014/` |
-| Qwen joint state reads and conversation | `qwen-delta-joint-model-20261109/`, `qwen-prefill-resume-20261109/` |
-| All-layer batched FFN | `qwen-ffn-block-model-20261109/` |
-| Graph boundaries and state commit | `qwen-ffn-state-commit-20261110/`, `qwen-ffn-state-diagnosis-20261110/` |
-| Batched state sharing | `qwen-block-progress-20261110/`, `qwen-shared-state-output-20261110/` |
-| Dominant costs and memory | `qwen-performance-capacity-20261110/` |
-| Projection/copy/head/FFN comparisons | `qwen-shared-projection-resume-20261110/` |
+| EP 验收与吞吐定义 | `ep-baseline-finalization-20261015/`、`output-throughput-review-20261009/` |
+| OPT NBG/M16 | `opt-fast-prefill-20261016/`、`opt-entry-integration-20261014/` |
+| Qwen 联合读取状态与对话 | `qwen-delta-joint-model-20261109/`、`qwen-prefill-resume-20261109/` |
+| 全部层批量 FFN | `qwen-ffn-block-model-20261109/` |
+| 图边界与状态提交 | `qwen-ffn-state-commit-20261110/`、`qwen-ffn-state-diagnosis-20261110/` |
+| 批量状态共享 | `qwen-block-progress-20261110/`、`qwen-shared-state-output-20261110/` |
+| 主要开销及内存 | `qwen-performance-capacity-20261110/` |
+| 投影、复制、输出头及 FFN 比较 | `qwen-shared-projection-resume-20261110/` |
 
-Remaining work includes longer conversations, faster state rollback, real draft–target acceptance
-rates and long-term reliability. Local correction/reset-replay has bounded Qwen acceptance. The complete-block two-turn retained/replay comparison passed. Bounded C512
-full-capacity/reset acceptance is recorded above; it does not establish sustained reliability.
-EP's accepted exploration remains closed; [TODO](../TODO.md) owns the implementation order.
+仍需验证更长对话、更快的状态回退、实际草稿模型与目标模型之间的接受率和长期可靠性。本地纠正及重置回放已在限定范围内通过 Qwen 验收，完整块两轮保留历史与回放比较通过。
+上文记录了限定范围内的 C512 满容量和重置验收，尚不能证明持续可靠性。EP 已验收的探索保持结束状态。实施顺序见[待办事项](../TODO.md)。

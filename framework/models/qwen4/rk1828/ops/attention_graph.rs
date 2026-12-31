@@ -5,7 +5,7 @@ use crate::runtime::kv::AttentionCache;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
-/// Default for legacy C128 packages and existing callers.
+/// Default for the standalone attention probe and single-row checks.
 pub const CAPACITY: u32 = 128;
 
 /// Select a compiled shape before allocating any graph-specific buffers.

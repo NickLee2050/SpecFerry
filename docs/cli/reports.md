@@ -2,6 +2,27 @@
 
 常用动作交给 CLI，完整数据保留为 JSON 和附件。已有执行器继续使用原生报告。调度器的 `report.json` 还用于恢复，禁止用实验数据替换。一次性排错可只留原始材料。
 
+## NP101 离线准备与计时
+
+先在**主机**运行 `cmake --build --preset cli`。Qwen操作入口使用当前仓库的Release程序。
+这些命令不查询设备，也不授权上板。
+
+```sh
+specferry manage artifacts check-preparation --config prepare.json
+specferry manage artifacts qwen export-weights --model CHECKPOINT --output PACKAGE --capacity 128
+specferry manage artifacts qwen verify-weights --deployment PACKAGE
+specferry analyze performance --view sdk --location timing.json --json
+```
+
+- 准备检查拒绝重复键、未知字段、错误类型和冲突的 Qwen 选项。可改由标准输入提供 JSON。
+  原适配器负责按配置文件位置解释相对路径、应用覆盖项、再查最终组合及实际部署条件。
+- 导出器按张量顺序分配对齐的偏移，分块写入 `weights.bin`，再发布 `weights.index` 和
+  `deployment-manifest.json`。验收核对来源、模型、精度、形状、别名、字节数、行块及索引，
+  不重新读取整份权重。长度和布局相同的静默损坏无法通过这些检查识别。
+- 计时输入为单个 JSON 对象，也可用标准输入。`generations` 数组按实际 token 间隔汇总；
+  `sdk` 对象含 `rows` 表格记录及 `requests` 请求数组，按请求区分图、传输和嵌套调用；
+  `samples` 数组汇总多次测量。三者选一。原始记录和口径见[计量定义](../np101-status.md#measurement-definitions)。
+
 ## 批量核对已封存的张量
 
 `specferry analyze output --batch pairs.jsonl --threads 4 --check --json` 按清单顺序返回结果。每行一个对象，路径相对清单，`id` 非空且唯一。示例只展示格式。

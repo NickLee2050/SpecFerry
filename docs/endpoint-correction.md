@@ -1,65 +1,33 @@
-# Endpoint correction
+<a id="endpoint-correction"></a>
 
-This local C++ interface accepts or revises a pending generated suffix. It does not call a
-larger target model, estimate acceptance rates, add token guessing, or introduce a network service.
-The caller supplies decisions; tests use fixed decisions. Ordinary model generation is unchanged.
+# 端侧生成结果的修正
 
-## State and decisions
+[Correction](../framework/inference/correction.rs)处理调用方提供的接受或替换决定。
+每次调用传入同一个[模型执行器](../framework/inference/session.rs)，期间不要单独改变模型状态。
+这个接口不连接目标模型，也不估计推测解码的接受率。
 
-`CorrectionLoop` exclusively uses one model callback for its lifetime. Do not call that model
-independently while a loop has a pending proposal. The model must outlive the callback. A loop is
-not copyable or thread-safe. Its `CorrectionSession` is the session identity; revision numbers are
-local to that object, not portable request IDs for a future transport protocol.
+<a id="state-and-decisions"></a>
 
-- `start(prompt, maximum)` resets the model and produces a pending proposal. An empty prompt uses
-  the policy's beginning-of-sequence token; Qwen callers should supply a rendered chat prompt.
-- `apply({revision, accepted_count, token}, maximum)` accepts the leading `accepted_count` proposal
-  tokens. An optional token replaces the first rejected token, or follows a fully accepted proposal.
-  Omitting it discards the rejected suffix without inserting a replacement.
-- Logical accepted tokens are separate from model-consumed tokens. The final prediction has not
-  entered the model state. Complete acceptance may therefore still require consuming that token.
-- A decision must reference the current pending revision. Invalid tokens/counts, stale decisions,
-  tokens after an accepted end-of-sequence (EOS), and capacity overflow fail before device work.
-- Accepted EOS or one final unconsumed token beyond consumed capacity finishes the session without
-  another model call. No physical rollback is claimed in this terminal case; a new `start` resets.
-- An executor failure invalidates the session. Do not retry `apply`; recreate a failed model if its
-  own contract requires it, then start again after the applicable device recovery checks.
+## 会话与决定
 
-## Execution strategy
+1. `Correction::new(policy, bos, retain)`指定生成策略、序列起始词元和是否允许复用状态。
+2. `start(&mut model, prompt, maximum)`从头生成。空提示使用起始词元。返回的`Response.revision`只在当前会话内有效。
+3. `apply(&mut model, decision, maximum)`要求`Decision.revision`匹配上次响应。
+   `accept`指定接受的前缀长度，未接受的后缀被丢弃。`replacement`可在前缀末尾追加一个词元。
+   过期决定、非法词元、接受长度超出候选、在结束符后追加或超过容量时，在执行前拒绝。
+4. 接受结束符或达到容量时，`generation`为空，不再执行模型。生成失败后必须重新调用`start`。
 
-Full acceptance retains state only when the corrected prefix extends the complete pending history.
-Rejection that changes that history uses reset plus replay of the entire corrected prefix. This
-reconstructs Qwen's FP32 recurrent matrices and convolution history as well as attention KV. Merely
-shortening KV would leave the other state inconsistent. Reset changes KV visibility; masked stale
-slots need not be cleared physically.
+<a id="execution-strategy"></a>
 
-This baseline allocates no device snapshots, additional graph instances or duplicate weights.
-It trades replay time for simple ownership and existing validated reset semantics. Checkpoint or
-partial-recompute rollback is not implemented. Adapters without validated continuation support
-must construct the loop with `supports_retention=false`; every nonterminal decision then replays.
-In particular, do not enable OPT mapped-slot continuation, which its model explicitly rejects.
+## 复用和重放
 
-```cpp
-using namespace specferry;
-inference::CorrectionLoop session(
-    policy, [&](const auto &tokens, unsigned maximum, bool retain) {
-      return model.generate(tokens, maximum, np101::TensorReadback::MappedHost,
-                            retain ? models::qwen3_5::HistoryMode::Retain
-                                   : models::qwen3_5::HistoryMode::Reset);
-    });
-auto draft = session.start(prompt, 4);
-// The caller supplies a revision-matched decision; no target inference happens here.
-auto next = session.apply({draft.proposal->revision, 1, replacement_token}, 4);
-```
+上轮最后一个预测尚未写入模型。启用复用时，修正后的前缀必须保留上轮完整输入和输出，
+下一次计算才可沿用已消费的位置。历史改变时从头重放修正后的前缀。
+Qwen需要同时重建递归矩阵、卷积历史和注意力键值缓存，单独截短缓存会使三者不一致。
 
-`CorrectionStep::response_seconds` includes reset, replay, generation and local bookkeeping.
-The optional `Generation` retains existing prefill, TTFT and decode timings; its wall time excludes
-reset. `replayed_prefix_tokens` counts the whole corrected prefix on a replay, while
-`retained_consumed` counts device positions reused. Initial prompt processing is not rollback replay.
-Finished steps have no new `Generation` or `CorrectionProposal`. Accepted tokens and newly generated
-pending tokens must not both be counted as newly produced model output.
+`Response.retained`和`replayed`按词元计数。从头开始时，首次提示也计入`replayed`。
+`elapsed`覆盖本次模型处理，生成内部的分段计时保存在`generation`中。
+已生成、这次才被接受的词元不重复计入吞吐。
 
-CPU tests cover zero/partial/full acceptance, replacements/bonus tokens, EOS, capacity, stale and
-invalid decisions, executor failure, and recurrence-aware replay equivalence. Device acceptance and
-its scope are recorded in [status](np101-status.md); protocol tests alone do not establish hardware
-state correctness or speculative-inference speedup.
+[早期设备实验](np101-status.md#local-endpoint-correction)使用原C++实现。
+Rust接口的本地测试覆盖修订号、末词消费、失败后失效和容量终止。

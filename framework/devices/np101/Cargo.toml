@@ -1,0 +1,74 @@
+[package]
+name = "specferry-np101"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+libc.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+specferry-inference.workspace = true
+
+[features]
+device-checks = []
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "specferry_qwen_generate"
+path = "../../cli/qwen_generate.rs"
+test = false
+
+[[bin]]
+name = "np101_kv_cache_check"
+path = "../../../tests/device/np101/operators/kv_cache_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_cache_append_check"
+path = "../../../tests/device/np101/operators/cache_append_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_sampling_check"
+path = "../../../tests/device/np101/operators/sampling_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_lookup_check"
+path = "../../../tests/device/np101/operators/lookup_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_projection_check"
+path = "../../../tests/device/np101/operators/projection_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_fp16_preservation_check"
+path = "../../../tests/device/np101/operators/fp16_preservation_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_compiled_graph_check"
+path = "../../../tests/device/np101/operators/compiled_graph_check.rs"
+test = false
+required-features = ["device-checks"]
+
+[[bin]]
+name = "np101_memory_check"
+path = "../../../tests/device/np101/operators/memory_check.rs"
+test = false
+required-features = ["device-checks"]

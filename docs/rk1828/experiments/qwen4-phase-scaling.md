@@ -1,184 +1,137 @@
-# Qwen4 Prefill and Decode experiments on RK1828
+<a id="qwen4-prefill-and-decode-experiments-on-rk1828"></a>
 
-> **摘要**　先看四卡实测，再用队列和流水估算解释局部收益为何未能转化为整模收益。比较时保持有效行数、历史状态和输出口径一致。
+# RK1828 上的 Qwen4 预填充与解码实验
 
-Use the [current work list](../../../TODO.md#rk1828-four-card-qwen4) for priorities
-and the [board rules](../deployment/inference-roadmap.md#before-any-future-board-work)
-before hardware access. This page distinguishes the scope of the experiments.
-The original timed campaign ended. Its commands and deadlines do not apply.
+> 对照四卡实测与流水线估计，解释局部加速为何未能改善整模。比较时须保持有效行数、历史状态和输出口径一致。
 
-| Question | Evidence | Limit |
+优先级见[当前待办](../../../TODO.md#rk1828-four-card-qwen4)，
+上板须遵守[板端规则](../deployment/inference-roadmap.md#before-any-future-board-work)。
+原限时实验已结束，当时的命令和时限不再适用。
+
+| 问题 | 证据 | 限制 |
 | --- | --- | --- |
-| Does a particular graph help? | [Four-layer measurements](qwen4-phase-results.md#measurement-boundary) | Real W8 dinner input, BF16-derived email input, forced continuation |
-| Can both widths stay loaded? | [Resident replay](qwen4-phase-handoff.md#resident-four-layer-measurements) | Disjoint cores on one card, layers 4–7 only |
-| Does the wider path preserve state on W8 inputs? | [Matched replay](qwen4-phase-handoff.md#selective-residency-on-captured-w8-inputs) | Compare with the same arithmetic, then report drift from M1 |
-| Does it reduce real request time? | [Live selective Prefill](qwen4-phase-handoff.md#live-selective-prefill) | Four cards, one wider stage, two prompts, 16 predictions |
-| Does one wider stage per card help? | [Four-card measurements](#four-card-measured-screen) | M4 on L7/19/27/35, separate window and split controls |
-| What if both slowest workers are widened? | [L3 and L7 on card 1](qwen4-graph-design.md#targeting-the-slowest-attention-stages) | Matched binary with plain M1, idle graphs, L3 alone and both active |
-| Would ten stages help? | [Pipeline screen](#pipeline-screen) | Conditional schedule estimates |
+| 单图有帮助吗？ | [四层测量](qwen4-phase-results.md#measurement-boundary) | 真实 W8 晚餐输入、源自 BF16 的邮件输入、强制续写 |
+| 两种宽度能否常驻？ | [常驻回放](qwen4-phase-handoff.md#resident-four-layer-measurements) | 同卡不同核，仅第 4–7 层 |
+| 宽图保留 W8 输入的状态吗？ | [同条件回放](qwen4-phase-handoff.md#selective-residency-on-captured-w8-inputs) | 先按同算术比较，再报告相对 M1 的偏移 |
+| 能否缩短实际请求？ | [选择性预填充实测](qwen4-phase-handoff.md#live-selective-prefill) | 四卡，一个宽段，两条提示，16 次预测 |
+| 每卡一个宽段有用吗？ | [四卡测量](#four-card-measured-screen) | L7/19/27/35 用 M4，另做窗口和拆分对照 |
+| 加宽最慢的两个线程呢？ | [卡 1 的 L3 和 L7](qwen4-graph-design.md#targeting-the-slowest-attention-stages) | 同一程序，分普通 M1、闲置图、仅 L3、两图活动 |
+| 十段有帮助吗？ | [流水线估算](#pipeline-screen) | 附带条件的调度估计 |
 
-M1, M4 and M8 mean one, four and eight rows per graph call. An eight-row
-handoff can still contain eight M1 calls. Always specify the graph width,
-rows released together, maximum rows in flight and queue capacity separately.
-Keep one autoregressive request, greedy generation, W8A16 decoder, W6A16
-vocabulary and C512 capacity for the current comparison.
+M1、M4、M8 表示每次图调用处理 1、4、8 行。一次交接 8 行仍可能是 8 次 M1 调用。须分别说明图宽、同步释放行数、最大在途行数和队列容量。
+本组比较保持单请求自回归、贪心生成、W8A16 解码器、W6A16 词表头及 C512。
 
-## Four-card measured screen
+<a id="four-card-measured-screen"></a>
 
-Use the C512 configuration above on CPUs 4–7. Times are means of two
-untraced independent requests per length. Tracing ran between them.
-Idle controls bracket the active series. Every request below generated
-16 tokens. Wall excludes setup and reset. Rates are output and post-first
-Decode in tok/s. Each length has one prompt, so treat small gains as provisional.
+## 四卡初步实测
 
-| Configuration | TTFT 96 / 384 (s) | Wall 96 / 384 (s) | Output 96 / 384 | Decode 96 / 384 | Setup / reset (s) |
+沿用上述 C512 配置，CPU 4–7。每种长度独立执行两次不跟踪请求取平均，中间另测一次跟踪。活动组前后测闲置对照。每次生成 16 token，历时排除准备和重置。
+总吞吐和首个输出后的 Decode 单位为 tok/s。每个长度只测一个提示，小幅变化须复测。
+
+| 配置 | TTFT 96 / 384 (s) | 历时 96 / 384 (s) | 总吞吐 96 / 384 | Decode 96 / 384 | 准备 / 重置 (s) |
 | --- | --- | --- | --- | --- | --- |
-| Joined M1 | 4.211 / 15.174 | 9.727 / 20.674 | 1.645 / 0.774 | 2.720 / 2.727 | 153.9 / 0.36 |
-| M1 with idle M4 | 4.319 / 15.605 | 9.834 / 21.118 | 1.627 / 0.758 | 2.720 / 2.721 | 164.1 / 0.49 |
-| Four active M4 | 4.447 / 14.920 | 9.954 / 20.433 | 1.607 / 0.783 | 2.724 / 2.721 | 164.1 / 0.49 |
-| Split M1 front | 4.216 / 15.499 | 9.707 / 21.010 | 1.648 / 0.762 | 2.732 / 2.722 | 154.3 / 0.36 |
+| 合并 M1 | 4.211 / 15.174 | 9.727 / 20.674 | 1.645 / 0.774 | 2.720 / 2.727 | 153.9 / 0.36 |
+| M1 与闲置 M4 | 4.319 / 15.605 | 9.834 / 21.118 | 1.627 / 0.758 | 2.720 / 2.721 | 164.1 / 0.49 |
+| 四张活动 M4 | 4.447 / 14.920 | 9.954 / 20.433 | 1.607 / 0.783 | 2.724 / 2.721 | 164.1 / 0.49 |
+| 拆分 M1 前端 | 4.216 / 15.499 | 9.707 / 21.010 | 1.648 / 0.762 | 2.732 / 2.722 | 154.3 / 0.36 |
 
-### Width and queues
+<a id="width-and-queues"></a>
 
-- In the single L6–7 M8/M4 pilot, keep its outgoing depth at eight.
-  For 39/96/192 admitted rows, ordinary depth eight gave 384-input TTFT
-  of 15.52/15.55/15.40 s and depth one gave 15.91/16.10/15.44 s.
-  Host builds overlapped some depth-one samples. Ranges overlap and the
-  earlier 39-row run reached 15.35 s. Trace drain rose from 0.87–0.91 s
-  to 1.11–1.17 s with deeper queues. All arms preallocated 192 hidden
-  rows (3 MiB, up from 0.61 MiB). All 40 requests matched M1 IDs.
-  The separate 192-row audits matched the same-width hidden, KV and
-  DeltaNet state references at both lengths and depths.
-- In the four-stage pilot use 39 rows and ordinary depth one, eight
-  after widened workers. Keep DeltaNet at M1. L7/19/27/35 use their own
-  M4 graphs on cores 6/7/1/2 of cards 1–4 respectively. Each costs
-  238.37 MiB at ready. Card 4 retained 2,117.52 MiB. Before joint use,
-  alternating L35 and the original output head preserved the recorded
-  logits at positions 38–39. This qualifies only this placement.
-- All 14 requests matched M1 IDs. After reset, repeated audits matched
-  every widened output row, restored KV and preceding DeltaNet states.
-  L6–7 also matched its separate wide replay. This does not establish
-  bitwise equivalence to M1 or held-out quality.
-- At 384 inputs, the four mixed workers took 19.69/19.60/17.14/19.57
-  ms/row, but L2–3 still took 36.31. First group releases occurred at
-  206/460/645/845 ms. The long request saved 241 ms over ordinary M1,
-  about 110 ms after reset. The short request regressed. Keep M1.
-- **Estimate.** Replaying this trace gives 14.90 s versus 14.91 s observed
-  under tracing. Keeping other service fixed and substituting L6's M8 cost
-  at all four locations gives 19.22 s with 39 credits or 15.66 s with 96.
-  Even free DeltaNet computation with an eight-row wait gives 15.41 s
-  at 96 credits. Defer four simultaneous M8 stages unless rows can be
-  released earlier or measured contention changes that tradeoff.
+### 图宽与队列
 
-### Front and contention
+- 仅 L6–7 使用 M8/M4，出口深度固定 8。在途行数上限 39/96/192 时，384 输入的 TTFT 在普通队列深度 8 下为
+  15.52/15.55/15.40 s，深度 1 下为 15.91/16.10/15.44 s。部分深度 1 样本与主机构建重叠。
+  范围有交集，早期 39 行曾达 15.35 s。队列加深后跟踪中的排空时间从 0.87–0.91 s 增至 1.11–1.17 s。
+  均预分配 192 个隐藏行（0.61 → 3 MiB）。40 次请求均匹配 M1 ID。另以 192 行上限核查，两种长度及深度均匹配同宽隐藏行、
+  KV 和 DeltaNet 状态参考。
+- 四段试验采用 39 行，普通深度 1，宽图段后深度 8。DeltaNet 仍用 M1。L7/19/27/35 各用独立 M4 图，分置卡 1–4 的核 6/7/1/2，
+  每图就绪占 238.37 MiB。卡 4 仍余 2,117.52 MiB。联合使用前交替运行 L35 与原输出头，位置 38–39 的 logits 与记录相同。
+  仅此放置通过。
+- 14 次请求均匹配 M1 ID。重置复测核对了所有宽图输出行、恢复的 KV 和前置 DeltaNet 状态。L6–7 另匹配独立宽图回放。
+  未证明与 M1 逐位相同或在其他样本上的质量。
+- 384 输入下，四个混合段耗时 19.69/19.60/17.14/19.57 ms/行，L2–3 仍需 36.31。
+  首组分别在 206/460/645/845 ms 释放。长请求相对普通 M1 节省 241 ms，含重置约省 110 ms。短请求变慢，保留 M1。
+- **调度估计**按跟踪回放得 14.90 s，跟踪实测 14.91 s。其余服务时间不变，四处均换为 L6 的 M8 成本，在途上限 39 时为 19.22 s，
+  96 时为 15.66 s。即使 DeltaNet 计算免费，只要等齐 8 行，上限 96 时仍需 15.41 s。若不能提早释放行或实测争用未改变取舍，
+  暂缓四段同时 M8。
 
-Replay identical first-stage inputs with all M1 graphs resident. Run the
-first 48 rows alone or alongside 96 rows from L2–3 on card 1 or L10–11
-on card 2. Every worker reproduced its recorded hidden rows. Untraced
-front time was 22.04, 26.70 and 22.55 ms/row respectively. The same-card
-trace added 1.92 ms in graph calls and 2.37 ms in port calls. Untraced
-front-thread scheduling delay rose by only 0.19 ms. Worker shapes match,
-but weights and routes differ. These measurements motivate isolating
-shared card resources. They do not identify a bandwidth ceiling.
+<a id="front-and-contention"></a>
 
-Splitting L0 plus early projection from the stateful embedding tail and
-L1 changed 34.99 ms/row into two overlapping workers at 17.84 and
-25.01 ms/row on the long trace. They blocked sending for another 20.18
-and 13.18 ms/row. L2–3 and L6–7 took 38.27 and 38.31 ms/row.
-All six generation requests matched M1 IDs. A separate 39/2 request
-matched all 40 L1 hidden rows, both layers' convolution and recurrent
-states and embedding history at positions 38 and 39, plus both IDs.
-The split does not improve long-request latency. Its combination with
-four M4 graphs remains untested.
+### 前端与争用
 
-Local evidence, private runners, exact checks, window simulation and
-deployment manifests live in `.cache/rk1828/prefill-window-lcd4Acvp/`.
+全部 M1 常驻，回放相同首段输入。前 48 行单独执行，或与卡 1 的 L2–3、卡 2 的 L10–11 并行，后台各跑 96 行。各线程均复现记录的隐藏行。
+前端无跟踪耗时依次为 22.04、26.70、22.55 ms/行。同卡时跟踪中图和端口调用分别多 1.92、2.37 ms，无跟踪调度延迟只多 0.19 ms。
+线程形状匹配但权重与路由有别，值得单查卡内共享资源，不能据此判定带宽饱和。
 
-## Pipeline screen
+长请求跟踪中，将 L0 与早期投影、含状态的嵌入尾部与 L1 分给两个线程，原 34.99 ms/行变为重叠的 17.84 和 25.01 ms/行，
+另有发送阻塞 20.18 和 13.18 ms/行。L2–3、L6–7 耗时 38.27 和 38.31 ms/行。六次生成均匹配 M1 ID。
+另测 39/2，40 行 L1 隐藏状态、位置 38、39 两层卷积与递归状态、嵌入历史和两个 ID 均匹配。拆分未改善长请求延迟，与四张 M4 图组合未测。
 
-The [original forecast](qwen4-phase-results.md#four-card-prefill-forecast)
-scaled **both** kinds of interior workers on an older schedule. The
-[fixed-service replay](qwen4-phase-handoff.md#fixed-service-replay)
-instead varies service time on the optimized M1 traces and preserves
-single-row delivery. Neither calculation prices the actual release pattern
-of a wider worker. The following screen adds that constraint.
+本地证据、专用执行器、精确核查、窗口模拟和部署清单在 `.cache/rk1828/prefill-window-lcd4Acvp/`。
 
-### How the estimates were made
+<a id="pipeline-screen"></a>
 
-The decoder has 20 consecutive two-layer stages. The ten odd-numbered
-stages each combine DeltaNet and full attention. The four-stage scenario
-uses stages 3, 9, 13 and 17, one per card. For each selected stage, replay
-the measured stage-3 service from the live pilot at the same position.
+## 流水线估算
 
-- **Attention only** runs the first layer row by row, then releases four
-  rows together after causal attention.
-- **Both layers** waits for eight inputs, runs the wider DeltaNet path and
-  releases two groups of four after their respective attention calls.
-- A worker waits for the upstream row and completion of its own previous
-  send. A full queue stalls the sender. Count the final state restore once
-  per changed stage and allow it to overlap the suffix. Retain the same M1
-  schedule for all unchanged stages.
+[早期预测](qwen4-phase-results.md#four-card-prefill-forecast)同时缩放旧调度的两类内部线程。
+[固定服务时间回放](qwen4-phase-handoff.md#fixed-service-replay)基于优化后的 M1 跟踪改变服务时间，仍逐行交接。
+两者都未计宽图实际释放节奏，下文加上该约束。
 
-### Estimated Prefill speed relative to M1
+<a id="how-the-estimates-were-made"></a>
 
-Each range uses the two optimized M1 traces at that length. A ratio below
-1 means slower. The first two columns of ratios use 39 rows in flight,
-one waiting row per internal link except eight after a changed worker.
-The last two allow up to 192 rows in flight and eight per internal link.
-These are simulated limits, not recommended device settings.
+### 估算方法
 
-| Input | Stages changed | Attention only, 39 | Both layers, 39 | Attention only, 192 | Both layers, 192 |
+解码器按连续两层一段，共 20 段。十个奇数段各含一个 DeltaNet 和一个完整注意力层。四段方案选第 3、9、13、17 段，每卡一段。
+按相同位置套用实测第 3 段服务时间。
+
+- 只改注意力时，首层逐行执行，因果注意力结束后一起释放四行。
+- 两层都改时，等齐八个输入后运行宽 DeltaNet，每次注意力后各释放四行，共两组。
+- 线程须等上游行到达及上次发送结束。队列满时发送方阻塞。每个变更段计一次最终状态恢复，允许与后段重叠。其他段维持 M1 调度。
+
+<a id="estimated-prefill-speed-relative-to-m1"></a>
+
+### 相对 M1 的预填充速度估计
+
+范围取各长度两条优化后 M1 跟踪，比值小于 1 表示变慢。前两列比值限制 39 行在途，内部队列深度 1，变更段后为 8。后两列允许 192 行在途，内部深度 8。
+这些是模拟边界，不作为设备配置建议。
+
+| 输入 | 变更段数 | 仅注意力，39 | 两层，39 | 仅注意力，192 | 两层，192 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 96 | 4 | 0.92× | 0.70× | 0.92× | 0.79× |
 | 96 | 10 | 0.92× | 0.47–0.48× | 0.93× | 0.72–0.73× |
 | 384 | 4 | 0.98× | 0.77–0.78× | 0.98–0.99× | 0.93–0.94× |
 | 384 | 10 | 1.00–1.01× | 0.48× | 1.02–1.04× | 0.94–0.96× |
 
-At 384 inputs, raising only the admission window to 96 brings the
-ten-stage M8/M4 estimate to 0.85×. At 192 rows with depth one the
-estimate stays at 0.85×. Increasing depth to eight at 96 or 192 rows
-gives 0.94–0.96×. This interaction is simulated only. With the wider
-queues, ten M4 attention stages and a hypothetical 45% reduction in front
-service, the estimate reaches 1.33–1.35×. The front reduction is unproven.
+384 输入下，仅将窗口加到 96 行，十段 M8/M4 估计为 0.85 倍。192 行、深度 1 仍为 0.85 倍。96 或 192 行下将深度加至 8，
+估计为 0.94–0.96 倍。深队列配十段 M4 注意力，若前端服务时间还能缩短 45%，估计可达 1.33–1.35 倍。上述交互只经模拟，前端缩短未验证。
 
-The baseline mixed stages ranged from 29.7 to 37.3 ms/row on the earlier
-384-row trace. L6–7 was at the slow end. Reusing it everywhere ignores
-different expert routes, contention and placement. In particular, the
-last stage also predicts the first token. Replacing its timing with an
-interior stage omits that head cost. The screen also omits cross-card
-migration, cold setup, idle graph overhead and Decode. Reconstructing a
-measured trace with its own service times checks the accounting only.
-See [placement limits](qwen4-phase-handoff.md#selective-placement-estimate)
-before considering a live test.
+早期 384 行跟踪中，混合段基线为 29.7–37.3 ms/行，L6–7 接近最慢。统一套用会忽略专家路由、争用和放置差异。
+末段还预测首个 token，替换为内部段会漏掉输出头。估算也未计跨卡迁移、冷启动、闲置图开销和 Decode。用实测服务时间重建同一轨迹只能核对计时算法。
+实测前先读[放置限制](qwen4-phase-handoff.md#selective-placement-estimate)。
 
-The local script and output are in
-`.cache/rk1828/phase-docs-mzqhlW5v/forecast/`.
-The directory README identifies the two trace sources and column order.
+本地脚本和输出见 `.cache/rk1828/phase-docs-mzqhlW5v/forecast/`，该目录 README 列出两条跟踪来源和列序。
 
-## Matched replay contract
+<a id="matched-replay-contract"></a>
 
-Use the [exact block control](qwen4-phase-results.md#reproduce-the-exact-block-control)
-for the archived experiment. For new tests, use true W8 inputs from the
-matching deployment. Check all Prefill rows and valid KV, convolution
-and recurrent state at the switch, first continuation, final step and reset.
-Include partial chunks and nonzero history before generalizing. Never splice
-a control tail onto a changed prefix or reinterpret C128 storage as C512.
-Record the first divergence and output quality separately from same-width
-repeatability. Stop on nonfinite, unstable, skipped or invalid work.
+## 同条件回放约定
 
-### Local evidence shortcuts
+归档实验用[精确分块对照](qwen4-phase-results.md#reproduce-the-exact-block-control)。
+新实验使用对应部署的真实 W8 输入。在切换、首次续写、末步和重置时核查所有预填充行、有效 KV、卷积及递归状态。扩展结论前须覆盖未满块和非空历史。
+禁止把对照尾段拼到改动前缀，也不能把 C128 存储解释为 C512。分开记录首次分歧、输出质量与同宽重复性。非有限值、不稳定、跳步或无效执行均须停止。
 
-All paths below are relative to `.cache/rk1828/`. Inspect the named files
-before transferring anything. Reuse recorded verification on unchanged
-deployments and verify newly staged artifacts once.
+<a id="local-evidence-shortcuts"></a>
 
-| Location | Use |
+### 本地证据索引
+
+以下路径均相对 `.cache/rk1828/`。传输前检查指定文件。未变的部署复用有效核验记录，新暂存产物按清单、长度和格式核验。
+
+| 位置 | 用途 |
 | --- | --- |
-| `qwen4-decode-investigation-7NvibO6B/block-hidden.f16` | 111 × 8,192 FP16 input values, ordered by position. |
-| `qwen4-decode-investigation-7NvibO6B/session/layer7-w8.f16` | 16 layer-7 output rows at 95–110. No Session call required. |
-| `qwen4-decode-parallelism-6sOad1Ke/fixture/` | Real state checkpoints and 15 paired input/output rows. All 15 overlaps in each file above matched bitwise during planning. |
-| `qwen4-9b-four-card-packages-20261210-LghCU8/w8a16/` | Original C128 graphs and source weights for the M8 patches. |
-| `length-study-7PqvwCJQ/scratch/q4-512/` | Qualified C512 graph package. Use the matching assets and runner. |
-| `qwen4-prefill-N5xJ0rig/` | The projection and static suffix weights are zstd patches. Read `README-storage.md` and `restore-m8.sh`. Reconstruct only layers 04–06 into fresh scratch with the matching W8 base and original digests. Leave the archives intact. |
-| `qwen4-decode-investigation-7NvibO6B/{cores,delta,pairs}/` | Packed ports, placement, route checks and row borrowing prototypes. |
-| `attention-sizing-9RbvheEM/` | Layer 3 capacity, current-row output and M8 layout controls. Layer 7 requires its own weights. |
+| `qwen4-decode-investigation-7NvibO6B/block-hidden.f16` | 按位置排列的 111 × 8,192 个 FP16 输入值。 |
+| `qwen4-decode-investigation-7NvibO6B/session/layer7-w8.f16` | 位置 95–110 的 16 个第 7 层输出行，无需调用 Session。 |
+| `qwen4-decode-parallelism-6sOad1Ke/fixture/` | 真实状态检查点与 15 对输入输出。规划时上面两文件各 15 行交集均逐位匹配。 |
+| `qwen4-9b-four-card-packages-20261210-LghCU8/w8a16/` | 原 C128 图及 M8 补丁使用的源权重。 |
+| `length-study-7PqvwCJQ/scratch/q4-512/` | 已验收的 C512 包，须使用配套资产与执行器。 |
+| `qwen4-prefill-N5xJ0rig/` | 投影和静态后缀权重以 zstd 补丁保存。`README-storage.md` 与 `restore-m8.sh` 仅作历史记录。旧恢复路径不可直接运行。保留归档，在新暂存区用匹配的 W8 基础文件只重建 04–06 层，核查清单、来源、长度和格式。 |
+| `qwen4-decode-investigation-7NvibO6B/{cores,delta,pairs}/` | 合并端口、放置、路由检查和行借用原型。 |
+| `attention-sizing-9RbvheEM/` | 第 3 层容量、当前行输出和 M8 布局对照。第 7 层须用自身权重。 |

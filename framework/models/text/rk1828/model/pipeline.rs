@@ -5,15 +5,16 @@
 use super::{greedy, Decoder, Layer, Table, TextModel, QWEN_WIDTH};
 use crate::graph::Graph;
 use crate::qwen4_delta::DeltaTeam;
-use crate::runtime::generation::{Generation, GenerationPolicy, Mode, Phase};
+use crate::runtime::generation::{Generation, Mode, Phase};
 use crate::runtime::Result;
+use specferry_inference::text::{rk1828::supported_capacity, QWEN35_9B};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread;
 
 const CARDS: usize = 4;
-const VOCABULARY: u32 = TextModel::Qwen35.vocabulary();
+const LAYERS_PER_CARD: usize = QWEN35_9B.layers / CARDS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Schedule {
@@ -168,13 +169,13 @@ impl<'a> QwenPipeline<'a> {
     team: Option<&DeltaTeam>,
     run: impl FnOnce(&mut Self) -> Result<T>,
   ) -> Result<T> {
-    if !matches!(capacity, 128 | 512 | 1024 | 2048) {
+    if !supported_capacity(capacity) {
       return Err("Expected C128, C512, C1024 or C2048 for Qwen3.5-9B".into());
     }
     let embeddings = Table::open(
       &root.join("tables/embed_tokens.bf16"),
       QWEN_WIDTH,
-      VOCABULARY,
+      QWEN35_9B.vocabulary,
       1.,
     )?;
     thread::scope(|scope| {
@@ -190,7 +191,7 @@ impl<'a> QwenPipeline<'a> {
             root,
             TextModel::Qwen35,
             capacity,
-            card * 8..card * 8 + 8,
+            card * LAYERS_PER_CARD..(card + 1) * LAYERS_PER_CARD,
             |name| {
               graphs
                 .get(name)
@@ -260,14 +261,8 @@ impl<'a> QwenPipeline<'a> {
     Ok(())
   }
 
-  pub fn generate(
-    &mut self,
-    ids: &[u32],
-    stop: &[u32],
-    limit: usize,
-    schedule: Schedule,
-  ) -> Result<Generation> {
-    let policy = GenerationPolicy::new(VOCABULARY, stop, self.capacity)?;
+  pub fn generate(&mut self, ids: &[u32], limit: usize, schedule: Schedule) -> Result<Generation> {
+    let policy = TextModel::Qwen35.generation_policy(self.capacity)?;
     policy.validate(ids, Mode::Generate(limit))?;
     self
       .input

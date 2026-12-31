@@ -3,7 +3,7 @@
 use crate::common::{child, is_measurement_file, Query, Report};
 use clap::Args;
 use serde_json::{json, Value};
-use specferry_inference::metrics::{decode_rate, forecast};
+use specferry_inference::metrics::{decode_rate, forecast, output_rate, valid_intervals};
 use std::path::Path;
 
 pub(super) fn records(location: &Path) -> Query<Vec<Value>> {
@@ -71,7 +71,7 @@ fn seconds(value: &Value) -> Query<f64> {
     .ok_or_else(|| "Expected a finite nonnegative generation duration".into())
 }
 
-pub(super) fn summarize(runs: &[Value]) -> Query<Report> {
+pub(crate) fn summarize(runs: &[Value]) -> Query<Report> {
   if runs.is_empty() {
     return Err("No measured generations".into());
   }
@@ -83,28 +83,25 @@ pub(super) fn summarize(runs: &[Value]) -> Query<Report> {
   let mut count = 0;
   let mut intervals = 0;
   for run in runs {
-    let tokens = run["tokens"].as_array().ok_or("Missing tokens")?.len();
+    let ids = run["tokens"].as_array().ok_or("Missing tokens")?;
+    if !ids.iter().all(Value::is_u64) {
+      return Err("Expected unsigned token IDs".into());
+    }
+    let tokens = ids.len();
     let times = run["token_seconds"]
       .as_array()
       .ok_or("Missing token_seconds")?;
     let p = seconds(&run["prefill_seconds"])?;
     let f = seconds(&run["first_token_seconds"])?;
     let t = seconds(&run["total_seconds"])?;
-    let mut elapsed = 0.;
-    for time in times {
-      let step = seconds(time)?;
-      if step == 0. {
-        return Err("Decode intervals must be positive".into());
-      }
-      elapsed += step;
-    }
-    if times.len() != tokens.saturating_sub(1) || p > f || f > t || f + elapsed > t + 1e-6 {
+    let steps = times.iter().map(seconds).collect::<Result<Vec<_>, _>>()?;
+    if p > f || !valid_intervals(tokens, f, t, &steps) {
       return Err("Inconsistent generation timings".into());
     }
     prefill += p;
     first += f;
     wall += t;
-    decode += elapsed;
+    decode += steps.iter().sum::<f64>();
     if tokens > 1 {
       post_first_wall += t - f;
     }
@@ -113,17 +110,19 @@ pub(super) fn summarize(runs: &[Value]) -> Query<Report> {
   }
   let n = runs.len() as f64;
   let mut report = Report::new(&[]);
-  let post_first = (post_first_wall > 0.).then(|| intervals as f64 / post_first_wall);
-  // Preserve the validator's interval-based metric alongside wall-clock Decode.
+  if !wall.is_finite() || !decode.is_finite() {
+    return Err("Generation timing overflow".into());
+  }
+  // A single-token answer contributes to output rate but has no post-first interval.
   report.summary = json!({
     "measured_requests": runs.len(),
     "generated_tokens": count,
-    "output_tokens_per_second": (wall > 0.).then(|| count as f64 / wall),
+    "output_tokens_per_second": output_rate(count,wall),
     "prefill_seconds": prefill / n,
     "ttft_seconds": first / n,
     "decode_intervals": intervals,
-    "decode_tokens_per_second": (decode > 0.).then(|| intervals as f64 / decode),
-    "post_first_tokens_per_second": post_first,
+    "decode_tokens_per_second": output_rate(intervals,post_first_wall),
+    "interval_tokens_per_second": output_rate(intervals,decode),
     "request_seconds": wall / n,
   });
   Ok(report)
@@ -290,8 +289,8 @@ mod tests {
       "token_seconds":[0.5, 0.5], "total_seconds":4.
     });
     let summary = summarize(std::slice::from_ref(&run)).unwrap().summary;
-    assert_eq!(summary["decode_tokens_per_second"], 2.);
-    assert_eq!(summary["post_first_tokens_per_second"], 1.);
+    assert_eq!(summary["interval_tokens_per_second"], 2.);
+    assert_eq!(summary["decode_tokens_per_second"], 1.);
     assert_eq!(summary["output_tokens_per_second"], 0.75);
     run["total_seconds"] = json!(2.9);
     assert!(summarize(&[run]).is_err());

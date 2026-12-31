@@ -47,6 +47,8 @@ impl StopReason {
 #[derive(Debug)]
 pub struct Generation {
   pub ids: Vec<u32>,
+  /// Absolute next input position. The final prediction has not entered model state.
+  pub consumed: usize,
   pub started_at: Instant,
   pub ttft: Duration,
   pub wall: Duration,
@@ -62,9 +64,7 @@ impl Generation {
   }
 
   pub fn post_first_rate(&self) -> Option<f64> {
-    if !self.stop_reason.is_generation() {
-      return None;
-    }
+    self.stop_reason.is_generation().then_some(())?;
     super::metrics::decode_rate(
       self.ids.len(),
       self.ttft.as_secs_f64(),
@@ -81,6 +81,24 @@ pub struct GenerationPolicy<'a> {
   capacity: usize,
 }
 
+/// The ordinary loop and diagnostics with a separate Decode pass use the same stopping rules.
+#[derive(Clone, Copy)]
+pub struct PredictionBudget<'a> {
+  pub limit: usize,
+  stop_ids: &'a [u32],
+  reason: StopReason,
+}
+
+impl PredictionBudget<'_> {
+  pub fn stop_reason(self, last: u32, count: usize) -> Option<StopReason> {
+    if self.reason.is_generation() && self.stop_ids.contains(&last) {
+      Some(StopReason::Eos)
+    } else {
+      (count == self.limit).then_some(self.reason)
+    }
+  }
+}
+
 impl<'a> GenerationPolicy<'a> {
   pub fn new(vocabulary: u32, stop_ids: &'a [u32], capacity: usize) -> Result<Self> {
     if capacity == 0 || vocabulary == 0 || stop_ids.iter().any(|&id| id >= vocabulary) {
@@ -93,16 +111,20 @@ impl<'a> GenerationPolicy<'a> {
     })
   }
 
+  pub(crate) fn valid(self, id: u32) -> bool {
+    id < self.vocabulary
+  }
+  pub(crate) fn is_stop(self, id: u32) -> bool {
+    self.stop_ids.contains(&id)
+  }
+
   pub fn capacity(self) -> usize {
     self.capacity
   }
 
-  /// The last prediction is returned before it becomes a model input.
   /// A prompt of C rows can still yield one token on a C-row graph.
-  fn budget(self, prompt: &[u32], mode: Mode<'_>) -> Result<(usize, StopReason)> {
-    if prompt.is_empty()
-      || prompt.len() > self.capacity
-      || prompt.iter().any(|&id| id >= self.vocabulary)
+  pub fn budget(self, prompt: &[u32], mode: Mode<'_>) -> Result<PredictionBudget<'a>> {
+    if prompt.is_empty() || prompt.len() > self.capacity || prompt.iter().any(|&id| !self.valid(id))
     {
       return Err(
         format!(
@@ -113,23 +135,26 @@ impl<'a> GenerationPolicy<'a> {
       );
     }
     let available = self.capacity - prompt.len() + 1;
-    match mode {
-      Mode::Generate(0) => Err("Expected a positive generation limit".into()),
-      Mode::Generate(count) if count > available => Ok((available, StopReason::Capacity)),
-      Mode::Generate(count) => Ok((count, StopReason::MaxNewTokens)),
-      Mode::Prefix => Ok((0, StopReason::Prefix)),
+    let (limit, reason) = match mode {
+      Mode::Generate(0) => return Err("Expected a positive generation limit".into()),
+      Mode::Generate(count) if count > available => (available, StopReason::Capacity),
+      Mode::Generate(count) => (count, StopReason::MaxNewTokens),
+      Mode::Prefix => (0, StopReason::Prefix),
       Mode::Forced(inputs) => {
         if inputs.is_empty()
           || inputs.len() >= available
-          || inputs
-            .iter()
-            .any(|&id| id >= self.vocabulary || self.stop_ids.contains(&id))
+          || inputs.iter().any(|&id| !self.valid(id) || self.is_stop(id))
         {
           return Err("Expected a complete, in-context replay of non-stop token IDs".into());
         }
-        Ok((inputs.len() + 1, StopReason::Forced))
+        (inputs.len() + 1, StopReason::Forced)
       }
-    }
+    };
+    Ok(PredictionBudget {
+      limit,
+      reason,
+      stop_ids: self.stop_ids,
+    })
   }
 
   /// Allow adapters to reject incompatible prompts before opening device graphs.
@@ -146,32 +171,29 @@ impl<'a> GenerationPolicy<'a> {
     reused: usize,
     mut forward: impl FnMut(&[u32], usize, Phase) -> Result<Option<u32>>,
   ) -> Result<Generation> {
-    let (limit, mut stop_reason) = self.budget(prompt, mode)?;
+    let budget = self.budget(prompt, mode)?;
     if reused >= prompt.len() {
       return Err("A retained prompt needs a final row to consume".into());
     }
 
-    let mut ids = Vec::with_capacity(limit);
+    let mut ids = Vec::with_capacity(budget.limit);
     let started_at = Instant::now();
     let first = forward(&prompt[reused..], reused, Phase::Prefill)?;
     let ttft = started_at.elapsed();
-    if mode == Mode::Prefix {
+    let stop_reason = if mode == Mode::Prefix {
       if first.is_some() {
         return Err("Unexpected sampling in prefix replay".into());
       }
+      StopReason::Prefix
     } else {
       let mut prediction = first.ok_or("Missing first token")?;
       loop {
-        if prediction >= self.vocabulary {
+        if !self.valid(prediction) {
           return Err("Prediction outside the checkpoint vocabulary".into());
         }
         ids.push(prediction);
-        if matches!(mode, Mode::Generate(_)) && self.stop_ids.contains(&prediction) {
-          stop_reason = StopReason::Eos;
-          break;
-        }
-        if ids.len() == limit {
-          break;
+        if let Some(reason) = budget.stop_reason(prediction, ids.len()) {
+          break reason;
         }
         let index = ids.len() - 1;
         let input = match mode {
@@ -181,13 +203,14 @@ impl<'a> GenerationPolicy<'a> {
         let position = prompt.len() + index;
         prediction = forward(&[input], position, Phase::Decode)?.ok_or("Missing Decode output")?;
       }
-    }
+    };
     let wall = if ids.len() < 2 {
       ttft
     } else {
       started_at.elapsed()
     };
     Ok(Generation {
+      consumed: prompt.len() + ids.len().saturating_sub(1),
       ids,
       started_at,
       ttft,
@@ -196,15 +219,6 @@ impl<'a> GenerationPolicy<'a> {
       stop_reason,
     })
   }
-}
-
-pub fn retained_positions(history: Option<&[u32]>, prompt: &[u32]) -> Result<usize> {
-  let history = history.ok_or("No completed generation to retain")?;
-  if history.is_empty() || !prompt.starts_with(history) {
-    return Err("Prompt must include the exact previous input and generated tokens".into());
-  }
-  // The last prediction has been returned to the caller and has yet to enter model state.
-  Ok(history.len() - 1)
 }
 
 #[cfg(test)]
@@ -286,6 +300,7 @@ mod tests {
         )
         .unwrap();
       assert_eq!(consumed, length + expected - 1);
+      assert_eq!(response.consumed, consumed);
       assert_eq!(response.ids.len(), expected);
       assert_eq!(response.stop_reason, stop);
     }
@@ -330,6 +345,7 @@ mod tests {
       .unwrap();
     assert_eq!(seen, [10, 20, 30, 40]);
     assert_eq!(replay.ids, [49; 3]);
+    assert_eq!(replay.consumed, seen.len());
     assert_eq!(replay.stop_reason, StopReason::Forced);
     assert_eq!(replay.output_rate(), None);
     assert_eq!(replay.post_first_rate(), None);
@@ -337,26 +353,23 @@ mod tests {
       .run(&[10, 20], Mode::Prefix, 0, |_, _, _| Ok(None))
       .unwrap();
     assert_eq!(prefix.stop_reason, StopReason::Prefix);
+    assert_eq!(prefix.consumed, 2);
     assert_eq!(prefix.output_rate(), None);
+    assert_eq!(prefix.post_first_rate(), None);
   }
 
   #[test]
-  fn retained_history_requires_exact_ids_and_reconsumes_the_final_prediction() {
-    let history = [8, 9, 10, 11];
+  fn retained_generation_consumes_only_the_uncommitted_suffix() {
     let prompt = [8, 9, 10, 11, 12];
-    let reused = retained_positions(Some(&history), &prompt).unwrap();
-    assert_eq!(reused, 3);
-    assert!(retained_positions(Some(&history), &[8, 9, 10, 12, 11]).is_err());
-    assert!(retained_positions(Some(&history), &[8, 9, 10]).is_err());
-    assert!(retained_positions(None, &[8]).is_err());
     let policy = GenerationPolicy::new(20, &[19], 8).unwrap();
     let retained = policy
-      .run(&prompt, Mode::Generate(1), reused, |tokens, position, _| {
+      .run(&prompt, Mode::Generate(1), 3, |tokens, position, _| {
         assert_eq!(tokens, [11, 12]);
         assert_eq!(position, 3);
         Ok(Some(9))
       })
       .unwrap();
     assert_eq!(retained.reused, 3);
+    assert_eq!(retained.consumed, prompt.len());
   }
 }

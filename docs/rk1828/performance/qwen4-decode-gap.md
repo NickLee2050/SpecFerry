@@ -1,416 +1,329 @@
-# Why the four-card Decode rate is still low
+<a id="why-the-four-card-decode-rate-is-still-low"></a>
 
-> **摘要**　在这次四卡回放对应的时间预算中，串行图调用耗时228.76ms，图外工作另占145.30ms。若目标为10tok/s，每步只有100ms，单独消除任一类开销仍达不到目标。
+# 四卡 Decode 速度仍低的原因
 
-**The measured step has two independent budget problems.** The serial graph
-calls alone take 228.76 ms. Work outside these calls takes another 145.30 ms.
-Even 10 tok/s allows only 100 ms for the entire step. Eliminating either
-category in isolation would miss that target if the other costs stayed fixed.
+> **摘要**　四卡实测每步串行图调用耗时 228.76 ms，图外工作另占 145.30 ms。
+> 目标为 10 tok/s 时，整步只有 100 ms。若另一项开销不变，单独消除任一项都达不到目标。
 
-## Which gap is measurable?
+<a id="which-gap-is-measurable"></a>
 
-The [four-card experiment](../experiments/qwen4-decode-followup-results.md) uses the
-pruned Qwen4-9B-A3B checkpoint, 40 hybrid decoder layers, W8A16 with a W6A16
-head, C128 and one 96/16 request at a time. The numbers in this analysis
-refer to the original five-worker placement. The [later Decode investigation](../experiments/qwen4-decode-investigation-results.md)
-compiled streaming DeltaNet with attention and exercised real Session Decode
-callbacks using prescribed input rows. These fragments have a sliced head.
-A generation rate for an equivalent 40-layer vendor Session remains unknown.
+## 哪些差距可以量化
 
-Two comparisons answer different questions.
+[四卡实验](../experiments/qwen4-decode-followup-results.md)使用剪枝后的 Qwen4-9B-A3B，40 层混合解码器，W8A16、W6A16 输出头、
+C128，一次运行一个 96/16 请求。这里分析的是最早每卡五个工作进程的放置方案。
+[后续 Decode 研究](../experiments/qwen4-decode-investigation-results.md)编译了流式 DeltaNet 和注意力，并用指定输入行执行真实的
+Session Decode 回调。这些片段只用部分输出头。等效 40 层原厂 Session 的生成速度仍未知。
 
-* On the **same checkpoint and same card**, the older Qwen3.5-0.8B W6A16
-  [general graphs](qwen.md#group-32-integer-weights-on-one-rk1828)
-  and [dedicated Session](qwen.md#fp16-decoder-and-vocabulary-controls)
-  both used a W6A16 head. They produced the same 16 IDs for the same 96-ID
-  input. Pooling the post-first intervals as 15 / (mean wall − mean TTFT)
-  gives 10.16 and 113.90 tok/s, an 11.21× gap. The older 114.38 figure uses
-  the first and last callbacks. The generic path used six two-core decoder
-  groups, host state handling and C128. The dedicated path used eight cores,
-  a 128-row Prefill shape and C512. This establishes a real difference between
-  deployed stacks. It cannot isolate one API cost. With FP16 weights and
-  FP16 heads in both paths, the corresponding rates are 8.71 and 69.25 tok/s.
-* For a **target budget**, [Firefly reports Rockchip's multi-card results](https://community.t-firefly.com/eco-software/rk1828-27b?readme_locale=zh-cn)
-  on an RK3588 host with PCIe RK1828 SO-DIMM cards. Qwen3.5-9B W4A16 on two
-  cards reached 33.19 tok/s with a 4K input and 128 outputs. That translates
-  to 30.13 ms per step. The model architecture, precision, runtime, number of
-  cards, board format and workload differ. It is useful as a latency target
-  only. On Qwen4 itself, [the earlier W4 trial](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)
-  moved Decode from 2.168 to 2.377 tok/s on the old four-worker schedule and
-  diverged at prediction 11. Its forced-history result was also far from 30 ms.
+可比较的有两种差距。
 
-## Why four cards do not quarter the time
+- **同一检查点和同一卡。** 早期 Qwen3.5-0.8B W6A16 的[通用图](qwen.md#group-32-integer-weights-on-one-rk1828)
+  和[专用 Session](qwen.md#fp16-decoder-and-vocabulary-controls)都用 W6A16 输出头。相同 96 个输入 ID 生成相同 16 个 ID。
+  用 15 /（平均总耗时 − 平均 TTFT）汇总首词元后间隔，得到 10.16 和 113.90 tok/s，
+  相差 11.21 倍。旧值 114.38 取首末回调间隔。通用路径用六组双核解码器、主机状态处理
+  和 C128。专用路径用八核、128 行 Prefill 和 C512。这说明部署方案间确有差距，
+  无法单独量出某个 API 的代价。两边都用 FP16 权重和 FP16 头时分别为 8.71 和 69.25 tok/s。
+- **目标预算。** [Firefly 发布的瑞芯微多卡结果](https://community.t-firefly.com/eco-software/rk1828-27b?readme_locale=zh-cn)来自 RK3588 主机和
+  PCIe RK1828 SO-DIMM 卡。Qwen3.5-9B W4A16 双卡在 4K 输入、128 输出下达
+  33.19 tok/s，相当于每步 30.13 ms。模型架构、精度、运行时、卡数、板型和负载均不同，
+  只能用作延迟目标。Qwen4 [早期 W4 试验](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)在原四进程调度下把 Decode 从
+  2.168 提到 2.377 tok/s，但第 11 次预测出现偏差。固定历史时离 30 ms 也很远。
 
-Each card owns ten consecutive layers. Different Prefill rows can use different
-cards concurrently. For a single autoregressive Decode row, the next card needs
-the preceding card's hidden output. The 20 main row intervals are ordered.
-The independent PLE projection, position inputs and KV commits can overlap
-useful work, but they do not decouple consecutive decoder layers.
+<a id="why-four-cards-do-not-quarter-the-time"></a>
 
-Each of 30 DeltaNet layers runs a projection graph and a residual/mixture-of-experts
-(MoE) graph. Each of ten attention layers runs three graphs. That is 90 synchronous
-decoder calls, plus two for PLE and two for the output. The device-row bridge
-requires the linked decoder graphs to use the same single-core mask. The 90
-calls therefore have single-core placement, even with all four cards resident.
-This describes the binding contract. Utilization inside a graph is unobserved.
+## 四卡为何不能把时间缩至四分之一
 
-The software timestamps include SDK dispatch, device execution, waiting and
-any work hidden by the runtime. They cannot assign all synchronous graph time
-to launch, arithmetic or memory. The [single-layer top-k experiment](../experiments/qwen4-decode-results.md#does-active-expert-count-change-cost)
-holds the weight file fixed and varies the number of selected experts. The
-isolated W8 layer-0 MoE graph takes 0.804, 1.972 and 3.401 ms for 1, 8 and 16
-experts. This disproves a purely fixed per-call explanation for that graph.
-Its numbers cannot be multiplied by 40 to obtain a measured whole-model cost.
+每卡负责连续十层。Prefill 的不同行可以在不同卡并行。单请求自回归 Decode 时，
+下一张卡依赖上一张卡输出的隐藏状态，一行的 20 个主要执行区间有先后顺序。
+独立的逐层嵌入（PLE）投影、位置输入和 KV 提交可与计算重叠，连续解码层的依赖仍在。
 
-## Direct measurement of the selected schedule
+30 个 DeltaNet 层各运行投影图和残差/混合专家（MoE）图，十个注意力层各运行三张图，
+合计 90 次同步解码器调用，另有 PLE 与输出各两次。设备行直接交接要求相连解码图采用
+相同的单核掩码，所以即使四卡都常驻，这 90 次调用也是单核放置。图内利用率没有观测值。
 
-A separate diagnostic built from the final Rust source used the same Release
-C++ bridge, package, placement and all seven selected options. It added graph
-and port names to the existing timers. The PLE worker returned its own timings
-alongside its result, so the caller counted only its wait on the serial path.
-The worker-local buffers were written to disk after generation. This probe
-matched 800 hidden rows and the two 39/2 state checkpoints. All three 96/16
-requests matched the 16 expected IDs. The traced middle request took 374.06 ms
-per Decode step, 0.62% above its untraced neighbors' mean of 371.76 ms.
-Generation wall changed by +1.04%. The separate performance result uses the
-unmodified Release measurement path and a median of 372.72 ms.
+软件时间戳包含 SDK 分发、设备执行、等待和运行时隐藏的工作，无法区分启动、计算和访存。
+[单层 top-k 实验](../experiments/qwen4-decode-results.md#does-active-expert-count-change-cost)固定权重文件，只改变选中专家数。W8 第 0 层 MoE 图单独运行时，
+1、8、16 个专家分别耗时 0.804、1.972、3.401 ms。这说明固定调用成本不能完全解释该图耗时，
+也不能把局部数字乘 40 当作整模实测。
 
-The following mean times cover the 15 post-first positions in the traced
-request. Each row follows the hidden vector from card to card. The four cards'
-ordered worker spans averaged 93.85, 88.12, 86.50 and 104.75 ms per step.
+<a id="direct-measurement-of-the-selected-schedule"></a>
 
-| On the serial path | ms/step | Share |
+## 实测选定调度方案
+
+另用最终 Rust 源码构建诊断程序，保持 Release C++ 桥、包、放置和七项配置相同。
+在原计时器上增加图和端口名称。PLE 工作进程随结果返回本地计时，调用方只计串行路径的等待。
+生成后再将各进程的缓冲区写盘。800 行隐藏状态和两个 39/2 状态检查点均匹配。
+三次 96/16 请求都得到预期的 16 个 ID。中间带跟踪的一次 Decode 为 374.06 ms/步，
+比前后未跟踪两次的均值 371.76 ms 高 0.62%，生成总耗时增加 1.04%。
+单独发布的性能结果取原版 Release 测量路径的中位数 372.72 ms。
+
+下表取跟踪请求首词元后 15 个位置的均值，按隐藏向量在卡间传递的顺序跟踪。
+四卡上有序的工作进程区间每步平均为 93.85、88.12、86.50、104.75 ms。
+
+| 串行路径 | ms/步 | 占比 |
 | --- | ---: | ---: |
-| 93 synchronous graph calls | 228.76 | 61.2% |
-| 145 explicit reads and writes | 106.77 | 28.5% |
-| 30 host FP32 DeltaNet updates and conversions | 33.54 | 9.0% |
-| Other host work, gaps, selection and waits | 4.99 | 1.3% |
-| Whole step | 374.06 | 100% |
+| 93 次同步图调用 | 228.76 | 61.2% |
+| 145 次显式读写 | 106.77 | 28.5% |
+| 30 次主机 FP32 DeltaNet 更新和转换 | 33.54 | 9.0% |
+| 其余主机工作、间隔、选词和等待 | 4.99 | 1.3% |
+| 整步 | 374.06 | 100% |
 
-The 94th graph is the concurrent PLE projection. It took 4.03 ms plus
-transfers, with an average join wait of 0.004 ms. Its three transfers,
-30 position-input writes and 54 deferred KV calls account for the remaining
-87 of 232 explicit synchronizations. They overlap the row processing. Adding
-their durations to the table would double-count time.
+第 94 张图是并发的 PLE 投影，本身用时 4.03 ms，另有传输，平均汇合等待 0.004 ms。
+其三次传输、30 次位置输入写入和 54 次延后 KV 调用，正好是 232 次显式同步中
+余下的 87 次。它们和行处理重叠，加到表里会重复计时。
 
-| Synchronous graph role on the serial path | Calls/step | ms/step |
+| 串行路径中的同步图 | 调用次数/步 | ms/步 |
 | --- | ---: | ---: |
-| DeltaNet residual and MoE | 30 | 89.10 |
-| Attention residual and MoE | 10 | 29.29 |
-| DeltaNet projection | 30 | 55.61 |
-| Attention projection | 10 | 14.78 |
-| Attention core | 10 | 35.17 |
-| PLE tail | 1 | 1.38 |
-| Final mixer | 1 | 1.20 |
-| Vocabulary projection | 1 | 2.25 |
+| DeltaNet 残差与 MoE | 30 | 89.10 |
+| 注意力残差与 MoE | 10 | 29.29 |
+| DeltaNet 投影 | 30 | 55.61 |
+| 注意力投影 | 10 | 14.78 |
+| 注意力核心 | 10 | 35.17 |
+| PLE 尾段 | 1 | 1.38 |
+| 最后的混合器 | 1 | 1.20 |
+| 词表投影 | 1 | 2.25 |
 
-The 40 residual/MoE graphs consume **118.38 ms** together. The timestamps
-do not isolate MoE from the rest of each suffix. The entire vocabulary
-projection and logits readback take just 2.25 + 3.28 ms. On the IO side,
-72 hidden-row accesses take 51.38 ms. The 30 reads of DeltaNet projections
-and 30 writes of their mixer results take 45.08 ms. These two boundaries
-account for **90.3% of the serialized IO**. Even removing both and all CPU
-DeltaNet work at zero replacement cost would leave 244.06 ms, about 4.10 tok/s.
+40 张残差/MoE 图共用 **118.38 ms**，时间戳无法剥离后段图中 MoE 以外的工作。
+词表投影与 logits 回读总共只用 2.25 + 3.28 ms。72 次隐藏行读写占 51.38 ms，
+30 次 DeltaNet 投影读取与 30 次混合器结果写回共占 45.08 ms。
+这两处占**串行 IO 的 90.3%**。即使两处 IO 和全部 CPU DeltaNet 工作都能无代价移除，
+仍剩 244.06 ms，约 4.10 tok/s。
 
-## How expensive is switching graphs?
+<a id="how-expensive-is-switching-graphs"></a>
 
-One narrow diagnostic kept the actual W8 layer-4 projection and suffix on the
-same core, both with their own inputs. It restored the 95th zero-based position's
-state, advanced the layer on positions 96–110, then replayed the frozen inputs
-at each position. For each pair A and B, compare 12 consecutive A calls followed
-by 12 B calls against 12 repetitions of A then B. Reverse A and B and alternate
-measurement order across positions. Each collection begins with an untimed call
-of its first graph. IO and validation stay outside timing. Projection results,
-scales and suffix outputs matched bitwise, as did the first and final states.
+## 切换图的开销
 
-Two independent processes each timed 1,440 calls. In the second process the
-first collection of each pair ran last. The first two timing columns are
-medians per call. For each pair, divide the interleaved time minus the grouped
-time by 22 extra switches before taking the median in the fourth column.
+一项小实验把第 4 层实际 W8 投影与后段图固定在同一核心，各自保留输入。
+恢复从零编号的位置 95 状态，推进到位置 96–110，再逐位置回放固定输入。
+每对图 A、B 比较两种顺序，先连调 12 次 A 再调 12 次 B，或 A、B 交替 12 轮。
+另交换 A 和 B，在不同位置轮换测量先后。每组测量前先运行一次首图，不计时。
+IO 和验证在计时外。投影结果、缩放值、后段输出及首末状态均逐位一致。
 
-| Order | Grouped (ms) | Interleaved (ms) | Difference per switch (µs, range) | Interleaved slower |
+两个独立进程各计 1,440 次调用。第二个进程把每对中的首组测量移至最后。
+前两列耗时是单次调用中位数。每对用交替耗时减连续耗时，除以额外 22 次切换，
+再取中位数，见第四列。
+
+| 顺序 | 连续（ms） | 交替（ms） | 每次切换的差值（µs，范围） | 交替较慢的次数 |
 | --- | ---: | ---: | ---: | ---: |
-| Forward | 2.020 | 2.051 | +15.8 (−57.1 to +223.9) | 24/30 |
-| Reverse | 2.041 | 2.026 | −18.0 (−107.5 to +56.4) | 11/30 |
+| 正序 | 2.020 | 2.051 | +15.8（−57.1 至 +223.9） | 24/30 |
+| 反序 | 2.041 | 2.026 | −18.0（−107.5 至 +56.4） | 11/30 |
 
-**The effect reversed with order.** Neither run establishes a repeatable cost
-for switching these two graphs. Replaying frozen inputs may reuse cached data.
-Both orders make the same number of calls, so the experiment cannot measure
-their common launch cost or predict the gain from combining graphs.
+**改变测量顺序后差值反号。** 两次实验都未证明切换这两张图有可重复的固定开销。
+固定输入回放可能复用缓存。两种顺序调用次数相同，也量不出共同启动成本，无法预测合图收益。
 
-There is also a conditional bound. If every synchronous RKNN3 launch had
-the same nonnegative fixed cost, independent of graph and residency, that
-cost could not exceed the 398 µs mean for a 16-row single-core 2048 × 512
-[projection collection](../experiments/qwen4-decode-results.md#projection-topology-and-two-card-measurements)
-using this SDK. Even 94 such fees would total at most 37.4 ms. The assumption
-does not constrain graph-specific setup or completion waits.
+可以给出一个有条件的上限。假设每次 RKNN3 同步启动都有相同的非负固定成本，
+与图和驻留方式无关，那么它至多为该 SDK 下 16 行单核 2048 × 512
+[投影测试](../experiments/qwen4-decode-results.md#projection-topology-and-two-card-measurements)的均值 398 µs。即使收取 94 次也不超过 37.4 ms。
+这一假设无法约束各图特有的准备或完成等待。
 
-## Latency budgets
+<a id="latency-budgets"></a>
 
-With the observed serial graph times held fixed and everything else free,
-the rate would be 4.37 tok/s. Making those calls free and holding the rest
-fixed gives 6.88 tok/s. These are counterfactuals on the measured schedule.
-Changing placement, fusion or concurrency can change both costs.
+## 延迟预算
 
-| Target | Whole-step budget | Reduction from 372.72 ms | Budget per four-layer window if PLE and output were free |
+若串行图耗时不变，其余开销归零，速度为 4.37 tok/s。若串行图耗时归零而其余不变，
+则为 6.88 tok/s。两者都是基于实测调度的假设，改变放置、融合或并行度可能同时影响两项。
+
+| 目标 | 整步预算 | 比 372.72 ms 需缩短 | 假设 PLE 和输出免费，每四层的平均预算 |
 | --- | ---: | ---: | ---: |
 | 5 tok/s | 200.00 ms | 46.3% | 20.00 ms |
 | 10 tok/s | 100.00 ms | 73.2% | 10.00 ms |
 | 20 tok/s | 50.00 ms | 86.6% | 5.00 ms |
 | 33.19 tok/s | 30.13 ms | 91.9% | 3.01 ms |
 
-The 90 decoder calls alone average 22.39 ms per four layers, before adding
-IO or CPU state work. A tenfold improvement over the current measured rate
-would allow 37.27 ms per step and 3.73 ms per window before PLE and output.
+仅 90 次解码器调用平均每四层就需 22.39 ms，尚未计 IO 和 CPU 状态工作。
+若要达到实测速率的十倍，每步预算为 37.27 ms，扣除 PLE 和输出前每四层只有 3.73 ms。
 
-### A concrete test at layers 4–7
+<a id="a-concrete-test-at-layers-47"></a>
 
-These are the same four layers as the [existing replay](../experiments/qwen4-decode-results.md#four-layer-replay).
-Use the interval from worker 2 starting its row through worker 3 producing
-its row in the real five-worker-per-card pipeline. Each column is the mean
-of 15 positions from one calibrated host trace. Each interval includes the
-handoff between the two workers. A position upload before the row or a KV
-commit after it falls outside this interval. A standalone replay must count
-that work when the overlap is unavailable.
+### 第 4–7 层的具体测试
 
-| In-pipeline window | Span (ms) | Nine graph calls (ms) | Ordered IO (ms) | CPU update (ms) |
+沿用[已有回放](../experiments/qwen4-decode-results.md#four-layer-replay)的四层，在实际每卡五进程流水中，取工作进程 2 开始处理一行到进程 3
+产出该行为止的区间。各列是一次校准后的主机跟踪中 15 个位置的均值。计入进程间交接，
+不计行开始前已上传的位置和行结束后才提交的 KV。独立回放若无法重叠这些工作就要计入。
+
+| 流水线内四层区间 | 总长（ms） | 九次图调用（ms） | 顺序 IO（ms） | CPU 更新（ms） |
 | --- | ---: | ---: | ---: | ---: |
-| Original | 44.47 | 22.06 | 17.25 | 5.08 |
-| Three transfer changes | 37.21 | 22.45 | 10.14 | 4.53 |
-| Selected schedule | 35.84 | 22.49 | 9.94 | 3.31 |
+| 原方案 | 44.47 | 22.06 | 17.25 | 5.08 |
+| 三项传输改动 | 37.21 | 22.45 | 10.14 | 4.53 |
+| 选定调度方案 | 35.84 | 22.49 | 9.94 | 3.31 |
 
-The four residual/MoE graphs alone take 11.84 ms in the last row. The
-other five graphs take 10.65 ms. Both exceed the entire 10 ms allowance
-for an average window at 10 tok/s. This is why removing host transfers
-alone cannot close the gap. The window is representative of the layer mix,
-but the 10 ms figure is a target average across ten windows, not a latency
-restriction on every individual group.
+最后一行中，仅四张残差/MoE 图就需 11.84 ms，另五张图需 10.65 ms。两项分别超过
+10 tok/s 下平均每四层 10 ms 的全部预算。因此单独取消主机传输仍不够。
+这个区间的层组合有代表性，10 ms 是十个区间的平均目标，每组实际耗时可以不同。
 
-## Combining attention and the residual graph
+<a id="combining-attention-and-the-residual-graph"></a>
 
-The first candidate retained the FP16 input projection at layer 7 and joined
-its W8A16 attention core with its W8A16 residual/MoE graph. The projection and
-the combined graph ran on core 7 of the first card. The latter borrowed the
-projection's two output rows. This removed one graph invocation and kept
-the attention result inside the new graph. The original graph pair already
-passed that activation through device memory.
+## 合并注意力与残差图
 
-The second candidate also concatenated the 8,192-element hidden row and the
-two new 512-element K and V rows into a single FP16 output. One 18 KiB read
-replaced a 16 KiB read and four 512-byte reads. **Both transfer exactly
-18 KiB of logical output.** The host still scatters K and V into the two
-history stripes and writes both to the card. The compiler also changed the
-residual input allocation from 256 KiB to 16 KiB. Both paths upload 16 KiB
-and verify the actual allocation before using it.
+首个候选保留第 7 层 FP16 输入投影，把 W8A16 注意力核心与 W8A16 残差/MoE 图合并。
+投影和新图都在第一张卡的核心 7 上运行，新图借用投影的两行输出。
+减少一次图调用并将注意力结果留在新图内。原来两图之间也已通过设备内存传递该激活。
 
-Each process restored the same 96-token prefix and advanced positions 96–110
-at layers 4–7 using the recorded layer-3 outputs. It ran one correctness pass,
-five uninstrumented 15-step collections and a traced collection between the
-second and third uninstrumented collections. The single-owner replay includes
-position uploads, all four layers, FP32 updates and KV commits. All 15 hidden
-outputs and the first and final states matched bitwise for both candidates.
+第二个候选把 8,192 元素的隐藏行和各 512 元素的新增 K、V 行拼成一个 FP16 输出。
+用一次 18 KiB 读取代替一次 16 KiB 和四次 512 字节读取。**逻辑输出量均为 18 KiB。**
+主机仍需把 K、V 分散到两个历史区并写回卡上。编译器还把残差输入分配从
+256 KiB 改为 16 KiB。两条路径都上传 16 KiB，使用前核实实际分配量。
 
-| Paired change | Control ms/step | Candidate ms/step | Reduction | Layer-7 graph ms | Layer-7 explicit IO ms |
+每个进程恢复相同的 96 词元前缀，以记录的第 3 层输出推进第 4–7 层的位置 96–110。
+先查一次正确性，再做五组不插桩的 15 步采集，第二、三组之间另做带跟踪的采集。
+同一进程完成的回放包括位置上传、四层计算、FP32 更新与 KV 提交。
+两个候选的 15 行隐藏输出及首末状态都逐位一致。
+
+| 成对改动 | 对照 ms/步 | 候选 ms/步 | 缩短 | 第 7 层图（ms） | 第 7 层显式 IO（ms） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Join, control first | 33.733 | 32.969 | 2.3% | 6.839 → 6.241 | 4.604 → 4.601 |
-| Join, candidate first | 34.028 | 32.891 | 3.3% | 6.832 → 6.131 | 4.746 → 4.197 |
-| Pack on top of join, control first | 34.019 | 31.445 | 7.6% | 6.177 → 6.253 | 4.565 → 2.682 |
-| Pack on top of join, candidate first | 33.035 | 31.531 | 4.6% | 6.141 → 6.229 | 4.514 → 2.494 |
+| 合图，先测对照 | 33.733 | 32.969 | 2.3% | 6.839 → 6.241 | 4.604 → 4.601 |
+| 合图，先测候选 | 34.028 | 32.891 | 3.3% | 6.832 → 6.131 | 4.746 → 4.197 |
+| 合图后打包输出，先测对照 | 34.019 | 31.445 | 7.6% | 6.177 → 6.253 | 4.565 → 2.682 |
+| 合图后打包输出，先测候选 | 33.035 | 31.531 | 4.6% | 6.141 → 6.229 | 4.514 → 2.494 |
 
-The first two timing columns use uninstrumented medians. The last two use
-the traced pass to explain the direction. Its time differed by −2.3% to
-+4.9% from its immediate neighbors. The ranges overlapped in both join pairs
-and in the reverse packing pair. The paired reductions cannot be added.
-The single-owner replay also pays for KV operations that can overlap the
-next stage in a real pipeline.
+前两列耗时为未插桩中位数。末两列取带跟踪的一次，用于解释变化方向。
+其耗时与相邻两组相比相差 −2.3% 至 +4.9%。合图的两组测试和反序打包测试
+都出现范围重叠，不能直接相加缩短量。独立回放还计入了实际流水中可与下一阶段重叠的 KV 操作。
 
-Moving the projection handoff back through host memory on the same core
-preserved the bits and took 34.238 ms per four-layer step in one process.
-With the same host handoff, the native two-core graph on cores 2–3 failed
-at position 96. It changed 4,285 of 8,192 hidden elements, with a relative
-L2 error of 0.0373%. The largest per-row relative L2 error was 1.0302% at
-position 105, with a maximum absolute error of 0.0023384. Both K and V
-also differed at the first checkpoint. The two-core candidate stopped
-before timing. This test cannot attribute the drift to a specific operation
-inside the recompiled graph.
+同核时将投影交接改回经主机内存，结果逐位一致，单进程四层每步用时 34.238 ms。
+保留主机交接后，运行在核心 2–3 的原生双核图在位置 96 就未通过。
+8,192 个隐藏元素中 4,285 个发生变化，相对 L2 误差 0.0373%。
+逐行最大相对 L2 误差出现在位置 105，为 1.0302%，最大绝对误差 0.0023384。
+首个检查点的 K、V 也都有差异。双核候选在计时前停止，无法定位重编译图中哪个算子造成偏差。
 
-### What survived in the four-card pipeline?
+<a id="what-survived-in-the-four-card-pipeline"></a>
 
-Only layer 7 used the joined graph and combined output. Its prefill consumed
-KV inline. Decode forwarded the hidden row before unpacking the combined
-output and committing the new KV. The other 39 layers, worker placement,
-FP32 update and output head were unchanged. The 39/2 run reproduced all
-800 hidden rows, logits, PLE, convolution, recurrence and valid KV state at
-both checkpoints bitwise. The snapshot path also checked both packed scratch
-rows against the graph's dense present outputs.
+### 四卡流水线保留了哪些收益
 
-| Five workers per card, 96/16 | TTFT (s) | Wall (s) | Output (tok/s) | Decode (tok/s) | Step (ms, range) |
+只有第 7 层使用合图和合并输出。Prefill 当场处理 KV。Decode 先交接隐藏行，再拆分输出并
+提交新增 KV。其余 39 层、进程放置、FP32 更新和输出头不变。39/2 测试中 800 行隐藏状态、
+logits、PLE、卷积、递归和两个检查点的有效 KV 均逐位一致。
+快照还将两行打包暂存数据与图的稠密 present 输出逐一核对。
+
+| 每卡五个进程，96/16 | TTFT（s） | 总耗时（s） | 总吞吐（tok/s） | Decode（tok/s） | 每步耗时（ms，范围） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Selected schedule, fresh control | 5.160 | 10.733 | 1.491 | 2.692 | 371.48 (369.94–371.61) |
-| Replace layer 7 only | 5.056 | 10.606 | 1.509 | 2.703 | 369.89 (368.16–370.93) |
+| 原定方案，新对照 | 5.160 | 10.733 | 1.491 | 2.692 | 371.48 (369.94–371.61) |
+| 仅替换第 7 层 | 5.056 | 10.606 | 1.509 | 2.703 | 369.89 (368.16–370.93) |
 
-Both rows use medians of three untraced requests. The pilot used the
-diagnostic build and added a fourth request, tracing request 2 between two
-clean requests. All four pilot generations matched the 16 BF16 IDs. The
-traced step differed by +0.14% from the mean of its neighbors and generation
-wall by +1.16%. The observed step reduction was **0.43%**. The ranges
-overlap, the executables differ and the result falls below the 3% threshold.
-No independent reverse full-model run was warranted. Retain the original
-five-worker schedule. This pilot cannot certify a ten-layer change.
+两行均取三次未跟踪请求的中位数。试测使用诊断版，增加一次请求，共四次，
+其中第 2 次带跟踪，前后各一次无跟踪。四次都匹配 16 个 BF16 ID。
+带跟踪时每步耗时比相邻两次均值高 0.14%，生成总耗时高 1.16%。
+观察到每步缩短 **0.43%**，但范围重叠，程序也不同，低于 3% 门槛。
+因此未再做独立反序整模测试，保留原五进程调度。此试测不足以验证十层改动。
 
-The following two host traces use the same activity timers and the same
-15 Decode positions. The original is the calibrated diagnostic from the
-[selected schedule](#direct-measurement-of-the-selected-schedule).
+以下两次主机跟踪使用相同的活动计时器和 15 个 Decode 位置。
+原方案数据来自[选定调度](#direct-measurement-of-the-selected-schedule)的校准诊断。
 
-| Per Decode step | Original | Layer-7 pilot |
+| 每步 Decode | 原方案 | 第 7 层试测 |
 | --- | ---: | ---: |
-| Total graph calls / serial graph calls | 94 / 93 | 93 / 92 |
-| Total explicit synchronizations / serial synchronizations | 232 / 145 | 228 / 145 |
-| Layer 7 from hidden input write through output read (ms) | 9.180 | 8.356 |
-| Layer 7 graph calls alone (ms) | 7.891 | 7.071 |
-| Layer 7 KV commit after handoff (ms) | 5.412 | 0.963 |
-| Commit overlapping downstream stages (ms) | 5.400 | 0.945 |
-| Layers 4–7 through handoff (ms) | 35.845 | 34.871 |
-| Whole serial graph time (ms) | 228.76 | 226.65 |
+| 图调用总数 / 串行调用数 | 94 / 93 | 93 / 92 |
+| 显式同步总数 / 串行同步数 | 232 / 145 | 228 / 145 |
+| 第 7 层从写入隐藏输入到读完输出（ms） | 9.180 | 8.356 |
+| 第 7 层图调用（ms） | 7.891 | 7.071 |
+| 第 7 层交接后提交 KV（ms） | 5.412 | 0.963 |
+| 提交与后续阶段重叠的时间（ms） | 5.400 | 0.945 |
+| 第 4–7 层至交接（ms） | 35.845 | 34.871 |
+| 串行图总时间（ms） | 228.76 | 226.65 |
 
-On every position in both traces, the KV commit finished before the next
-worker completed layers 8–9. In the original trace, 99.8% of the commit
-interval overlapped downstream processing. Removing four reads mainly
-shortened that background interval. The measured serial IO count stayed
-at 145. The smaller layer-7 graph time is visible before handoff. Neither
-trace measures device-internal execution or rules out contention during
-overlap. Adding the commit savings to the serial savings would overstate
-the effect on Decode.
+两次跟踪的每个位置，KV 提交都在下一进程完成第 8–9 层之前结束。原方案有 99.8%
+的提交区间与后续处理重叠。移除四次读取主要缩短了后台区间，串行 IO 仍为 145 次。
+第 7 层图调用耗时的下降出现在交接之前。两次跟踪都未量到设备内部执行，也不能排除重叠期间的竞争。
+若把提交和串行路径的节省相加，会高估 Decode 收益。
 
-### Could this change close the gap at all ten attention layers?
+<a id="could-this-change-close-the-gap-at-all-ten-attention-layers"></a>
 
-Hold all other intervals in the original trace fixed. Grant zero cost to
-all ten attention cores (35.17 ms), all ten attention residual/MoE graphs
-(29.29 ms) and the four remaining serial current-KV reads (3.01 ms).
-Even this optimistic calculation leaves **306.60 ms per step, or 3.26 tok/s**.
-It keeps the input projections because the proposed graph boundary keeps
-them. This is a sensitivity calculation on the measured schedule, not a
-device limit or a prediction of a ten-layer deployment.
+### 推广到十个注意力层能缩小多少差距
 
-The 30 DeltaNet layers alone spend 55.61 ms in projections, 89.10 ms in
-residual/MoE graphs, 45.08 ms reading projections and writing mixer results,
-and 33.54 ms in CPU updates and conversions. Using unrounded times gives
-**223.32 ms** before counting hidden-row handoffs. A 10 tok/s design must
-cut these components by at least 55.2% even if everything else were free.
-The two graph roles alone exceed the 100 ms target. A faster recurrent
-update needs a complementary reduction in graph execution time.
+固定原跟踪其余区间，假设十个注意力核心（35.17 ms）、十个注意力残差/MoE 图
+（29.29 ms）和余下四次串行当前 KV 读取（3.01 ms）全部免费。
+这样仍需 **306.60 ms/步，即 3.26 tok/s**。按拟议的图边界保留输入投影。
+这是基于实测调度的敏感性分析，不能当成设备极限或十层部署预测。
 
-## Distinguish host buffer capacity from Decode latency
+仅 30 个 DeltaNet 层的投影就需 55.61 ms，残差/MoE 图 89.10 ms，
+读投影及写混合器结果 45.08 ms，CPU 更新与转换 33.54 ms。
+按未取整数据相加，尚未算隐藏行交接就有 **223.32 ms**。即使其余工作免费，
+要达到 10 tok/s，也须把这些开销至少削减 55.2%。仅两种图的耗时就超过 100 ms，
+加快递归更新的同时还需缩短图执行时间。
 
-The stock default contiguous memory allocator (CMA) pool is 8 MiB.
-Four transfer proxies map 14 × 256 KiB each, or 14 MiB total. Even an
-empty default pool could serve at most 32 of 56 blocks. The separate
-32 MiB reservation did not prevent failures in the default pool.
-On two fresh proxies, the failure counter increased by 14 each, both
-completed all mappings, and all ten addresses printed per proxy were
-outside both reserved regions. All four individual W8 checks passed
-with stable warm counters. A four-card generation check was stopped
-during setup at the owner's request. No inference result came from it.
+<a id="distinguish-host-buffer-capacity-from-decode-latency"></a>
 
-| Card | In default pool among 10 logged blocks | Warm complete MoE ms/row | Graph ms/row |
+## 区分主机缓冲区容量与 Decode 延迟
+
+出厂默认连续内存分配器（CMA）池为 8 MiB。四个传输代理各映射 14 × 256 KiB，
+共 14 MiB。默认池即使全空，56 块中也最多容纳 32 块。另留的 32 MiB 无法防止默认池分配失败。
+两个新启动代理的失败计数各增 14，但全部映射均完成，各自打印的十个地址均在两处预留区外。
+四卡分别通过 W8 检查，热态计数稳定。四卡生成检查按用户要求在准备阶段终止，无推理结果。
+
+| 卡 | 记录的 10 块中位于默认池的数量 | 热态 MoE 完整耗时（ms/行） | 图耗时（ms/行） |
 | --- | ---: | ---: | ---: |
 | 1 | 8 | 2.590 | 1.934 |
 | 2 | 0 | 2.803 | 2.029 |
 | 3 | 10 | 2.740 | 2.014 |
 | 4 | 0 | 2.760 | 2.001 |
 
-Each mean covers eight collections of 16 layer-0 rows. Graph time came
-from separate collections. Device, test order and allocation differ.
-The 4.4% difference between the two groups of two cards cannot be
-attributed to allocation. Neither this control nor a successful vendor
-Session measures the benefit of pool expansion. Two earlier two-core
-Session replays and the accepted W8 four-card generator ran with an
-unchanged failure counter of 33. Keep boot settings unchanged.
+每个均值来自八组各 16 行的第 0 层测试。图耗时另测。卡、测试顺序和分配不同，
+不能把每组两卡之间的 4.4% 差异解释为分配造成的影响。这一对照和成功的原厂 Session
+都没有测量扩池收益。早先两次双核 Session 回放及已验收的四卡 W8 生成器运行时，
+失败计数均维持 33。保持启动设置不变。
 
-## Estimate the benefit of multiple known positions
+<a id="estimate-the-benefit-of-multiple-known-positions"></a>
 
-Start with an offline estimate. The paired Decode trace contains 15
-positions on 20 ordered stages. Their mean durations sum to 354.88 ms.
-The slowest stage averages 30.98 ms. With independent resources and no
-additional contention, K consecutive known inputs would take approximately
-354.88 + (K − 1) × 30.98 ms. This estimates a pipeline, not a parallel
-matrix kernel. The observed first four and eight Prefill rows actually
-finished at 708 and 905 ms. They follow a different path and skip most
-vocabulary projections, so neither timing predicts verification latency.
+## 估算同时处理多个已知位置的收益
 
-Only after resuming experiments, measure K = 1, 2, 4, 8 with known
-continuation rows, full logits at every position, nonzero history and all
-state costs. Test the exact single-token path first. Require matching
-outputs and state after each possible accepted prefix. Separate useful
-output count from evaluated positions. For at least twice the current
-Decode rate, total round time including proposal and state repair must
-be below 176.8 ms times the mean number of committed tokens. For 10 tok/s
-the limit is 100 ms times that number. Reject the approach early if even
-perfect proposals miss the target. The local analysis and cold/warm
-records are in `.cache/rk1828/qwen4-decode-recovery-02a6Ooaa/fallback/`.
+先做离线估算。配对 Decode 跟踪含 15 个位置、20 个有序阶段，阶段均值之和为
+354.88 ms，最慢阶段均值 30.98 ms。若资源独立且无额外竞争，连续 K 个已知输入
+约需 354.88 + (K − 1) × 30.98 ms。该式估算流水线耗时，不适用于并行矩阵内核。
+实测 Prefill 首四行和首八行分别在 708、905 ms 完成。其路径不同且省去大部分词表投影，
+不能据此预测验证延迟。
 
-## What would change the design
+仅在恢复实验后再以已知续写行测试 K = 1、2、4、8。使用非零历史，逐位置计算完整 logits，
+计入全部状态操作。先测严格的单词元路径，逐一核对每个可能接纳的前缀之后的输出和状态。
+有效输出数与评估位置数分列。若目标至少是当前 Decode 的两倍，
+含候选生成和状态修复在内的每轮总耗时须低于 176.8 ms 乘平均提交的词元数。
+10 tok/s 的上限为 100 ms 乘该数量。即使候选全命中也达不到目标时尽早停止。
+本地分析与冷热记录见 `.cache/rk1828/qwen4-decode-recovery-02a6Ooaa/fallback/`。
 
-1. Use a supported model as a paired control. Keep checkpoint, decoder and
-   vocabulary precision, input IDs, greedy history and CPU affinity matched.
-   Compare a short single-core and multi-core graph with the corresponding
-   Session segment. Report graph calls, synchronization, active cores, logits
-   and complete wall separately. If the same-state Session is unavailable,
-   label the result as a partial comparison.
-2. For packed KV, test layer 39 separately. Its four current-row reads took
-   3.01 ms per step **on the serial path** in the original trace. The other
-   nine attention layers commit after handoff. Layer 39 already borrows the
-   layer-38 output. Keep both consumers on that device row and verify the new
-   graph's residual allocation before allowing the handoff. Even eliminating
-   all four reads for free would save less than 1% of a step.
-3. For larger gains, use the four-layer replay to evaluate a coarser block
-   with device-resident recurrence and a faster residual/MoE path. Preserve
-   FP32 state and include all handoffs. Count the extra IO when a wider suffix
-   invalidates single-core row sharing. The
-   [previous layer-4 trial](../experiments/qwen4-decode-results.md#complete-layer-4)
-   changed output bits with both wider suffixes.
-4. For any target rate, compute the budget for the repeated unit first.
-   Ten such four-layer windows must share the entire step with PLE and the
-   output head. Even granting free PLE and output, 10 tok/s allows 10 ms per
-   window and 33.19 tok/s allows 3.01 ms. Reject designs that only reduce
-   payload sizes while leaving their measured serial component above budget.
+<a id="what-would-change-the-design"></a>
 
-The local [follow-up evidence](../experiments/qwen4-decode-followup-results.md#reproduction)
-includes `gap-detail/critical-detail.json`, `gap-detail/trace/overlap.spans.tsv`,
-`gap-probe/README.md`, `gap-probe/window.json`, `gap-probe/switch.json` and
-`gap-audit/README.md`. Open `decode-budget.html` for the interactive budget
-and position-by-position trace of the selected schedule.
-The original projection sample is in the preceding campaign's
-`proj-reverse-left-00.txt`, pass 1. The on-chip and tracing adapters remain
-isolated from the main generator.
+## 哪些证据会改变设计
 
-The worker recheck, reverse switch test and graph experiments are under
-`.cache/rk1828/qwen4-decode-recheck-xQMeg5Kd/`. Its `README.md` indexes the
-model builds, isolated Rust binaries, per-step data and supervision records.
-See `switch.json` for the order test, `two-a/differences.json` for the
-two-core numerical errors, `rollup.json` for untraced medians and
-`critical.json` for the paired stage and port intervals.
+1. 用已支持的模型做配对对照，固定检查点、解码器和词表精度、输入 ID、贪心历史及 CPU 亲和性。
+   比较短单核图、多核图和对应 Session 片段。分别列图调用、同步、活动核心、logits 和总耗时。
+   缺少相同状态的 Session 时标为局部对照。
+2. KV 打包单测第 39 层。原跟踪中它的四次当前行读取每步占用**串行路径** 3.01 ms，
+   其余九个注意力层都在交接后提交。第 39 层已借用第 38 层输出。
+   保持两个消费者都读取设备上的该行，交接前核查新图的残差分配。即使免费取消四次读取，
+   每步收益也不到 1%。
+3. 追求更大收益时用四层回放评估更大的图块，让递归状态常驻设备并加快残差/MoE 路径。
+   保留 FP32 状态，计入全部交接。更宽的后段图使单核行共享失效时要计入额外 IO。
+   [此前第 4 层试验](../experiments/qwen4-decode-results.md#complete-layer-4)的两种宽后段图都改变了输出位。
+4. 先按目标速度计算重复单元预算。十个四层区间要和 PLE、输出头共享整步时间。
+   即使 PLE 和输出免费，10 tok/s 下每个区间只有 10 ms，33.19 tok/s 下只有 3.01 ms。
+   若方案只减小传输量，实测串行部分仍超预算，就不继续。
 
-## Two-card screen
+本地[后续证据](../experiments/qwen4-decode-followup-results.md#reproduction)包括 `gap-detail/critical-detail.json`、`gap-detail/trace/overlap.spans.tsv`、
+`gap-probe/README.md`、`gap-probe/window.json`、`gap-probe/switch.json` 和
+`gap-audit/README.md`。用 `decode-budget.html` 交互查看预算和选定调度的逐位置跟踪。
+原始投影样本见上轮实验 `proj-reverse-left-00.txt` 的第 1 轮。
+片上与跟踪适配器仍与主生成器隔离。
 
-Eight untraced collections used 15 projection rows or 16 fixed-expert rows.
-The table gives complete ms per row. Splitting a projection tests tensor
-parallelism (TP). Distributing experts tests expert parallelism (EP).
+工作进程复测、反序切换及图实验位于 `.cache/rk1828/qwen4-decode-recheck-xQMeg5Kd/`。
+其中 `README.md` 索引模型构建、隔离的 Rust 程序、逐步数据与监护记录。
+`switch.json` 保存顺序测试，`two-a/differences.json` 保存双核数值误差，
+`rollup.json` 保存未跟踪中位数，`critical.json` 保存配对阶段与端口时间区间。
 
-| Fixture | Local | Split on one card | Two cards | Numerical check |
+<a id="two-card-screen"></a>
+
+## 双卡筛选
+
+八次未跟踪采集各用 15 行投影或 16 行固定专家输入。下表列每行总耗时（ms）。
+拆投影测试张量并行（TP），分发专家测试专家并行（EP）。
+
+| 测试项 | 单卡原图 | 单卡拆分 | 双卡 | 数值检查 |
 | --- | ---: | ---: | ---: | --- |
-| Layer 4 TP | 1.211 | 1.451 | 1.212 | 30,720 elements exact |
-| Layer 0 EP | 1.686 | 1.984 | 1.702 | 4,139 of 32,768 changed, max absolute 0.00012207 |
+| 第 4 层 TP | 1.211 | 1.451 | 1.212 | 30,720 个元素完全一致 |
+| 第 0 层 EP | 1.686 | 1.984 | 1.702 | 32,768 个元素中 4,139 个变化，最大绝对误差 0.00012207 |
 
-The TP ranking reversed with execution order. EP saved 0.212 ms in graph
-time but added 0.228 ms outside the graph. Neither split earned promotion.
+TP 排名随执行顺序反转。EP 图耗时减少 0.212 ms，图外开销却多 0.228 ms。两种拆分均未采用。
 
-Adding these **different fixtures** gives a hybrid estimate of 2.914 ms
-versus 2.897 ms local. A 5% win requires a further net saving of 0.162 ms,
-including the switch between layouts. Test shared assembly and normalization
-on one real continuation before extrapolating to the model.
+将这两种**不同测试项**相加，混合估算为 2.914 ms，单卡为 2.897 ms。
+若要提速 5%，计入布局切换后仍需净省 0.162 ms。
+推广到整模之前，用一次真实续写测试共享组装与归一化。
 
-Head parallelism remains an estimate from historical traces. With CPU work
-fixed, ideal savings are 0.938 ms/layer on two cards or 1.406 on four.
-For a 5% step gain, extra distribution, reduction and synchronization must
-fit within 0.348 or 0.817 ms/layer respectively. No such run was measured.
+按头并行仍是基于历史跟踪的估算。固定 CPU 工作量后，双卡每层理想节省 0.938 ms，
+四卡 1.406 ms。若整步要缩短 5%，每层额外分发、归并与同步分别须控制在
+0.348 或 0.817 ms 内。此方案没有实测。

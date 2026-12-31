@@ -50,6 +50,14 @@ impl Worker {
     }
   }
 
+  pub(super) fn convert(&mut self, args: Value) -> Result<Value> {
+    // Isolate native compiler state from both prior conversions and live reference models.
+    let mut worker = Self::new(&self.root);
+    let result = worker.call("common.compiler", args);
+    self.starts += worker.starts;
+    result
+  }
+
   pub(super) fn call(&mut self, module: &'static str, args: Value) -> Result<Value> {
     let key = json!([module, args["checkpoint"], args["threads"]]);
     if self.session.as_ref().is_none_or(|s| s.key != key) {
@@ -62,7 +70,7 @@ impl Worker {
       .session
       .as_mut()
       .unwrap()
-      .request(&self.root, self.next, module, args);
+      .request(self.next, module, args);
     if response.is_err() {
       self.session.take();
     }
@@ -79,6 +87,7 @@ impl Session {
     let process =
       Command::new(std::env::var_os("SPECFERRY_EXPORT_PYTHON").unwrap_or_else(|| "python3".into()))
         .args(["-I", "-B", "-u"])
+        .env("HF_HUB_OFFLINE", "1")
         .arg(root.join("tools/deploy/export/rk1828/worker.py"))
         .stdin(OwnedFd::from(child.try_clone()?))
         .stdout(OwnedFd::from(child))
@@ -91,7 +100,7 @@ impl Session {
     })
   }
 
-  fn request(&mut self, root: &Path, id: u64, module: &str, args: Value) -> Result<Value> {
+  fn request(&mut self, id: u64, module: &str, args: Value) -> Result<Value> {
     let mut outgoing = json!({"module":module,"args":args});
     loop {
       outgoing["version"] = json!(1);
@@ -113,11 +122,13 @@ impl Session {
         return Ok(v.take());
       }
       let callback = reply["callback"].take();
-      let result = if callback["task"] == "convert" && module != "common.compiler" {
-        Worker::new(root).call("common.compiler", callback["request"].clone())
-      } else {
-        serde_json::from_value::<Task>(callback)?.native()
-      };
+      if module != "qwen4.attention"
+        || callback["task"] != "graph"
+        || callback["request"]["action"] != "attention"
+      {
+        return Err("Unexpected Python worker callback".into());
+      }
+      let result = serde_json::from_value::<Task>(callback)?.native();
       outgoing = match result {
         Ok(v) => json!({"result":v}),
         Err(e) => json!({"error":e.to_string()}),

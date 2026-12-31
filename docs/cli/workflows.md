@@ -15,11 +15,11 @@
 按目录或文件格式化，先预览，再按需写入或只检查。
 
 ```sh
-specferry manage workspace --format cli/build tools/benchmark/performance.py --dry-run
-specferry manage workspace --format cli/build tools/benchmark/performance.py
-specferry manage workspace --format cli/build tools/benchmark/performance.py --check
+specferry manage workspace --format cli/build tools/reference/rk1828_dense.py --dry-run
+specferry manage workspace --format cli/build tools/reference/rk1828_dense.py
+specferry manage workspace --format cli/build tools/reference/rk1828_dense.py --check
 specferry manage workspace --check-format
-make test-cli FILTER=queue_paths
+FILTER=queue_paths cmake --build --preset test-cli
 specferry manage workspace --test --filter supervised_steps
 ```
 
@@ -30,7 +30,7 @@ specferry manage workspace --test --filter supervised_steps
   `--json` 可查实际命令，同一步有多条指令时见 `commands`。C++ 将所选文件一次交给 clang-format，无同名程序时尝试带版本号的程序。
   Python 优先用可执行文件 `ruff`，找不到时回退到 `python3 -m ruff`。可在 `.specferry/local.toml` 的 `[format]` 下指定
   `ruff` 可执行文件路径，版本与 `environment.yml` 一致。写入时先安全修复和格式化，再检查行宽。
-- CLI 自身测试用 `make test-cli`，用 `FILTER` 筛选。执行器离线测试用 `manage workspace --test`，本机默认测推理库与监护程序。`--filter` 按名称筛选，零匹配报错。默认 Release，加 `--debug` 改用 Debug。工作区操作可用 `--dry-run` 预览。
+- CLI 自身测试用 `cmake --build --preset test-cli`，用 `FILTER` 筛选。执行器离线测试用 `manage workspace --test`，本机默认测推理库与监护程序。`--filter` 按名称筛选，零匹配报错。默认 Release，加 `--debug` 改用 Debug。工作区操作可用 `--dry-run` 预览。
 
 ```sh
 specferry manage env --target rk1828,np101-ep --show
@@ -249,11 +249,11 @@ Gemma MoE 的 `--resident-diagnostic` 增加 `--phase-times` 后可比较 Prefil
 `compile program` 构建执行器，默认 Release，可加 `--debug`，如
 `specferry compile program --name runtime --target native --debug --dry-run`。
 新任务在提交时固定构建模式，用 `manage jobs --in-queue compile --fields job,state,build_mode` 查看。
-CLI 自身的[构建与发布](../workspace.md#首次发布和旧入口迁移)由 Make 管理，不进入队列。
+CLI 自身的[构建与发布](../workspace.md#首次发布和旧入口迁移)由CMake和Ninja管理，不进入队列。
 
-远端最小 C 编译用 `compile program --name compiler-smoke --target native --compile-host fpga03`，无需模型 SDK。RK1828 模型或算子导出需受信任脚本、`--script FILE --memory-mib N --scratch-mib N --package-mib N` 和本机 `[export]`。工作进程查私有 RISC-V 工具链，将请求以 JSON 写入 `SPECFERRY_REQUEST`，在新临时目录运行。脚本读 `SPECFERRY_MODELS` 下持久输入，生成 `package/SHA256SUMS` 及所列文件，不嵌入凭据。见[远端包约定](../specferry.md#远端模型包)。
+RK1828远端模型导出要求受信任脚本、`--script FILE --memory-mib N --scratch-mib N --package-mib N` 和本机 `[export]`。工作进程查私有 RISC-V 工具链，将请求以 JSON 写入 `SPECFERRY_REQUEST`，在新临时目录运行。脚本读 `SPECFERRY_MODELS` 下持久输入，不嵌入凭据。见[远端包约定](../specferry.md#远端模型包)。
 
-`[scheduler].compile_slots` 为 1–64，默认 1。远端先预留内存和磁盘，CPU 检查按进程数算，选并行度须另计编译器线程。每次远端成功后，资源不足的各延后项最多重评一次，下一轮前查剩余阻塞。`manage jobs --name JOB --check-remote` 通过 SSH 显式查询，无退出记录不能定论。完整核验清单后才回收本次可丢弃的临时文件，失败留证。
+`[scheduler].compile_slots` 为 1–64，默认 1。远端先预留内存和磁盘，CPU 检查按进程数算，选并行度须另计编译器线程。每次远端成功后，资源不足的各延后项最多重评一次，下一轮前查剩余阻塞。`manage jobs --name JOB --check-remote` 通过 SSH 显式查询，无退出记录不能定论。完整核验文件清单后才回收本次可丢弃的临时文件，失败留证。
 
 ```sh
 specferry manage artifacts --deployed
@@ -309,6 +309,10 @@ specferry bench model --artifact qwen4-9b-a3b-w6 --workload dinner-96 \
 
 ## 读取既有测量
 
+NP101 Qwen 的逐头有效 KV 可用
+`specferry analyze output --np101-qwen --reference FIXTURE --actual DEVICE --json` 直接核对。
+参考目录需包含请求、张量声明和数据。该命令复用离线张量比较器，不能代替平台运行验收。
+
 独立实验的公共指标和自定义数据见[实验报告](reports.md)。多轮任务经队列逐项验证后，
 可用 `specferry analyze performance --in-queue NAME --tag JOB` 查各轮实际输入、输出、
 TTFT 和首个 token 后的吞吐。每份真实回答只列一次，冻结对照不重复计时，结果仅供诊断。
@@ -316,6 +320,7 @@ TTFT 和首个 token 后的吞吐。每份真实回答只列一次，冻结对�
 `specferry analyze performance --view compare --in-queue A,B --vary width,schedule`
 按请求标签比较两队列，允许列出的条件有变化。只改图宽时只写 `--vary width`。
 权重、实际输入、历史、生成设置、放置、输出和跟踪方式等仍须匹配。
+图宽、容量、输出上限和实际输出数必须为正整数，复用的 token 数不得超过该轮输入长度。
 仅已核实释放、质量和数值的纯 SpecFerry 请求可算收益。先配对再按两侧耗时之和
 算倍率。旧记录缺少证据时列原因，不补写通过标记。
 

@@ -152,7 +152,7 @@ fn archived_reader_overlay_must_alias_the_budgeted_directories() {
 }
 
 #[test]
-fn projection_reuse_checks_precision_and_staged_digest() {
+fn projection_reuse_checks_precision_and_staged_size() {
   let temp = Scratch::new("reuse");
   let (_, wide, _, _) = banks(&temp);
   write(&wide.join("ple/model.rknn"), "graph");

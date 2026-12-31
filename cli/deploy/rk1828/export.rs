@@ -1,5 +1,5 @@
 //! Validate RKNN3 options before importing the SDK. Keep ordered port maps in the binding.
-use crate::common::{sha256_file, storage::atomic};
+use crate::common::storage::atomic;
 use crate::deploy::graphs::{copy_table, shard_header, GRAPH_FILES};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,9 +15,6 @@ enum Request {
     precision: Option<String>,
     enable_moe_tc: Option<bool>,
     dynamic_input: Option<Vec<Vec<Vec<usize>>>>,
-  },
-  Digest {
-    path: PathBuf,
   },
   Record {
     directory: PathBuf,
@@ -68,15 +65,14 @@ pub(super) fn run(request: Value) -> Result<Value> {
       copy_table(&mut shard, base, &fields, &key, &shape, &output)?;
       Ok(json!(output))
     }
-    Request::Digest { path } => Ok(json!(sha256_file(&path)?)),
     Request::Record { directory } => {
       let mut record = json!({});
       for file in GRAPH_FILES {
-        record[file] = json!(sha256_file(&directory.join(file))?);
+        record[file] = json!(directory.join(file).metadata()?.len());
       }
       let mut bytes = serde_json::to_vec_pretty(&record)?;
       bytes.push(b'\n');
-      atomic(&directory.join("sha256.json"), &bytes)?;
+      atomic(&directory.join("sizes.json"), &bytes)?;
       Ok(record)
     }
   }

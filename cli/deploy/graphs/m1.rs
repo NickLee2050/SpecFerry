@@ -1,65 +1,46 @@
 use super::*;
-use clap::ValueEnum;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use specferry_inference::text::{
+  qwen_delta_layer,
+  rk1828::{Precision, TextModel, TextProfile, M1_HEADS},
+  E4B_PLE_WIDTH,
+};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-enum Model {
-  #[value(name = "qwen3.5-9b")]
-  Qwen,
-  #[value(name = "gemma4-e4b")]
-  E4b,
-  #[value(name = "gemma4-12b")]
-  Unified,
-  #[value(name = "gemma4-14b-a4b")]
-  Moe,
+fn model_names() -> impl TypedValueParser<Value = TextModel> {
+  let label = |model: TextModel| match model {
+    TextModel::Qwen35 => "qwen3.5-9b",
+    _ => model.name(),
+  };
+  PossibleValuesParser::new(TextModel::ALL.map(label)).map(move |name| {
+    TextModel::ALL
+      .into_iter()
+      .find(|&model| label(model) == name)
+      .expect("validated model")
+  })
 }
 
-impl Model {
-  fn dimensions(self) -> (usize, u64, u64) {
-    match self {
-      Self::Qwen => (32, 4096, 62080),
-      Self::E4b => (42, 2560, 65536),
-      Self::Unified => (48, 3840, 65536),
-      Self::Moe => (30, 2816, 65536),
+fn limits(profile: TextProfile, fixed: bool) -> Result<(u64, u64)> {
+  use Precision::{W4A16, W6A16, W8A16};
+  use TextModel::{Gemma4Moe, Qwen35};
+  let TextProfile {
+    model,
+    precision,
+    capacity,
+  } = profile;
+  if fixed {
+    if model != Gemma4Moe || !matches!((precision, capacity), (W6A16, 2048) | (W8A16, 1024)) {
+      return Err("Fixed KV requires Gemma4-14B-A4B W6 C2048 or W8 C1024".into());
     }
+    return Ok((592, 5000));
   }
-
-  fn header(self, capacity: u64, precision: &str) -> String {
-    let label = match self {
-      Self::Qwen => "qwen35-9b",
-      Self::E4b => "gemma4-e4b",
-      Self::Unified => "gemma4-12b",
-      Self::Moe => "gemma4-14b-a4b",
-    };
-    let packed = if self == Self::E4b && capacity >= 512 {
-      " packed-m1"
-    } else {
-      ""
-    };
-    format!("specferry-{label}-c{capacity}-{precision}-v1{packed}")
-  }
-
-  fn limits(self, capacity: u64, precision: &str, fixed: bool) -> Result<(u64, u64)> {
-    if !matches!(capacity, 128 | 512 | 1024 | 2048) {
-      return Err("Unsupported text capacity".into());
-    }
-    if precision != "w4a16" && !(matches!(precision, "w6a16" | "w8a16") && capacity >= 512) {
-      return Err("Higher precision requires C512 or larger".into());
-    }
-    if fixed {
-      if self != Self::Moe || !matches!((precision, capacity), ("w6a16", 2048) | ("w8a16", 1024)) {
-        return Err("Fixed KV requires Gemma4-14B-A4B W6 C2048 or W8 C1024".into());
-      }
-      return Ok((592, 5000));
-    }
-    Ok(match (self, precision, capacity) {
-      (Self::Qwen, _, _) => DEFAULT_LIMITS,
-      (_, "w8a16", _) | (Self::Moe, "w4a16", 2048) => EXTENDED_LIMITS,
-      (Self::Moe, "w6a16", 1024) => (512, 4800),
-      _ => DEFAULT_LIMITS,
-    })
-  }
+  Ok(match (model, precision, capacity) {
+    (Qwen35, _, _) => DEFAULT_LIMITS,
+    (_, W8A16, _) | (Gemma4Moe, W4A16, 2048) => EXTENDED_LIMITS,
+    (Gemma4Moe, W6A16, 1024) => (512, 4800),
+    _ => DEFAULT_LIMITS,
+  })
 }
 
 #[derive(Args)]
@@ -67,8 +48,8 @@ pub struct PackGraphs {
   #[command(flatten)]
   paths: Paths,
   /// SpecFerry M1 model matching the converted layers and vocabulary.
-  #[arg(long, value_enum)]
-  name: Model,
+  #[arg(long, value_parser = model_names())]
+  name: TextModel,
   #[arg(long, default_value_t = 128)]
   capacity: u64,
   #[arg(long, value_parser=["w4a16","w6a16","w8a16"],default_value="w4a16")]
@@ -88,26 +69,34 @@ impl PackGraphs {
       .package(&[self.base.as_deref()], |stage| self.build(stage))
   }
 
+  fn profile(&self) -> Result<TextProfile> {
+    TextProfile::new(self.name, self.capacity.try_into()?, &self.precision)
+  }
+
   fn base(&self) -> Result<Option<Base<'_>>> {
     let Some(root) = self.base.as_deref() else {
       return Ok(None);
     };
+    let requested = self.profile()?;
     let base = Base::open(root, |header, fixed| {
-      for cap in [128, 512, 1024] {
-        if cap < self.capacity
-          && (cap >= 512 || self.precision == "w4a16")
-          && header == self.name.header(cap, &self.precision)
-        {
-          return self.name.limits(cap, &self.precision, fixed);
-        }
+      let mismatch = "Expected a smaller M1 deployment at matching precision";
+      let base = TextProfile::parse_m1(header).map_err(|_| mismatch)?;
+      if base.model != requested.model
+        || base.precision != requested.precision
+        || base.capacity >= requested.capacity
+      {
+        return Err(mismatch.into());
       }
-      Err("Expected a smaller M1 deployment at matching precision".into())
+      limits(base, fixed)
     })?;
-    let count = match self.name {
-      Model::Qwen => 60,
-      Model::E4b => 47,
-      _ => self.name.dimensions().0 + 4,
-    };
+    let layers = self.name.family().dimensions().layers;
+    let count = layers
+      + M1_HEADS
+      + match self.name {
+        TextModel::Qwen35 => (0..layers).filter(|&i| qwen_delta_layer(i)).count(),
+        TextModel::Gemma4 => 1,
+        _ => 0,
+      };
     if base.placements.len() != count {
       return Err("Unexpected base graph count".into());
     }
@@ -117,8 +106,8 @@ impl PackGraphs {
   fn info(&self, path: &str) -> Result<Value> {
     let info = metadata(&self.paths.converted.join(path))?;
     let model = match self.name {
-      Model::Qwen => "qwen3_5_text",
-      Model::Unified => "gemma4_unified_text",
+      TextModel::Qwen35 => "qwen3_5_text",
+      TextModel::Gemma4Unified => "gemma4_unified_text",
       _ => "gemma4_text",
     };
     require(
@@ -126,8 +115,7 @@ impl PackGraphs {
       json!({"model":model,"precision":self.precision,"cores":1}),
       path,
     )?;
-    let legacy_head = self.name == Model::Qwen && path.starts_with("head");
-    if info["fixture"] != false && !(legacy_head && info.get("fixture").is_none()) {
+    if info["fixture"] != false {
       return Err(format!("Expected a full checkpoint in {path}").into());
     }
     Ok(info)
@@ -138,7 +126,8 @@ impl PackGraphs {
     let info = self.info(&path)?;
     require(&info, json!({"layer":i,"capacity":self.capacity}), &path)?;
     let model = self.name;
-    if model == Model::Qwen && i % 4 != 3 {
+    let layer = model.family().layer(i)?;
+    if layer.heads == 0 {
       if info
         .get("kind")
         .is_some_and(|kind| kind != "linear_attention")
@@ -147,38 +136,22 @@ impl PackGraphs {
       }
       return Ok(((&["hidden"], &["projection"]), Layout::Static));
     }
-    let local = model != Model::Qwen && i % 6 != 5;
-    let owner = if model == Model::E4b {
-      i.min(if local { 22 } else { 23 })
-    } else {
-      i
-    };
-    let (heads, width) = match (model, local) {
-      (Model::Qwen, _) => (4, 256),
-      (Model::E4b, true) => (2, 256),
-      (_, true) => (8, 256),
-      (Model::Unified, false) => (1, 512),
-      (_, false) => (2, 512),
-    };
+    let owner = layer.owner;
+    let (heads, width) = (layer.heads as u64, layer.width as u64);
     let slots = self.capacity - u64::from(owner == i);
     require(
       &info,
       json!({"cache_owner":owner,"cache_shape":[1,heads,slots,width]}),
       &path,
     )?;
-    let kind = if local {
-      "sliding_attention"
-    } else {
-      "full_attention"
-    };
-    if model != Model::Qwen || info.get("kind").is_some() {
-      require(&info, json!({"kind":kind}), &path)?;
+    if model != TextModel::Qwen35 || info.get("kind").is_some() {
+      require(&info, json!({"kind":layer.kind}), &path)?;
     }
-    let moe = model == Model::Moe;
+    let moe = model == TextModel::Gemma4Moe;
     if info.get("moe").unwrap_or(&Value::Bool(false)) != moe || (moe && info["num_experts"] != 64) {
       return Err(format!("Wrong expert configuration in {path}").into());
     }
-    let packed = model == Model::E4b && self.capacity >= 512;
+    let packed = self.profile()?.requires_packed_bank();
     if packed {
       require(&info, json!({"rows":1,"packed":true}), &path)?;
       layouts.insert(attention_layout(&info)?);
@@ -188,7 +161,7 @@ impl PackGraphs {
     {
       return Err(format!("Expected separate M1 ports in {path}").into());
     }
-    let ports = if model == Model::E4b {
+    let ports = if model == TextModel::Gemma4 {
       e4b_ports(packed, owner != i)
     } else {
       ATTENTION
@@ -203,8 +176,11 @@ impl PackGraphs {
 
   fn build(&self, stage: &mut Stage) -> Result<()> {
     let model = self.name;
-    let (layers, width, slice) = model.dimensions();
-    let limits = model.limits(self.capacity, &self.precision, self.fixed_kv_budget)?;
+    let profile = self.profile()?;
+    let dims = model.family().dimensions();
+    let (layers, width) = (dims.layers, dims.hidden);
+    let slice = model.head_width(width, M1_HEADS)? as usize;
+    let limits = limits(profile, self.fixed_kv_budget)?;
     let base = self.base()?;
     let src = &self.paths.converted;
     let mut costs = Costs::default();
@@ -212,7 +188,7 @@ impl PackGraphs {
     for i in 0..layers {
       let card = i * 4 / layers;
       let name = format!("layer-{i:02}");
-      let delta = model == Model::Qwen && i % 4 != 3;
+      let delta = model == TextModel::Qwen35 && qwen_delta_layer(i);
       if delta {
         let projection = format!("{name}/projection");
         let output = format!("{name}/output");
@@ -249,9 +225,9 @@ impl PackGraphs {
     }
     stage.attention_layout(&layouts, self.capacity, &self.precision)?;
     // A4B has a spare core on each seven-layer card. Place two W6/W8 heads there.
-    for i in 0..4 {
+    for i in 0..M1_HEADS {
       let name = format!("head{i}");
-      let card = if model == Model::Moe && self.precision != "w4a16" {
+      let card = if model == TextModel::Gemma4Moe && self.precision != "w4a16" {
         1 + 2 * (i / 2)
       } else {
         i
@@ -260,16 +236,13 @@ impl PackGraphs {
         base.graph(stage, card, &name)?
       } else {
         let info = self.info(&format!("{name}/part.json"))?;
-        require(
-          &info,
-          json!({"start":slice*i as u64,"stop":slice*(i+1) as u64}),
-          &name,
-        )?;
+        require(&info, json!({"start":slice*i,"stop":slice*(i+1)}), &name)?;
         if info.get("part").is_some_and(|part| part != &name)
           || info.get("hidden_size").is_some_and(|n| n != width)
-          || (matches!(model, Model::Unified | Model::Moe) && info["hidden_size"] != width)
-          || (model == Model::Moe && info["num_experts"] != 64)
-          || (model == Model::Unified && !info["num_experts"].is_null())
+          || (matches!(model, TextModel::Gemma4Unified | TextModel::Gemma4Moe)
+            && info["hidden_size"] != width)
+          || (model == TextModel::Gemma4Moe && info["num_experts"] != 64)
+          || (model == TextModel::Gemma4Unified && !info["num_experts"].is_null())
         {
           return Err(format!("Wrong vocabulary slice or variant in {name}").into());
         }
@@ -277,7 +250,7 @@ impl PackGraphs {
       };
       costs.add(card, &name, bytes);
     }
-    if model == Model::E4b {
+    if model == TextModel::Gemma4 {
       let cost = if let Some(base) = &base {
         base.graph(stage, 0, "ple")?
       } else {
@@ -289,9 +262,13 @@ impl PackGraphs {
       };
       costs.add(0, "ple", cost);
     }
-    let mut tables = vec![("embed_tokens.bf16", 4 * slice * width * 2)];
-    if model == Model::E4b {
-      tables.push(("embed_tokens_per_layer.bf16", 262144 * 42 * 256 * 2));
+    let embedding_bytes = u64::from(dims.vocabulary) * 2;
+    let mut tables = vec![("embed_tokens.bf16", embedding_bytes * width as u64)];
+    if model == TextModel::Gemma4 {
+      tables.push((
+        "embed_tokens_per_layer.bf16",
+        embedding_bytes * (layers * E4B_PLE_WIDTH) as u64,
+      ));
     }
     for (file, n) in tables {
       let path = format!("tables/{file}");
@@ -301,14 +278,18 @@ impl PackGraphs {
         stage.link(&src.join(&path), &path, n)?;
       }
     }
-    stage.rotary(&src.join("tables"), self.capacity, model == Model::Qwen)?;
+    stage.rotary(
+      &src.join("tables"),
+      self.capacity,
+      model == TextModel::Qwen35,
+    )?;
     // Widening Qwen replaces only eight attention graphs, without moving any graph.
     let pins = base
       .as_ref()
-      .filter(|_| model == Model::Qwen)
+      .filter(|_| model == TextModel::Qwen35)
       .map(|s| &s.placements);
     let (bindings, plan) = costs.place(pins, limits, self.fixed_kv_budget)?;
-    let mut text = model.header(self.capacity, &self.precision);
+    let mut text = profile.m1_header();
     text.push('\n');
     for (name, (card, core)) in bindings {
       writeln!(text, "{name}\t{card}\t{core}")?;
@@ -322,10 +303,9 @@ impl PackGraphs {
 mod tests {
   use super::super::tests::{graph, sparse, stage, write, Scratch};
   use super::*;
-  use crate::common::sha256_file;
   use std::os::unix::fs::MetadataExt;
 
-  fn args(root: &Path, model: Model, capacity: u64, prec: &str) -> PackGraphs {
+  fn args(root: &Path, model: TextModel, capacity: u64, prec: &str) -> PackGraphs {
     PackGraphs {
       paths: Paths {
         converted: root.join(format!("src{capacity}")),
@@ -348,7 +328,7 @@ mod tests {
   fn capacity_precision_model_and_kv_must_match() {
     let temp = Scratch::new("layers");
     for precision in ["w6a16", "w8a16"] {
-      let mut a = args(&temp.0, Model::Qwen, 512, precision);
+      let mut a = args(&temp.0, TextModel::Qwen35, 512, precision);
       let path = a.paths.converted.join("layer-03/layer.json");
       let validate = |request: &PackGraphs| request.layer(3, &mut BTreeSet::new()).is_ok();
       let mut meta = attention(3, 512, precision);
@@ -368,13 +348,14 @@ mod tests {
       write(&path, meta.to_string());
       assert!(!validate(&a));
     }
-    assert!(Model::Qwen.limits(256, "w4a16", false).is_err());
-    assert!(Model::Unified.limits(128, "w6a16", false).is_err());
-    assert!(Model::E4b.limits(2048, "w6a16", true).is_err());
-    assert!(Model::Moe.limits(2048, "w8a16", true).is_err());
-    assert_eq!(Model::Moe.limits(2048, "w6a16", true).unwrap(), (592, 5000));
+    assert!(TextProfile::new(TextModel::Qwen35, 256, "w4a16").is_err());
+    assert!(TextProfile::new(TextModel::Gemma4Unified, 128, "w6a16").is_err());
+    let fixed = |model, precision| limits(TextProfile::new(model, 2048, precision).unwrap(), true);
+    assert!(fixed(TextModel::Gemma4, "w6a16").is_err());
+    assert!(fixed(TextModel::Gemma4Moe, "w8a16").is_err());
+    assert_eq!(fixed(TextModel::Gemma4Moe, "w6a16").unwrap(), (592, 5000));
     // Same capacity and card count cannot substitute for the wrong model or precision.
-    for model in [Model::Moe, Model::Unified] {
+    for model in [TextModel::Gemma4Moe, TextModel::Gemma4Unified] {
       let a = args(&temp.0, model, 512, "w8a16");
       let info = json!({"model":"gemma4_text","precision":"w4a16","cores":1,"fixture":false});
       write(
@@ -420,7 +401,7 @@ mod tests {
         let path = src.join(format!("head{i}"));
         graph(&path, HEAD, MIB);
         let info = json!({"start":62080*i,"stop":62080*(i+1),"precision":"w4a16",
-            "cores":1,"model":"qwen3_5_text"});
+            "cores":1,"fixture":false,"model":"qwen3_5_text"});
         write(&path.join("part.json"), info.to_string());
       }
       sparse(&src.join("tables/embed_tokens.bf16"), 248320 * 4096 * 2);
@@ -434,23 +415,12 @@ mod tests {
   #[test]
   fn widening_qwen_changes_only_attention_and_rotary_and_keeps_original_cores() {
     let temp = Scratch::new("upgrade");
-    let small = args(&temp.0, Model::Qwen, 128, "w4a16");
+    let small = args(&temp.0, TextModel::Qwen35, 128, "w4a16");
     qwen_fixture(&small);
     let base = &small.paths.output;
     small.build(&mut stage(base)).unwrap();
-    // The embedding is a sparse zero table. Use its independently measured SHA-256
-    // so regular unit tests need not read two GiB from the test filesystem.
-    let mut sums = String::new();
-    for name in manifest::files(base).unwrap() {
-      let sha = if name == "tables/embed_tokens.bf16" {
-        "235ea135c4122a71ed951a184e68c6f9a6aff72473a744f9844c8783ad8ec377".into()
-      } else {
-        sha256_file(&base.join(&name)).unwrap()
-      };
-      writeln!(sums, "{sha}  {name}").unwrap();
-    }
-    write(&base.join("SHA256SUMS"), sums);
-    let mut wide = args(&temp.0, Model::Qwen, 512, "w4a16");
+    manifest::write(base).unwrap();
+    let mut wide = args(&temp.0, TextModel::Qwen35, 512, "w4a16");
     wide.base = Some(base.clone());
     qwen_fixture(&wide);
     let output = &wide.paths.output;
@@ -500,6 +470,10 @@ mod tests {
       .err()
       .unwrap()
       .to_string()
-      .contains("Unverified"));
+      .contains("matching precision"));
+    // A same-length edit above reaches the semantic check. Truncation must fail earlier.
+    write(&base.join("placement.tsv"), "truncated");
+    let error = wide.base().err().unwrap().to_string();
+    assert!(error.contains("Invalid package entry") && error.ends_with("placement.tsv"));
   }
 }

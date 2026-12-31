@@ -149,8 +149,11 @@ impl Task {
         && self.kind == "programs"
         && self.name == "runtime";
       if cross || s.compile_host.as_deref() == Some("local") {
-        if self.kind != "programs" || self.name != "runtime" || r.script.is_some() {
-          return Err("Runtime builds require program runtime without a script".into());
+        if self.kind != "programs"
+          || !matches!(self.name.as_str(), "runtime" | "device-checks")
+          || r.script.is_some()
+        {
+          return Err("Builds require runtime or device-checks without a script".into());
         }
         if !s.cores.is_empty()
           || !s.tokens_per_pass.is_empty()
@@ -242,9 +245,9 @@ mkdir package
 SF_TASKS
 (
   cd package
-  find . -type f -print0 | sort -z | xargs -0 -r sha256sum > ../inventory
+  find . -type f -printf '%s\t%P\n' | LC_ALL=C sort > ../inventory
   test -s ../inventory
-  mv -T ../inventory SHA256SUMS
+  mv -T ../inventory payload.tsv
 )"#,
           get("workspace")?,
           optional("qwen4_source")?,

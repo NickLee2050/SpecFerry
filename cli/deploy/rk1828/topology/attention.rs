@@ -1,5 +1,6 @@
 //! Transform the pinned Qwen IO and rotary expressions without decoding weight data.
 use super::*;
+use specferry_inference::text::QWEN35_ROTARY_WIDTH;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize)]
@@ -21,9 +22,14 @@ impl Graph {
       ("present", self.outputs, &mut axes.outputs),
     ] {
       let mut expected = BTreeMap::new();
-      for layer in (3..24).step_by(4) {
+      for layer in 0..QWEN35_08B.layers {
+        let spec = Family::QwenSmall.layer(layer)?;
+        if spec.heads == 0 {
+          continue;
+        }
+        let shape = [spec.heads, capacity, spec.width];
         for field in ["key", "value"] {
-          expected.insert(format!("L{layer}_{kind}_{field}"), ([2, capacity, 256], 1));
+          expected.insert(format!("L{layer}_{kind}_{field}"), (shape, 1));
         }
       }
       if kind == "past" {
@@ -214,7 +220,7 @@ impl Graph {
     if replacements.len() != 2 {
       return Err("Expected both Q and K rotary operations".into());
     }
-    self.constant("rope_half_widths", "i8", [32, 32]);
+    self.constant("rope_half_widths", "i8", [QWEN35_ROTARY_WIDTH / 2; 2]);
     for n in original {
       if let Some(nodes) = replacements.remove(&n.origin) {
         self.nodes.extend(nodes);
@@ -238,4 +244,63 @@ fn reject_cache_append_on_the_head_axis() {
   );
   let error = graph.current_rows(4).unwrap_err();
   assert!(error.to_string().contains("KV append"));
+}
+
+#[test]
+fn only_cache_and_mask_axes_change() -> Result<()> {
+  let full = || {
+    let mut graph = Graph::default();
+    graph.input("mask", HALF, &[1, 1, 512]);
+    graph.input("slot", HALF, &[1, 512, 1]);
+    graph.input("hidden", HALF, &[128, 128]);
+    for i in (3..24).step_by(4) {
+      for name in ["key", "value"] {
+        graph.input(&format!("L{i}_past_{name}"), HALF, &[2, 512, 256]);
+        graph.output(&format!("L{i}_present_{name}"), HALF, &[2, 512, 256]);
+      }
+    }
+    graph
+  };
+  let axes = full().context_axes(512)?;
+  assert_eq!(axes.inputs.len() + axes.outputs.len(), 26);
+  assert!(axes.inputs.iter().all(|p| p[0] != 2));
+  let mut missing = full();
+  missing.inputs.pop();
+  assert!(missing.context_axes(512).is_err());
+  let mut wrong = full();
+  wrong.outputs[0][1] = json!(FLOAT);
+  assert!(wrong.context_axes(512).is_err());
+  Ok(())
+}
+
+#[test]
+fn current_kv_outputs_keep_full_history_for_internal_consumers() -> Result<()> {
+  for rows in [1, 4] {
+    let mut graph = Graph::default();
+    for kind in ["k", "v"] {
+      let projected = format!("projected_{kind}");
+      let name = format!("present_{kind}");
+      graph.op("Identity", &[&format!("current_{kind}")], &projected);
+      graph.node(
+        "Concat",
+        &[&format!("past_{kind}"), &projected],
+        &name,
+        json!({"axis":2}),
+      );
+      graph.op("Identity", &[&name], &format!("internal_{kind}"));
+      graph.output(&name, FLOAT, &[1, 2, 512, 8]);
+    }
+    let edited = graph.attention(Action::CurrentRows { rows })?;
+    for (i, kind) in ["k", "v"].into_iter().enumerate() {
+      let name = format!("present_{kind}");
+      assert_eq!(edited.nodes[i * 3].outputs[0], name);
+      assert_eq!(
+        edited.nodes[i * 3 + 1].inputs,
+        [format!("past_{kind}"), name.clone()]
+      );
+      assert_eq!(edited.nodes[i * 3 + 2].inputs[0], format!("{name}_full"));
+      assert_eq!(edited.outputs[i][2][2], rows);
+    }
+  }
+  Ok(())
 }

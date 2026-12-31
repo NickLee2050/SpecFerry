@@ -92,7 +92,7 @@ pub(crate) fn inspect(root: &Path) -> Query<Report> {
         && name == "specferry"
         && kind.is_symlink()
         && fs::read_link(entry.path())
-          .is_ok_and(|link| link.as_os_str() == "intermediate/cargo/release/specferry")
+          .is_ok_and(|link| link.as_os_str() == "intermediate/specferry")
       {
         continue;
       }

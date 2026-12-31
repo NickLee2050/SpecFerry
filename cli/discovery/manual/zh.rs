@@ -7,6 +7,23 @@ pub(super) fn summary(path: &str) -> &'static str {
     "specferry compile operator" => "用受信任的导出器编译独立算子",
     "specferry compile program" => "构建执行器或最小编译测试",
     "specferry bench" => "预览或执行有监护的测试",
+    "specferry bench np101" => "执行受监护的 EP 测试或管理 SoC 部署、运行和恢复",
+    "specferry bench np101 check" => {
+      "在 EP 上执行一项限时检查。每个子命令都要指定 --output，可先用 --prepare-only 预览"
+    }
+    "specferry bench np101 check lookup" => "核对按索引读取的嵌入向量",
+    "specferry bench np101 check projection" => "检查线性投影或映射回读",
+    "specferry bench np101 check fp16-preservation" => "检查运算后 FP16 值的保留情况",
+    "specferry bench np101 check sampling" => "检查多项分布采样的输出范围和频率",
+    "specferry bench np101 check kv" => "检查键值缓存的读写",
+    "specferry bench np101 check cache-append" => "检查向缓存追加数据的结果",
+    "specferry bench np101 check memory" => "检查设备内存分配和释放",
+    "specferry bench np101 check compiled-graph" => "用固定输入和预期输出检查编译图",
+    "specferry bench np101 ep" => "核对已准备的生成请求并在 EP 监护下执行",
+    "specferry bench np101 deploy" => "部署或重新核对 NP101 SoC 包，不运行模型",
+    "specferry bench np101 run" => "在 NP101 SoC 上提交一次限时运行并收集证据",
+    "specferry bench np101 collect" => "继续收集既有 SoC 运行的结果，不重复提交",
+    "specferry bench np101 watchdog" => "检查 SoC 看门狗，或按恢复条件尝试一次复位",
     "specferry bench model" => "测试模型、选定部分或已登记产物",
     "specferry bench operator" => "测试已登记的独立算子",
     "specferry bench program" => "测试已登记程序",
@@ -30,7 +47,31 @@ pub(super) fn summary(path: &str) -> &'static str {
     "specferry manage" => "查看及管理环境、部署、负载和队列",
     "specferry manage env" => "初始化、查看和检查编译主机、目标与运行设备",
     "specferry manage models" => "查看定义或修改模型在本机的可用性，保留数据",
-    "specferry manage artifacts" => "列出、获取、暂存或验证部署包，不打开设备",
+    "specferry manage artifacts" => "列出、暂存或验证部署包，不打开设备",
+    "specferry manage artifacts check-preparation" => "离线检查 NP101 SoC 准备配置和执行选项",
+    "specferry manage artifacts evaluate" => "用独立参考核对 NP101 的生成结果、状态及释放记录",
+    "specferry manage artifacts bundle" => "用准备配置、权重和请求离线组装 NP101 SoC 部署包",
+    "specferry manage artifacts qwen" => "离线准备和检查 NP101 的 Qwen3.5-0.8B 文本模型",
+    "specferry manage artifacts qwen export-weights" => "检查或导出 Qwen 文本权重并估算内存",
+    "specferry manage artifacts qwen verify-weights" => {
+      "核对 Qwen 文本张量、分块、索引、轴顺序和精度规则"
+    }
+    "specferry manage artifacts qwen prepare" => {
+      "套用单轮聊天模板并确定贪心生成规则，可生成 CPU 参考"
+    }
+    "specferry manage artifacts qwen reference" => {
+      "对比逐行和分块 CPU 参考，保留第 0、3 层诊断数据"
+    }
+    "specferry manage artifacts qwen export-graphs" => {
+      "导出单步或分块 ONNX 图，可选编译并检查整组 NBG"
+    }
+    "specferry manage artifacts qwen import-prefill" => {
+      "核对权重来源和 VPMN 描述符，导入 M16 或含 M32 的混合宽度预填充图"
+    }
+    "specferry manage artifacts qwen package" => "按请求组合单步图、前馈图和可选预填充图",
+    "specferry manage artifacts qwen verify-package" => {
+      "离线核对完整 Qwen 图包、请求和 CPU 参考，不加载 SDK"
+    }
     "specferry manage artifacts pack-graphs" => {
       "打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1"
     }
@@ -47,10 +88,10 @@ pub(super) fn summary(path: &str) -> &'static str {
       "生成 Qwen4 扩容补丁，含替换文件及完整目标包清单，须配合原包使用"
     }
     "specferry manage artifacts pack-session" => {
-      "打包本地 C2048 M128 的 Gemma4-E4B 或分段 Qwen3.5-9B Session"
+      "打包本地 C2048 M128 导出或指定厂商的 RK1828 Session"
     }
     "specferry manage artifacts pack-gemma" => {
-      "打包 Gemma4-12B（W4 两段或三段）或确定性排名的 Gemma4-14B 四段"
+      "打包 Gemma4-12B 的两段 W4 或三段模型，或按顺序打包 Gemma4-14B-A4B 的四段 W6"
     }
     "specferry manage workloads" => "查看登记负载或在使用设备前批量检查输入 ID",
     "specferry manage queues" => "查看、暂停、恢复队列或调度符合条件的任务",
@@ -62,7 +103,122 @@ pub(super) fn summary(path: &str) -> &'static str {
   }
 }
 
+fn artifact(action: &str, flag: &str) -> Option<&'static str> {
+  Some(match (action, flag) {
+    ("bundle", "config") => "准备配置 JSON，其中的相对路径以配置文件所在目录为准",
+    ("bundle", "output") => "SoC 部署包的新目录，不覆盖既有包",
+    ("evaluate", "actual") => "设备实际输出目录，包含运行和释放记录",
+    ("evaluate", "target") => "产生实测数据的 NP101 平台",
+    ("evaluate", "request") => "准备阶段生成的请求及独立参考目录",
+    ("qwen export-weights", "capacity") => "仅用于估算内存的容量，实际请求另选支持的容量",
+    ("qwen export-weights", "pool-bytes") => "已知设备内存池大小（字节），不代表当前空闲量",
+    ("qwen export-weights", "sdk-overhead-bytes") => "预计 SDK 副本和打包所占的字节数",
+    ("qwen export-weights", "workspace-bytes") => "预计工作区和激活张量所占的字节数",
+    ("qwen export-weights", "estimate-second-layout") => {
+      "估算时另计一份嵌入布局，导出结果仍与输出头共享权重"
+    }
+    ("qwen prepare", "prompt") => "单轮用户消息，模板关闭思考模式",
+    ("qwen prepare", "options") => "含 SoC 准备选项或 EP 执行选项的 JSON 文件",
+    ("qwen prepare", "reference") => "生成独立 CPU 输出和隐藏、递推及键值缓存快照",
+    ("qwen reference", "rows") => "逐行与分块比较的最大行数，依次检查不超过此值的 1、2、4、8 行",
+    ("qwen reference", "jobs") => "此 CPU 诊断的最大并行任务数",
+    ("qwen export-graphs", "part") => "选择混合层或前馈网络",
+    ("qwen export-graphs", "batch-tokens") => "图一次处理的 token 数，1 表示单步",
+    ("qwen export-graphs", "layer") => "仅导出指定层做诊断，从 0 编号，默认第 0 层",
+    ("qwen export-graphs", "all-layers") => "导出所选图组适用的全部层",
+    ("qwen export-graphs", "outer-product") => "DeltaNet 外积实现，SoC 和分块预填充须用 multiply",
+    ("qwen export-graphs", "fuse-input-norm") => {
+      "在 EP 单步混合图中合入输入归一化。SoC 和预填充图始终合入"
+    }
+    ("qwen export-graphs", "joint-state-reads") => {
+      "键和查询共用一次递推状态读取，分块预填充必须启用"
+    }
+    ("qwen export-graphs", "reuse-first-layer") => "复用已验证的单步混合图包中的第 0 层",
+    ("qwen export-graphs", "package-output") => "在构建目录外发布核对过的完整 NBG 图组",
+    ("qwen import-prefill", "source") => "标明权重来源、含 mixers.json 的 VPMN 1.17 预填充包",
+    ("qwen import-prefill", "package") => "有匹配 SDK 记录的单步图包",
+    ("qwen package", "mixers") => "DeltaNet 单步混合图包目录",
+    ("qwen package", "feed-forward") => "配套的前馈网络图包目录",
+    ("qwen package", "prefill") => "单独导出的预填充混合图包，分块 DeltaNet 必填",
+    ("pack-gemma", "embedding") => "与各段匹配的嵌入表文件",
+    ("pack-gemma", "front") => "第 0 段编译模型文件",
+    ("pack-gemma", "tail") => "最后一段编译模型文件",
+    ("pack-gemma", "capacity") => "两段 W4 选 1024 或 2048，其余配置须为 2048",
+    ("pack-session", "model") => "本地首段或单段模型，同目录需有配套 .weight 和 .safetensors",
+    ("pack-session", "tail") => "本地分段 Gemma4-E4B 或 Qwen3.5-9B 的第二段模型",
+    ("pack-qwen4-inputs", "output") => "保存嵌入和旋转位置表的新目录",
+    ("qwen export-graphs", "output") => "新的导出目录，转换失败时保留日志",
+    ("qwen reference", "output") => "保存 CPU 参考、状态快照和诊断结果的新目录",
+    ("qwen prepare", "output") => "发布输入和请求配置的新目录",
+    ("qwen export-weights", "output") => "新权重目录，检查模式不发布文件",
+    _ if action.starts_with("qwen ") => match flag {
+      "model" => "含原始配置、分词器及权重的本地检查点目录",
+      "deployment" => "由 export-weights 发布的权重目录",
+      "package" => "待核对的运行图包目录",
+      "request" => "含独立参考 ID 和状态快照的请求目录",
+      "output" => "发布核对过的图包的新目录",
+      "target" => "NP101 执行平台",
+      "capacity" => "上下文容量，单位为 token",
+      "inspect" => "只检查源文件元数据，不读张量内容或发布权重包",
+      "max-new-tokens" => "单次请求的最大生成 token 数",
+      "repeats" => "请求的正式测量次数",
+      "rootfs" => "指定厂商根文件系统后隔离编译 NBG，省略时只导出 ONNX",
+      "sdk-dir" | "sdk-libraries" => "用于核对目标 SDK 身份的动态库目录",
+      "jobs" => "并发执行的厂商转换进程数上限",
+      _ => return None,
+    },
+    _ => return None,
+  })
+}
+
 pub(super) fn description(path: &str, flag: &str) -> &'static str {
+  if path.starts_with("specferry bench np101") {
+    match flag {
+      "operator" => return "本次只测指定的算子或回读方式",
+      "dtype" => return "采样输入类型，F16_TO_F32 表示先从 FP16 转到 FP32",
+      "classes" => return "采样类别数，8 到 50272 之间的 8 的倍数",
+      "samples" => return "采样次数，范围 1 到 8192",
+      "fixture" => return "含编译图及配套测试数据的目录",
+      "repeat" => return "在同一进程中重复执行编译图 12 次",
+      "deployment" => return "已核对的 NP101 权重目录",
+      "request" => return "含执行配置、生成规则和参考结果的请求目录",
+      "package" => return "已核对的 Qwen 图包目录",
+      "output" if path.ends_with(" collect") => return "原运行留下的结果目录，须含 session.json",
+      "output" => return "保存原始输出和监护证据的新目录",
+      "prepare-only" => return "只检查输入并预览运行器参数，不打开设备",
+      "timeout" if path.ends_with(" run") => {
+        return "就绪后整批推理时限（秒）。默认 300，启动前可指定至 600"
+      }
+      "timeout" => return "EP 子进程总时限（秒），范围 1 到 300",
+      "prepare-timeout" => return "加载、建图、验证及预热的总时限（秒），最多 240",
+      "sudo-read-only" => return "只在读取受限的系统诊断信息时使用 sudo",
+      "sdk-timing" => return "逐次记录 SDK 调用时间",
+      "sdk-summary" => return "按类别汇总 SDK 调用时间，与 --sdk-timing 互斥",
+      "trace-driver" => return "记录驱动调用，跟踪结果仅供诊断",
+      "board-power-cycled" => {
+        return "已确认 EP 断电重启，仅用于恢复对照，仍须检查设备和保留的故障记录"
+      }
+      "numerical-diagnostic" => return "针对已记录的数值异常执行诊断，不能绕过硬件停机",
+      "profiler-output" => return "保存性能分析器输出的新文件，须单独运行",
+      "bundle" => return "本机已准备的 SoC 部署包目录",
+      "host" => return "已配置的 SoC 连接名",
+      "remote" => return "板端部署目录，省略时用本机包目录名确定",
+      "verify-only" => return "复核已有部署并更新核对记录，不重新上传模型",
+      "reuse-from" => return "复用同级目录中已核对的板端部署，可重复指定",
+      "diagnostic-baseline" => return "与当前故障标记和部署包绑定的显式诊断授权 JSON",
+      "action" => return "inspect 仅检查，reset-once 在满足恢复条件后尝试一次复位",
+      "folder" => return "inspect 使用新证据目录，reset-once 使用同次检查的目录",
+      _ => {}
+    }
+  }
+  if let Some(action) = path.strip_prefix("specferry manage artifacts ") {
+    if let Some(text) = artifact(action, flag) {
+      return text;
+    }
+  }
+  if path.ends_with("check-preparation") && flag == "config" {
+    return "准备配置 JSON，省略则从标准输入读取";
+  }
   if path.ends_with("patch-qwen4") {
     match flag {
       "base" => return "已验证的 Qwen4 C128 原包，保持不变",
@@ -75,6 +231,12 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
   }
   if path.starts_with("specferry manage artifacts pack-") {
     match flag {
+      "vendor" if path.ends_with("pack-session") => {
+        return "厂商包类型，与 --model 和 --tail 互斥。Firefly 12B 仍禁止上板"
+      }
+      "tables" if path.ends_with("pack-session") => {
+        return "本地导出的嵌入表目录，选 --vendor 时指定含全部原件的平铺目录"
+      }
       "converted" => return "已编译的图、编译报告和导出元数据目录",
       "output" if path.ends_with("pack-gemma") || path.ends_with("pack-session") => {
         return "新包目录"
@@ -107,6 +269,54 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     }
   }
   match (path, flag) {
+    ("specferry compile program", "name") => "要构建的程序或测试组",
+    ("specferry bench requests", "profile") => "选用与模型、设备、精度和容量匹配的运行配置",
+    ("specferry bench requests", "mode") => "同进程合组、逐请求独立启动或比较两种方式",
+    ("specferry analyze model" | "specferry manage models", "name") => "选择已登记的模型名",
+    ("specferry analyze operator", "name") => "选择已登记的算子名",
+    ("specferry analyze performance" | "specferry analyze coverage", "format") => {
+      "以 Markdown 或终端表格显示结果"
+    }
+    ("specferry analyze performance", "features") => "此项仅用于 analyze coverage 的功能统计",
+    ("specferry analyze coverage", "candidate" | "vary") => {
+      "此项仅用于 analyze performance --view compare"
+    }
+    ("specferry analyze output", "view") => "查看生成 ID、误差或数值检查记录",
+    ("specferry analyze output", "dtype") => "原始参考和实测张量的数据类型",
+    ("specferry analyze output", "atol") => "允许的绝对误差",
+    ("specferry analyze output", "rtol") => "相对参考值允许的误差比例",
+    ("specferry analyze output", "bitwise") => "要求逐位相同",
+    ("specferry analyze ledger", "ledger") => "作为更新起点的台账文件",
+    ("specferry analyze ledger", "fixtures") => "用于核对样本和请求的一个或多个测试数据目录",
+    ("specferry analyze ledger", "output") => "保存候选台账和异常记录的目录，须与队列分开",
+    ("specferry analyze budget", "capacity") => "与 --prompt-tokens 配合检查总容量（token 数）",
+    ("specferry manage env", "argv") => "在 --exec 后用 -- 分隔本地命令及其参数",
+    ("specferry manage env", "on-compile-host") => "需要查看、配置或检查的编译主机",
+    ("specferry manage env", "on-device") => "需要查看或检查的运行设备",
+    ("specferry manage models", "dry-run") => "预览模型可用性变更，不写入配置",
+    ("specferry manage artifacts", "name") => "按登记的产物名筛选",
+    ("specferry manage artifacts", "stage") => "核对已有部署包并复制到 --output 指定的新目录",
+    ("specferry manage artifacts", "verify") => "按清单核对指定包的文件集合和长度，不复制文件",
+    ("specferry manage artifacts", "output") => "取回或暂存部署包的新目录",
+    ("specferry manage workloads", "name") => "按登记的负载名筛选",
+    ("specferry manage queues", "name") => "指定要查询、登记或修改的队列",
+    ("specferry manage queues", "type") => "按编译或测试队列筛选",
+    ("specferry manage queues", "pause") => "暂停该队列的后续调度，不终止运行中的任务",
+    ("specferry manage queues", "background") => "与 --run 配合，在后台服务中调度待执行任务",
+    ("specferry manage queues" | "specferry manage jobs", "if-version") => {
+      "仅在调度状态版本与指定值相同时修改"
+    }
+    ("specferry manage jobs", "batch") => "按提交批次筛选",
+    ("specferry manage jobs", "target") => "按执行目标筛选任务",
+    ("specferry manage jobs", "tag") => "按任务标签筛选",
+    ("specferry manage jobs", "running") => "只列出正在执行的任务",
+    ("specferry manage jobs", "move-before") => "移到同队列指定待执行任务之前",
+    ("specferry manage jobs", "move-after") => "移到同队列指定待执行任务之后",
+    ("specferry manage jobs", "move-to") => "移到待执行队列中的指定位置，从 1 开始",
+    ("specferry manage jobs", "move-to-end") => "移到待执行队列末尾",
+    ("specferry manage jobs", "cancel") => "取消尚未执行的任务",
+    ("specferry manage workspace", "target") => "选择离线测试的单个目标",
+    ("specferry manage workspace", "dry-run") => "预览测试或格式化命令，不执行",
     ("specferry analyze codebase", "group-by") => "按语言、平台或模块分组，逗号分隔",
     ("specferry analyze codebase", "revision") => "分支、标签或提交，默认取当前工作区",
     ("specferry analyze codebase", "baseline") => "从指定 Git 版本到所选版本的净变化",
@@ -165,7 +375,9 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     ("specferry bench requests", "budget") => "单次启动的总预留秒数上限，含释放",
     ("specferry analyze grouping", "budget") => "每个模拟进程预留的总秒数",
     ("specferry analyze ledger", "in-queue") => "已核对的别名和队列目录，按选择顺序重复",
-    ("specferry analyze output", "reference") => "参考张量或快照目录",
+    ("specferry analyze output", "reference") => {
+      "参考张量或快照目录，NP101 Qwen 传含 request.json、reference.json 及张量的目录"
+    }
     ("specferry analyze output", "actual") => "实测张量或快照目录",
     ("specferry analyze output", "check") => "不一致就失败，显式逐位或容差检查也有此效果",
     ("specferry analyze output", "batch") => "逐行读取 JSON 张量或快照配对，路径相对清单",
@@ -188,27 +400,60 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "version") => "显示版本",
     (_, "name") => "目录中的名称，唯一产物能确定时可省略",
     (_, "target") => "目标名，可重复或逗号分隔",
-    (_, "layers") => "含两端的层号或范围，如 0-3",
+    (_, "on-compile-host") => "指定编译主机，仅编译时使用",
+    (_, "with-backend") => "指定推理后端",
+    (_, "on-device") => "测试时使用的设备名，多个用逗号分隔",
+    (_, "with-precision") => "指定精度组合，例如 w6a16",
+    (_, "layers") => "模型层号或含两端的范围，如 0-3",
+    (_, "component") => "仅选择模型中的指定组件",
+    (_, "shape-mode") => "对 --tokens-per-pass 所列尺寸使用静态图或动态图",
     (_, "tokens-per-pass") => "静态每种尺寸各编一次，动态只编一次包含所有尺寸",
     (_, "cores") => "对比推理核数，与编译并行度无关",
+    (_, "implementation") => "选择程序实现，仅适用于 compile program",
+    (_, "with-workload") => "测试所用的已登记负载",
+    (_, "mode") => "测试时合组执行、独立启动或对比两种方式",
+    (_, "enable-profiling") => "测试时启用性能分析",
     (_, "plan") => "TOML 默认项，可用 [target-options.<target>] 覆盖",
+    (_, "with-artifact") => "测试时直接使用已登记的产物",
+    (_, "build-tag") => "测试时按构建标签选择已登记的产物",
+    (_, "from-job") => "测试时使用指定编译任务的输出",
+    (_, "output-name") => "从 --from-job 的多个输出中选定一个",
+    (_, "job-name") => "指定便于查询和引用的任务名",
+    (_, "depends-on") => "依赖的前置任务，可重复指定",
     (_, "position") => "待执行队列中的位置，从 1 开始",
-    (_, "export-request") => "RK1828 内置导出请求 JSON，输出相对新包目录，与脚本互斥",
-    (_, "script") => "受信任的导出器，须在编译机生成 package/SHA256SUMS",
+    (_, "export-request") => "compile model 的 RK1828 导出请求 JSON，输出相对新包目录，与脚本互斥",
+    (_, "script") => "编译时使用的可信导出器，须在编译机生成 package/payload.tsv",
+    (_, "memory-mib") => "导出任务的内存预算（MiB）",
+    (_, "scratch-mib") => "导出任务的临时空间预算（MiB）",
+    (_, "package-mib") => "导出任务的持久包空间预算（MiB）",
+    (_, "request-id") => "提交请求标识，同一标识用于避免重复提交",
+    (_, "in-queue")
+      if path.starts_with("specferry compile ") || path.starts_with("specferry bench ") =>
+    {
+      "将任务提交至指定工作流队列"
+    }
+    (_, "tag")
+      if path.starts_with("specferry compile ") || path.starts_with("specferry bench ") =>
+    {
+      "给新任务添加标签，可重复指定"
+    }
     (_, "enqueue") => "仅提交，不启动执行进程",
     (_, "background") => "启动独立用户服务，返回任务名",
     (_, "dry-run") => "仅预览，不连接主机，不写队列",
     (_, "supervisor") => "受信任的同步监护程序，省略时只做条件预览",
     (_, "output") => "新的私有队列目录，不续跑旧任务",
     (_, "of-artifact") => "含证据目录的产物或已完成的编译任务名",
+    (_, "of-job") => "按任务名或 ID 选择要检查的任务",
+    (_, "of-model") => "按模型筛选",
     (_, "balance") => "按 JSON 中的字节预算将单核图分配到卡和核",
     (_, "remote") => "在编译机上读已发布报告和权重大小，不复制权重",
     (_, "of-operator") => "按算子筛选带标签任务",
     (_, "of-program") => "按程序筛选带标签任务",
     ("specferry analyze performance", "view") => {
-      "breakdown 读计时，compare 比较两次执行，timeline 统计并行与等待"
+      "breakdown 读计时，compare 比较两次执行，timeline 统计并行与等待，sdk 从 JSON 分析 NP101 计时"
     }
     (_, "vary") => "两队列比较时允许变化的条件，可选 width、schedule，逗号分隔",
+    (_, "input") => "按实际输入 token 数筛选",
     ("specferry analyze coverage", "view") => {
       "validation 只读核对 JSONL、台账或运行记录，列出各级缺失检查和下一步"
     }
@@ -218,6 +463,9 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "in-queue") => "按名称读取已登记观察的板测队列",
     (_, "recompute") => "用原始计时及张量重算已释放的共享专家回放",
     (_, "reference") => "模型包不在运行目录时显式指定 FP32 回放参考",
+    (_, "np101-qwen") => {
+      "按参考目录中的请求和参考记录，用固定容差核对隐藏值、递归状态和每头有效 KV"
+    }
     (_, "snapshots") => "比较两扁平目录中的同名张量，按扩展名推断类型",
     (_, "elements") => "每个张量必须恰含指定数量的值",
     (_, "row-elements") => "另按连续行比较，每行含指定个元素，行列从 0 开始",
@@ -238,9 +486,6 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "refresh") => "成功时更新观察，标记过期项",
     (_, "fetch") => "取回已验证的远端包",
     (_, "fetch-job") => "按任务名或 ID 取回远端成功编译的产物",
-    (_, "tables") => "含匹配嵌入表的导出目录",
-    (_, "model") => "首个或唯一编译模型，同目录需有配套 .weight 和 .safetensors",
-    (_, "tail") => "分段 Gemma4-E4B 或 Qwen3.5-9B 的第二个模型",
     (_, "precision") => "编译记录中的解码器精度，三段时必填",
     (_, "middle") => "12B 的一个中间模型，或 14B W6 C2048 按顺序排列的两个中间模型",
     (_, "inspect-input") => "每行一串空格分隔的无符号 token ID，检查时不打印 ID",
@@ -262,7 +507,7 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
     (_, "status") => "检查 --location 下记录的控制器或设备恢复状态",
     (_, "check-remote") => "显式查询远端最近一次编译，不重新提交",
     (_, "retry") => "为失败任务追加一次尝试，安全停机不重试",
-    (_, "test") => "离线测试执行器，默认 Release。CLI 测试用 make test-cli",
+    (_, "test") => "离线测试执行器，默认 Release。CLI 测试用 cmake --build --preset test-cli",
     (_, "filter") => "按测试名子串筛选本机离线测试，零匹配报错",
     (_, "check-format") => "只检查格式和行宽，不改文件",
     (_, "topic") => "命令路径、targets 或 profiles，省略时列顶层命令",

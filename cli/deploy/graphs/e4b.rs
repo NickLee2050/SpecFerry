@@ -1,6 +1,10 @@
 //! E4B readers share KV with the first 24 layers. Paired deployment accounts for
 //! both graph banks, both PLE projections and the four shared vocabulary slices.
 use super::*;
+use specferry_inference::text::{
+  rk1828::{e4b_layout, Precision, TextModel, TextProfile},
+  E4B_PLE_WIDTH, E4B_PRODUCERS, GEMMA4_E4B,
+};
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 
@@ -50,32 +54,24 @@ impl PackE4bBank {
     self.paths.package(&inputs, |stage| self.build(stage))
   }
 
-  fn profile(&self) -> Result<String> {
-    let high = matches!(self.capacity, 512 | 1024 | 2048);
-    let producers = high && self.rows == 128 && self.packed_producers;
-    let narrow = high && self.rows == 1 && self.packed;
-    let short = self.capacity == 128
-      && matches!(self.rows, 1 | 16 | 48 | 64)
-      && !(self.rows == 1 && self.packed_producers);
-    if !(short || narrow || producers)
-      || (self.precision != "w4a16" && !producers)
+  fn profile(&self) -> Result<TextProfile> {
+    let profile = TextProfile::new(
+      TextModel::Gemma4,
+      self.capacity.try_into()?,
+      &self.precision,
+    )?;
+    let rows = self.rows.try_into()?;
+    let producers = profile.requires_packed_bank() && rows == 128 && self.packed_producers;
+    let narrow = profile.requires_packed_bank() && rows == 1 && self.packed;
+    if !e4b_layout(profile.capacity, rows, self.packed, self.packed_producers)
+      || (profile.precision != Precision::W4A16 && !producers)
       || (self.paired_m1.is_some() && !producers)
       || (self.ple_bank.is_some() && !(producers && self.capacity == 1024))
       || (self.base.is_some() && !narrow)
     {
       return Err("Incompatible E4B capacity, precision, row count or bank layout".into());
     }
-    let kind = if self.packed_producers {
-      "producers"
-    } else if self.packed {
-      "packed"
-    } else {
-      "separate"
-    };
-    Ok(format!(
-      "gemma4-e4b-c{}-{}-v1 {} {kind}",
-      self.capacity, self.precision, self.rows
-    ))
+    Ok(profile)
   }
 
   fn info(&self, path: &Path) -> Result<Value> {
@@ -94,7 +90,8 @@ impl PackE4bBank {
     let mut costs = Vec::new();
     if let (Some(root), Some(rotary)) = (&self.base, &self.rotary) {
       let base = Base::open(root, |h, fixed| {
-        if fixed || h != "specferry-gemma4-e4b-c128-w4a16-v1" {
+        let expected = TextProfile::new(TextModel::Gemma4, 128, "w4a16")?;
+        if fixed || h != expected.header() {
           return Err("Expected a verified Gemma4-E4B C128 base".into());
         }
         Ok(DEFAULT_LIMITS)
@@ -108,26 +105,28 @@ impl PackE4bBank {
       ] {
         costs.push((name.to_string(), base.graph(stage, card, name)?));
       }
-      base.link(stage, "tables/embed_tokens.bf16", 262144 * 2560 * 2)?;
+      let bytes = u64::from(GEMMA4_E4B.vocabulary) * 2;
+      base.link(
+        stage,
+        "tables/embed_tokens.bf16",
+        bytes * GEMMA4_E4B.hidden as u64,
+      )?;
       base.link(
         stage,
         "tables/embed_tokens_per_layer.bf16",
-        262144 * 42 * 256 * 2,
+        bytes * (GEMMA4_E4B.layers * E4B_PLE_WIDTH) as u64,
       )?;
       stage.rotary(rotary, self.capacity, false)?;
-      stage.text(
-        "placement.tsv",
-        format!("specferry-gemma4-e4b-c{}-w4a16-v1\n", self.capacity),
-      )?;
+      stage.text("placement.tsv", format!("{}\n", profile.header()))?;
     }
 
     let mut layouts = BTreeSet::new();
     let dir = &self.paths.converted;
-    for i in 0..42usize {
+    for i in 0..GEMMA4_E4B.layers {
       let layer = format!("layer-{i:02}");
       let info = self.info(&dir.join(&layer).join("layer.json"))?;
-      let local = i % 6 != 5;
-      let owner = i.min(if local { 22 } else { 23 });
+      let spec = profile.model.family().layer(i)?;
+      let owner = spec.owner;
       let layout = attention_layout(&info)?;
       let repeat = layout.as_deref() == Some(REPEAT_KV) && self.rows > 1;
       if i == owner || self.rows == 1 {
@@ -143,12 +142,11 @@ impl PackE4bBank {
       } else {
         self.capacity
       };
-      let packed = self.packed || (self.packed_producers && i < 24);
-      let width = if local { 256 } else { 512 };
+      let packed = self.packed || (self.packed_producers && i == owner);
       require(
         &info,
         json!({"layer":i,"packed":packed,"capacity":self.capacity,
-        "cache_owner":owner,"cache_shape":[1,2,slots,width]}),
+        "cache_owner":owner,"cache_shape":[1,spec.heads,slots,spec.width]}),
         &layer,
       )?;
       let name = format!("{layer}/attention");
@@ -176,7 +174,17 @@ impl PackE4bBank {
       ));
     }
     stage.json("costs.json", Ordered(&costs))?;
-    stage.text("bank.txt", format!("{profile}\n"))?;
+    let kind = if self.packed_producers {
+      "producers"
+    } else if self.packed {
+      "packed"
+    } else {
+      "separate"
+    };
+    stage.text(
+      "bank.txt",
+      format!("{} {} {kind}\n", profile.bank_id(), self.rows),
+    )?;
     if let Some(narrow) = &self.paired_m1 {
       let mut entries = vec!["placement.tsv"];
       if narrow.join("bank.txt").try_exists()? {
@@ -201,7 +209,8 @@ mod tests;
 
 fn reuse_projection(source: &Path, stage: &mut Stage, precision: &str) -> Result<u64> {
   let sums = manifest::verified(source, &["bank.txt", "costs.json"])?;
-  let expected = format!("gemma4-e4b-c512-{precision}-v1 128 producers");
+  let id = TextProfile::new(TextModel::Gemma4, 512, precision)?.bank_id();
+  let expected = format!("{id} 128 producers");
   if read(&source.join("bank.txt"))?.trim() != expected {
     return Err(format!("Expected {expected} for projection reuse").into());
   }
@@ -253,17 +262,11 @@ fn paired_plan(
     .split_whitespace()
     .next()
     .ok_or("Missing E4B wide profile")?;
-  let (capacity, precision) = profile
-    .strip_prefix("gemma4-e4b-c")
-    .and_then(|s| s.strip_suffix("-v1"))
-    .and_then(|s| s.split_once('-'))
-    .ok_or("Invalid E4B profile")?;
-  if !matches!(capacity, "512" | "1024" | "2048")
-    || !matches!(precision, "w4a16" | "w6a16" | "w8a16")
-  {
+  let deployment = TextProfile::parse(&format!("specferry-{profile}"))?;
+  if !deployment.requires_packed_bank() {
     return Err("Expected a C512 or larger E4B bank".into());
   }
-  let capacity: usize = capacity.parse()?;
+  let (capacity, precision) = (deployment.capacity, deployment.precision);
   let integrated = base.is_none() && !narrow.join("bank.txt").try_exists()?;
   match (marker(narrow)?, marker(wide)?) {
     (None, None) => (),
@@ -273,7 +276,7 @@ fn paired_plan(
         && integrated
         && readers.is_none()
         && capacity == 2048
-        && precision == "w6a16" =>
+        && precision == Precision::W6A16 =>
     {
       ()
     }
@@ -304,10 +307,12 @@ fn paired_plan(
   };
   let multi: Budget = serde_json::from_str(&read(&wide.join("costs.json"))?)?;
   let (root, heads) = base.unwrap_or((narrow, &single));
-  let suffix = if integrated { " packed-m1" } else { "" };
-  if read(&root.join("placement.tsv"))?.lines().next()
-    != Some(&format!("specferry-{profile}{suffix}"))
-  {
+  let header = if integrated {
+    deployment.m1_header()
+  } else {
+    deployment.header()
+  };
+  if read(&root.join("placement.tsv"))?.lines().next() != Some(header.as_str()) {
     return Err(format!("Expected a Gemma4-E4B C{capacity} base at matching precision").into());
   }
 
@@ -333,17 +338,17 @@ fn paired_plan(
       placements.push((key, (card, core as usize)));
       Ok(())
     };
-  for i in 0..42 {
+  for i in 0..GEMMA4_E4B.layers {
     let name = format!("layer-{i:02}/attention");
-    if let Some(other) = readers.filter(|_| i >= 24) {
+    if let Some(other) = readers.filter(|_| i >= E4B_PRODUCERS) {
       let a = other.join(&name).metadata()?;
       let b = wide.join(&name).metadata()?;
       if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
         return Err(format!("Reader does not match the budgeted graph for {name}").into());
       }
     }
-    let card = i * 4 / 42;
-    let core = |wide| placement::core(i, wide, capacity, precision == "w8a16");
+    let card = i * 4 / GEMMA4_E4B.layers;
+    let core = |wide| placement::core(i, wide, capacity, precision == Precision::W8A16);
     add(narrow, &single, &name, card, core(false), false)?;
     add(wide, &multi, &name, card, core(true), true)?;
   }
@@ -352,11 +357,12 @@ fn paired_plan(
   for (card, core) in placement::HEAD_CORES.into_iter().enumerate() {
     add(root, heads, &format!("head{card}"), card, core, false)?;
   }
-  let limits = if (capacity, precision) == (1024, "w8a16") && integrated && readers.is_none() {
-    EXTENDED_LIMITS
-  } else {
-    DEFAULT_LIMITS
-  };
+  let limits =
+    if (capacity, precision) == (1024, Precision::W8A16) && integrated && readers.is_none() {
+      EXTENDED_LIMITS
+    } else {
+      DEFAULT_LIMITS
+    };
   let fixed = placements.iter().cloned().collect();
   let (_, plan) = costs.place(Some(&fixed), limits, false)?;
   Ok(Pair {

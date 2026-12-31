@@ -34,21 +34,23 @@ pub(crate) const HOST: &str = "fpga03";
 mod publication;
 pub(crate) use publication::published;
 
-// sha256sum -c alone silently accepts compiler scratch files absent from the manifest.
+// Compare every payload path and length, including unexpected compiler scratch files.
 const VERIFY: &str = r#"
 verify_package() (
   cd "$1"
   export LC_ALL=C
-  test -s SHA256SUMS && test ! -e bundle.json || return 1
+  test -s payload.tsv && test ! -e bundle.json || return 1
   find . -mindepth 1 ! -type d ! -type f -print >"$evidence/special"
-  test ! -s "$evidence/special"
-  find . -type f ! -path ./SHA256SUMS -printf '%P\n' | sort >"$evidence/files"
-  sed -E 's/^[0-9a-f]{64}  (\.\/)?//' SHA256SUMS | sort >"$evidence/manifest"
+  test ! -s "$evidence/special" || return 1
+  find . -type f \( -name $'*\n*' -o -name $'*\t*' -o -name $'*\r*' \) -print >"$evidence/unsafe"
+  test ! -s "$evidence/unsafe" || return 1
+  find . -type f ! -path ./payload.tsv -printf '%s\t%P\n' | sort >"$evidence/files"
+  sort payload.tsv >"$evidence/manifest"
   if ! cmp -s "$evidence/files" "$evidence/manifest"; then
-    echo "Package files differ from SHA256SUMS. Check files and manifest in $evidence" >&2
+    echo "Package files differ from payload.tsv. Check files and manifest in $evidence" >&2
     exit 1
   fi
-  sha256sum --strict -c SHA256SUMS >"$evidence/verified"
+  cp "$evidence/manifest" "$evidence/verified"
 )
 "#;
 
@@ -110,7 +112,7 @@ cat >"$evidence/job.sh"
 cd "$scratch"
 export SPECFERRY_MODELS="$base/sources"
 bash -eu -o pipefail "$evidence/job.sh" 9>&- >"$evidence/build.log"
-test -s package/SHA256SUMS
+test -s package/payload.tsv
 test ! -L package
 staged=$(mktemp -d "$base/packages/.$1-XXXXXXXX")
 echo "$staged" >"$evidence/staging"
@@ -160,7 +162,7 @@ export LC_ALL=C
 path="$HOME/models/SpecFerry/packages/$1"
 [[ -d "$path" && ! -L "$path" ]]
 cd "$path"
-test -s SHA256SUMS
+test -s payload.tsv
 find . -type f -name model_report.html -print0 | sort -z |
 while IFS= read -r -d '' report; do
   test "$(stat -c %s "$report")" -le 1048576 || {
@@ -296,7 +298,7 @@ impl Action {
         "doctor",
         run(ssh().arg(concat!(
           "df -Ph /tmp \"$HOME\" && getconf _NPROCESSORS_ONLN && ",
-          "grep ^MemAvailable: /proc/meminfo && command -v rsync && command -v sha256sum"
+          "grep ^MemAvailable: /proc/meminfo && command -v rsync && command -v find"
         )))?,
       ),
       Action::Compile {
@@ -457,13 +459,14 @@ fn remote_publication_rejects_unlisted_compiler_output() -> std::io::Result<()> 
       ])
       .output()
   };
-  let clean =
-    verify("mkdir package && (cd package && echo ok >payload && sha256sum ./payload >SHA256SUMS)")?;
+  let clean = verify(
+    "mkdir package && (cd package && echo ok >payload && printf '3\\tpayload\\n' >payload.tsv)",
+  )?;
   let extra = verify("mkdir package/tmp && touch package/tmp/report.html")?;
   fs::remove_dir_all(&dir)?;
   assert!(clean.status.success(), "{clean:?}");
   assert!(!extra.status.success());
-  assert!(String::from_utf8_lossy(&extra.stderr).contains("differ from SHA256SUMS"));
+  assert!(String::from_utf8_lossy(&extra.stderr).contains("differ from payload.tsv"));
   Ok(())
 }
 

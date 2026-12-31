@@ -133,15 +133,15 @@ impl Run {
           self.phase = "inference";
         }
       }
-      if exited {
-        return Ok(None);
-      }
       let signal = INTERRUPTED.load(Ordering::Relaxed);
       if signal != 0 {
         return Ok(Some(format!("supervisor interrupted by signal {signal}")));
       }
       if now() >= deadline {
         return Ok(Some(format!("{} deadline expired", self.phase)));
+      }
+      if exited {
+        return Ok(None);
       }
       let mut buffer = [0u8; 1024];
       let count = unsafe { libc::read(stop.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -237,6 +237,13 @@ fn supervise(options: Options) -> io::Result<()> {
 
 fn main() -> ExitCode {
   let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+  if args.first().is_some_and(|s| s == "np101") {
+    if let Err(error) = specferry_supervise::np101::board::execute(&args[1..]) {
+      eprintln!("{error}");
+      return ExitCode::FAILURE;
+    }
+    return ExitCode::SUCCESS;
+  }
   if args.len() < 7 {
     eprintln!("usage: specferry_supervise OUTPUT PREPARATION EXECUTION LIMIT CWD -- COMMAND...");
     return ExitCode::from(2);

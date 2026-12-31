@@ -32,8 +32,8 @@ pub(super) fn stage(root: &Path) -> Stage<'_> {
   fs::create_dir(root).unwrap();
   Stage {
     root,
-    inherited: Checksums::new(),
-    overlay: Checksums::new(),
+    inherited: Inventory::new(),
+    overlay: Inventory::new(),
     peaks: None,
   }
 }
@@ -156,13 +156,13 @@ fn manifest_rejects_repeated_keys_and_tampered_inheritance() {
   write(&dir.join("one"), b"first");
   manifest::write(dir).unwrap();
   let sums = manifest::verified(dir, &["one"]).unwrap();
-  let text = read(&dir.join("SHA256SUMS")).unwrap();
+  let text = read(&dir.join("payload.tsv")).unwrap();
   write(
-    &dir.join("SHA256SUMS"),
-    format!("{text}{}  ./one\n", sums["one"]),
+    &dir.join("payload.tsv"),
+    format!("{text}{}\tone\n", sums["one"]),
   );
   assert!(manifest::verified(dir, &["one"]).is_err());
-  fs::remove_file(dir.join("SHA256SUMS")).unwrap();
-  write(&dir.join("one"), b"wrong");
+  fs::remove_file(dir.join("payload.tsv")).unwrap();
+  write(&dir.join("one"), b"truncated");
   assert!(manifest::write_checked(dir, &sums).is_err());
 }

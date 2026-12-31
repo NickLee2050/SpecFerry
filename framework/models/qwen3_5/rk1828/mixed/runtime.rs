@@ -1,21 +1,21 @@
 use super::graphs::{Deployment, Graphs};
 use super::{deployment, Diagnostic, Measurement, Mode, Result, CAP, MODES};
-use crate::runtime::tensor::save_results;
+use crate::runtime::{generation::PredictionBudget, tensor::save_results};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write;
 use std::time::Instant;
 
 impl Diagnostic<'_> {
-  fn check_reference(&self, limit: usize) -> Result<()> {
+  fn check_reference(&self, budget: PredictionBudget<'_>) -> Result<()> {
     let first = self
       .expected
       .first()
       .ok_or("Mixed diagnostics require a reference token sequence")?;
-    if self.frozen && (limit == 1 || self.request.stops.contains(first)) {
+    if self.frozen && budget.stop_reason(*first, 1).is_some() {
       return Err("Frozen state replay requires at least one Decode interval".into());
     }
-    if self.expected.len() < limit
+    if self.expected.len() < budget.limit
       && !self
         .expected
         .iter()
@@ -49,7 +49,7 @@ struct Timings {
 struct Inspector<'a, 'b> {
   options: &'a Diagnostic<'b>,
   allocated: u64,
-  limit: usize,
+  budget: PredictionBudget<'a>,
   first: u32,
   predicted: Instant,
   times: Timings,
@@ -63,11 +63,12 @@ impl Inspector<'_, '_> {
     let request = &self.options.request;
     let frozen = self.options.frozen;
     let mut timing = self.times;
-    let mut ids = Vec::with_capacity(self.limit);
-    let mut intervals = Vec::with_capacity(self.limit - 1);
+    let mut ids = Vec::with_capacity(self.budget.limit);
+    let mut intervals = Vec::with_capacity(self.budget.limit - 1);
     ids.push(self.first);
     let mut consumed = request.prompt.len();
-    if self.limit > 1 && !request.stops.contains(&self.first) {
+    let mut stop = self.budget.stop_reason(self.first, 1);
+    if stop.is_none() {
       let start = Instant::now();
       graphs.transfer(mode.order)?;
       timing.handoff = start.elapsed().as_secs_f64();
@@ -80,7 +81,7 @@ impl Inspector<'_, '_> {
       let start = Instant::now();
       // Only the inspected generation includes the phase switch in its first interval.
       let mut previous = if frozen { start } else { self.predicted };
-      while ids.len() < self.limit {
+      while ids.len() < self.budget.limit {
         let next = graphs.decode(ids[ids.len() - 1], consumed, mode, &mut timing.lookup)?;
         let now = Instant::now();
         intervals.push((now - previous).as_secs_f64());
@@ -88,7 +89,8 @@ impl Inspector<'_, '_> {
         self.options.check(ids.len(), next)?;
         consumed += 1;
         ids.push(next);
-        if request.stops.contains(&next) {
+        stop = self.budget.stop_reason(next, ids.len());
+        if stop.is_some() {
           break;
         }
       }
@@ -97,7 +99,7 @@ impl Inspector<'_, '_> {
         graphs.compare(&mut self.decoded, capture)?;
       }
     }
-    let stop = request.stop_reason(ids[ids.len() - 1], ids.len())?;
+    let stop = stop.ok_or("Unfinished mixed generation")?.label();
     let wall = timing.first + self.predicted.elapsed().as_secs_f64();
     let input = request.prompt.len();
     let scope = if frozen {
@@ -167,8 +169,8 @@ impl Inspector<'_, '_> {
 }
 
 pub(super) fn diagnose(options: Diagnostic<'_>) -> Result<()> {
-  let limit = options.request.limit()?;
-  options.check_reference(limit)?;
+  let budget = options.request.budget()?;
+  options.check_reference(budget)?;
   deployment::verify(options.root, options.records)?;
   if options.device.is_empty() {
     return Err("Specify one device".into());
@@ -197,7 +199,7 @@ pub(super) fn diagnose(options: Diagnostic<'_>) -> Result<()> {
     let mut inspector = Inspector {
       options: &options,
       allocated: package.allocated,
-      limit,
+      budget,
       first,
       predicted,
       times,
