@@ -1,6 +1,6 @@
 //! Preserve the half-precision boundaries of the original single-step DeltaNet and FFN graphs.
 use crate::deploy::onnx::{int, ints, Graph, F16, F32};
-use specferry_inference::qwen_plan::{Components, Metadata, Mixer};
+use specferry_inference::text::np101::{Components, Metadata, Mixer};
 use specferry_inference::Result;
 use std::collections::BTreeMap;
 
@@ -102,9 +102,9 @@ fn rotate(g: &mut Graph, x: &str, name: &str, d: usize, width: usize) -> String 
   g.node("Concat", &[&rotated, &tail], name, &[int("axis", 2)])
 }
 
-/// M16 attention always consumes a fixed capacity history.
+/// M16 consumes the same history capacity even when paired with M32 DeltaNet layers.
 pub(super) fn attention(g: &mut Graph, layer: usize, c: &Components) -> Result<()> {
-  use specferry_inference::qwen_plan::ATTENTION_ROWS as M;
+  use specferry_inference::text::np101::ATTENTION_ROWS as M;
   if c.mixer(layer)? != Mixer::Attention || c.capacity != 128 || c.head_dim <= c.rotary_dim {
     return Err("Expected a C128 Qwen attention layer with partial rotary embeddings".into());
   }
@@ -207,7 +207,7 @@ pub(super) fn attention(g: &mut Graph, layer: usize, c: &Components) -> Result<(
 
 pub(super) fn delta(g: &mut Graph, layer: usize, c: &Components, meta: &Metadata) -> Result<()> {
   let rows = meta.batch_tokens;
-  if c.mixer(layer)? != Mixer::Delta || !matches!(rows, 1 | 8 | 16) {
+  if c.mixer(layer)? != Mixer::Delta || !matches!(rows, 1 | 8 | 16 | 32) {
     return Err("Invalid DeltaNet layer or block width".into());
   }
   let product = match meta.outer_product.as_deref() {
@@ -418,7 +418,7 @@ fn unroll(g: &mut Graph, start: usize, projections: [String; 4], rows: usize) ->
 
 pub(super) fn ffn(g: &mut Graph, layer: usize, c: &Components, rows: usize) -> Result<()> {
   c.mixer(layer)?;
-  if !matches!(rows, 1 | 4 | 8 | 16) {
+  if !matches!(rows, 1 | 4 | 8 | 16 | 32) {
     return Err("Unsupported FFN width".into());
   }
   let prefix = format!("model.layers.{layer}");

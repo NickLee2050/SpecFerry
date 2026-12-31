@@ -7,6 +7,7 @@ pub(super) use proto::{context, current_rows, inspect};
 mod qwen35_rk;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use specferry_inference::text::{Family, QWEN35_08B};
 use specferry_inference::Result;
 use std::path::PathBuf;
 

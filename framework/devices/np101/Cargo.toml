@@ -21,16 +21,6 @@ device-checks = []
 tempfile.workspace = true
 
 [[bin]]
-name = "specferry_opt_generate"
-path = "../../cli/opt_generate.rs"
-test = false
-
-[[bin]]
-name = "specferry_opt_graph_generate"
-path = "../../cli/opt_graph_generate.rs"
-test = false
-
-[[bin]]
 name = "specferry_qwen_generate"
 path = "../../cli/qwen_generate.rs"
 test = false
@@ -80,29 +70,5 @@ required-features = ["device-checks"]
 [[bin]]
 name = "np101_memory_check"
 path = "../../../tests/device/np101/operators/memory_check.rs"
-test = false
-required-features = ["device-checks"]
-
-[[bin]]
-name = "np101_decoder_check"
-path = "../../../tests/device/np101/models/opt/decoder_check.rs"
-test = false
-required-features = ["device-checks"]
-
-[[bin]]
-name = "np101_opt_io_check"
-path = "../../../tests/device/np101/models/opt/opt_io_check.rs"
-test = false
-required-features = ["device-checks"]
-
-[[bin]]
-name = "np101_generation_check"
-path = "../../../tests/device/np101/models/opt/generation_check.rs"
-test = false
-required-features = ["device-checks"]
-
-[[bin]]
-name = "np101_compiled_model_check"
-path = "../../../tests/device/np101/models/opt/compiled_model_check.rs"
 test = false
 required-features = ["device-checks"]

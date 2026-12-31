@@ -1,5 +1,9 @@
 //! Paired dense Gemma4 generation on a verified four-card placement.
 //! The caller checks deployment integrity and combined per-core budgets before launch.
+use specferry_inference::text::{
+  rk1828::{e4b_rows, Precision, TextModel, TextProfile},
+  E4B_PRODUCERS, GEMMA4_E4B,
+};
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::runtime::{
   generation::Mode,
@@ -8,17 +12,14 @@ use specferry_rk1828::runtime::{
   Result,
 };
 use specferry_rk1828::text::gemma::{Bank, Gemma, Ports, Snapshot};
-use specferry_rk1828::text::profile::{Precision, TextProfile};
-use specferry_rk1828::text::rows::e4b_rows;
-use specferry_rk1828::text::TextModel;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+mod placement;
 mod unified;
-const HEAD_CORES: [u32; 4] = [3, 1, 0, 2];
 pub(super) const USAGE: &str = concat!(
   "specferry_rk1828_gemma_generate BASE PACKED_M1_OR_DASH WIDE_OR_DASH ",
   "PROMPT_IDS CHECK_IDS FORCED_ID LIMIT REPEATS OUTPUT --greedy ",
@@ -66,12 +67,7 @@ fn parse_bank(description: &str, profile: TextProfile) -> Result<(usize, Ports)>
     return Err("Malformed Gemma bank description".into());
   };
   let rows = width.parse()?;
-  let expected = format!(
-    "gemma4-e4b-c{}-{}-v1",
-    profile.capacity,
-    profile.precision.label().to_ascii_lowercase()
-  );
-  if *model != expected || !e4b_rows(profile.capacity, rows) {
+  if *model != profile.bank_id() || !e4b_rows(profile.capacity, rows) {
     return Err("Incompatible Gemma bank model, capacity or row count".into());
   }
   let ports = match *layout {
@@ -110,15 +106,13 @@ fn wide_layout(
 
 type Graphs = BTreeMap<String, Graph>;
 
-// Match gemma_bank.paired_plan. At W8 the M1 layers leave too little space on core 0.
 fn layer_core(index: usize, wide: bool, profile: TextProfile) -> u32 {
-  match (wide, profile.capacity, index) {
-    (true, 1024, 21 | 32) if profile.precision == Precision::W8A16 => 4,
-    (true, 1024, 21 | 32) => 0,
-    (true, 1024, 33) => 3,
-    (true, _, _) => (index % 4) as u32 + 4,
-    (false, _, _) => (index % 4) as u32,
-  }
+  placement::core(
+    index,
+    wide,
+    profile.capacity,
+    profile.precision == Precision::W8A16,
+  )
 }
 
 fn open_layers(
@@ -129,8 +123,8 @@ fn open_layers(
   profile: TextProfile,
 ) -> Result<Graphs> {
   let mut graphs = Graphs::new();
-  for i in 0..42 {
-    let card = i * 4 / 42;
+  for i in 0..GEMMA4_E4B.layers {
+    let card = i * 4 / GEMMA4_E4B.layers;
     let core = layer_core(i, wide, profile);
     let packed = ports.packed(i);
     let source = if packed {
@@ -141,7 +135,7 @@ fn open_layers(
     let (inputs, outputs) = if packed {
       (2, 1)
     } else {
-      (7, if i < 24 { 3 } else { 1 })
+      (7, if i < E4B_PRODUCERS { 3 } else { 1 })
     };
     let name = format!("layer-{i:02}/attention");
     graphs.insert(
@@ -205,17 +199,17 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
   let root = Path::new(&args[0]);
   let manifest = fs::read_to_string(root.join("placement.tsv"))?;
   let header = manifest.lines().next().ok_or("Missing E4B header")?;
-  let integrated = header.strip_suffix(" packed-m1");
-  let profile = TextProfile::parse(integrated.unwrap_or(header))?;
+  let external = args[1] != "-";
+  let profile = if external {
+    TextProfile::parse(header)?
+  } else {
+    TextProfile::parse_m1(header)?
+  };
   if profile.model != TextModel::Gemma4 {
     return Err("Expected a Gemma4-E4B base".into());
   }
   let capacity = profile.capacity;
-  let external = args[1] != "-";
-  if integrated.is_some() && (external || !profile.requires_packed_bank()) {
-    return Err("Integrated M1 requires at least a C512 base without an external M1 bank".into());
-  }
-  let packed = integrated.is_some() || external;
+  let packed = profile.requires_packed_bank() || external;
   let ports = if packed {
     Ports::Packed
   } else {
@@ -235,16 +229,14 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
   let policy = profile.model.generation_policy(capacity)?;
   policy.validate(&prompt, Mode::Forced(&forced))?;
   policy.validate(&check, Mode::Generate(8))?;
-  if !matches!(repeats, 1..=4)
-    || (profile.requires_packed_bank() && !packed)
-    || (external && verify_bank(single, profile)? != (1, Ports::Packed))
+  if !matches!(repeats, 1..=4) || (external && verify_bank(single, profile)? != (1, Ports::Packed))
   {
     return Err("Invalid Gemma comparison inputs".into());
   }
   let (rows, wide_ports) = match wide_root {
     Some(dir) => {
       let wide = verify_bank(dir, profile)?;
-      if !profile.supports_wide(wide.0) {
+      if wide.0 <= 1 || !e4b_rows(capacity, wide.0) {
         return Err("Unsupported E4B wide bank".into());
       }
       let overlay = readers.map(|r| verify_bank(r, profile)).transpose()?;
@@ -272,16 +264,36 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
   let mut narrow = open_layers(single, ports, false, None, profile)?;
   narrow.insert(
     "ple".into(),
-    open(root, "ple", FOUR_CARD_ORDER[0], 2, 1, 2)?,
+    open(
+      root,
+      "ple",
+      FOUR_CARD_ORDER[0],
+      2,
+      1,
+      placement::PLE_CORES[0],
+    )?,
   );
   for (i, card) in FOUR_CARD_ORDER.iter().enumerate() {
     let name = format!("head{i}");
-    narrow.insert(name.clone(), open(root, &name, card, 1, 1, HEAD_CORES[i])?);
+    narrow.insert(
+      name.clone(),
+      open(root, &name, card, 1, 1, placement::HEAD_CORES[i])?,
+    );
   }
   let mut wide = Graphs::new();
   let bank = if let Some(dir) = wide_root {
     wide = open_layers(dir, wide_ports, true, readers, profile)?;
-    wide.insert("ple".into(), open(dir, "ple", FOUR_CARD_ORDER[0], 2, 1, 6)?);
+    wide.insert(
+      "ple".into(),
+      open(
+        dir,
+        "ple",
+        FOUR_CARD_ORDER[0],
+        2,
+        1,
+        placement::PLE_CORES[1],
+      )?,
+    );
     Some(Bank::bind(rows, wide_ports, |name| get(&wide, name))?)
   } else {
     None

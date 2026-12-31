@@ -156,7 +156,11 @@ impl<'a> Network<'a> {
   }
 
   pub fn ple(mut self) -> Result<ModelProto> {
-    let (h, layers, width) = (self.c.width, self.c.family.dimensions().0, self.c.ple());
+    let (h, layers, width) = (
+      self.c.width,
+      self.c.family.dimensions().layers,
+      self.c.ple(),
+    );
     let shape = [1, self.rows, layers, width];
     self.g.input("hidden", F32, &[1, self.rows, h]);
     self.g.input("table", F32, &[1, self.rows, layers * width]);

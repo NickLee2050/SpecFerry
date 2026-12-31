@@ -41,9 +41,9 @@ impl Package {
   fn block(self, options: Options, mixer: Mixer) -> Option<(&'static str, usize)> {
     match (self, mixer) {
       (Self::Mixers, Mixer::Delta) => Some(("delta", 1)),
-      (Self::FeedForward, _) => Some(("ffn", options.ffn_batch_tokens)),
+      (Self::FeedForward, _) => Some(("ffn", options.ffn_width(mixer))),
       (Self::Prefill, Mixer::Delta) if options.delta_batch_tokens > 1 => {
-        Some(("delta", options.delta_batch_tokens))
+        Some(("delta", options.mixer_width(mixer)))
       }
       (Self::Prefill, Mixer::Attention) if options.attention_prefill() => {
         Some(("attention", ATTENTION_ROWS))
@@ -62,7 +62,7 @@ pub fn ports(role: &str, width: usize) -> Result<(Vec<Port>, Vec<Port>)> {
     shape: shape.to_vec(),
   };
   let hidden = |name| port(name, F16, &[HIDDEN, width]);
-  if !matches!(width, 1 | 8 | 16) && !(role == "ffn" && width == 4) {
+  if !matches!(width, 1 | 8 | 16 | 32) && !(role == "ffn" && width == 4) {
     return Err("unsupported Qwen NBG width".into());
   }
   match role {

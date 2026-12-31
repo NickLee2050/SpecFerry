@@ -18,7 +18,6 @@ pub use qwen4_ops::{
   ple_graph as qwen4_ple_graph,
 };
 pub use runtime::kv as qwen4_attention;
-pub use text as dense;
 
 pub(crate) mod sdk {
   #![allow(

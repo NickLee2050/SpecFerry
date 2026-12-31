@@ -93,39 +93,6 @@ impl GraphBuilder {
     Ok(output)
   }
 
-  pub fn batch_pointwise_projection(&self, input: Tensor, weights: Tensor) -> Result<Tensor> {
-    let attr = self.native(weights)?.attr();
-    let (data, matrix) = (input.spec.shape, weights.spec.shape);
-    if input.spec.dtype != Float16
-      || weights.spec.dtype != Float16
-      || data.len() != 2
-      || data[1] != 16
-      || matrix.len() != 4
-      || matrix[..3] != [1, 1, data[0]]
-      || matrix[3] == 0
-      || attr.vtl != 0
-      || attr.is_const != 0
-    {
-      return Err("pointwise projection requires FP16 [K,16] and [1,1,K,N]".into());
-    }
-    let rows = matrix[3];
-    let x = self.reshape(input, [1, 1, data[0], 16])?;
-    let output = self.tensor(TensorSpec::new(Float16, [1, 1, rows, 16]))?;
-    let mut node = self.ports(VSI_NN_OP_CONV2D, &[x, weights], &[output], Some((3, 1)))?;
-    // The anonymous struct also holds pool.local, initialized and owned by AddNode.
-    let params = unsafe { &mut node.params().__bindgen_anon_1.conv2d };
-    params.ksize = [1, 1];
-    params.stride = [1, 1];
-    params.pad = [0; 4];
-    params.pad_type = VSI_NN_PAD_VALID;
-    params.weights = rows.try_into()?;
-    params.group = 1;
-    params.dilation = [1, 1];
-    params.multiplier = 0;
-    node.projection_rounding();
-    self.reshape(output, [rows, 16])
-  }
-
   pub fn project(
     &self,
     input: Tensor,

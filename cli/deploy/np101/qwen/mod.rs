@@ -31,7 +31,7 @@ pub enum QwenAction {
   Reference(reference::alignment::Reference),
   /// Export single-step or block ONNX layers and optionally compile an audited NBG group.
   ExportGraphs(compiler::ExportGraphs),
-  /// Import source-bound M16 prefill graphs after checking VPMN descriptors.
+  /// Import source-bound M16 or mixed M32 prefill graphs after checking VPMN descriptors.
   ImportPrefill(package::ImportPrefill),
   /// Assemble audited M1, FFN and optional prefill groups for a request.
   Package(package::Assemble),

@@ -3,71 +3,95 @@ use super::*;
 use crate::np101::{board, wire};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-const MODEL: &str = "22222222222222222222222222222222";
-const PACK: &str = "11111111111111111111111111111111";
-const PROGRAM: &str = "bin/specferry_qwen_generate";
-
-fn fixture(dir: &Path, model: &str, id: u8) -> Result<Value> {
-  fs::create_dir(dir)?;
-  for folder in ["weights", "bin", "request", "model", "runtime"] {
-    fs::create_dir(dir.join(folder))?;
-  }
-  let mut elf = [0u8; 20];
-  elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-  elf[16..].copy_from_slice(&[3, 0, 243, 0]);
-  for path in [PROGRAM, SUPERVISOR] {
-    fs::write(dir.join(path), elf)?;
-    fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o755))?;
-  }
-  fs::write(dir.join(WEIGHTS), [0u8; 2])?;
-  let index = format!("specferry-np101-weights 2 {PACK}\na F16 1 0 2\n");
-  fs::write(dir.join(INDEX), &index)?;
-  save(
-    &dir.join(WEIGHT_MANIFEST),
-    &json!({"format":"specferry-np101-weights-v2",
-    "pack_id":PACK,"status":"complete",
-    "files":{"weights.index":{"bytes":index.len()},"weights.bin":{"bytes":2}}}),
-  )?;
-  fs::write(dir.join("model/model-id.txt"), format!("{model}\n"))?;
-  fs::write(dir.join("model/layer.nb"), [2, 3, 4])?;
-  let layers = "delta delta delta attention\n".repeat(6);
-  let config = "1024 3584 8 2 256 128 64 10000000 1e-6 16 128 128 4";
-  fs::write(
-    dir.join("request/components.txt"),
-    format!("specferry-qwen-components 1\n{config}\n{layers}"),
-  )?;
-  fs::write(dir.join("request/policy.txt"), "248320 128 0 248044 16 1")?;
-  fs::write(dir.join("request/tokens.txt"), "1 7 9")?;
-  let options = json!({"schema_version":2,"pack_id":PACK});
-  save(&dir.join(REQUEST), &options)?;
-  let mut names = BTreeSet::new();
-  inventory(dir, dir, &mut names)?;
-  let mut files = json!({});
-  let mut total = 0;
-  for name in names {
-    let size = dir.join(&name).metadata()?.len();
-    files[&name] = json!({"bytes":size,"executable":name.starts_with("bin/")});
-    total += size;
-  }
-  let sdk = identity::LIBRARIES
-    .into_iter()
-    .map(|n| (n, 1))
-    .collect::<BTreeMap<_, _>>();
-  let doc = json!({
-    "schema_version":2,"target":identity::SOC_PROFILE,"pack_id":PACK,
-    "model_id":model,"bundle_id":format!("{id:032x}"),"model_family":"qwen3_5",
-    "supervisor_implementation":"rust-process-v2","files":files,"payload_bytes":total,
-    "request_options":options,"linux_memory_reserve_mib":64,
-    "driver_parameters":{"contiguousBase":0x68000000,"contiguousSize":0x88000000u64,"stuckDump":1},
-    "sdk":{"profile":identity::SOC_PROFILE,"libraries":sdk},
-  });
-  save(&dir.join(MANIFEST), &doc)?;
-  Ok(doc)
-}
+#[path = "np101_fixture.rs"]
+mod np101_fixture;
+use np101_fixture::{fixture, MODEL, PACK};
 
 fn publish(root: &Path) -> Result<()> {
   let p = Package::local(root)?;
   save(&root.join(RECEIPT), &p.receipt)
+}
+
+#[test]
+fn only_the_selected_qwen_publication_and_its_executables_are_admitted() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let root = tmp.path().join("bundle");
+  let doc = fixture(&root, MODEL, 1)?;
+  let package = Package::local(&root)?;
+  assert_eq!(
+    package.command(tmp.path())?[0],
+    root.join("bin/specferry_qwen_generate")
+  );
+  for family in ["opt", "unknown", ""] {
+    let mut bad = doc.clone();
+    bad["model_family"] = json!(family);
+    assert!(Manifest::parse(&bad).is_err(), "{family}");
+  }
+  let mut missing = doc.clone();
+  missing.as_object_mut().unwrap().remove("model_family");
+  assert!(Manifest::parse(&missing).is_err());
+  for (path, executable) in [
+    ("bin/specferry_opt_graph_generate", true),
+    ("bin/unexpected", false),
+    ("runtime/program", true),
+    ("request/model.json", false),
+  ] {
+    let mut bad = doc.clone();
+    bad["files"][path] = json!({"bytes":20,"executable":executable});
+    bad["payload_bytes"] = json!(package.manifest.payload_bytes + 20);
+    assert!(Manifest::parse(&bad).is_err(), "{path}");
+  }
+  for path in [
+    "request/request.json",
+    "request/expected.keys.bin",
+    "model/model-id.txt",
+  ] {
+    let mut bad = doc.clone();
+    bad["files"].as_object_mut().unwrap().remove(path);
+    bad["payload_bytes"] =
+      json!(package.manifest.payload_bytes - package.manifest.files[path].bytes);
+    assert!(Manifest::parse(&bad).is_err(), "{path}");
+  }
+  for path in [WEIGHT_MANIFEST, "request/request.json"] {
+    let file = root.join(path);
+    let original = read(&file)?;
+    for key in ["repo_id", "revision", "pack_id"] {
+      let mut bad = original.clone();
+      bad[key] = json!("x".repeat(original[key].as_str().unwrap().len()));
+      save(&file, &bad)?;
+      assert_eq!(file.metadata()?.len(), package.manifest.files[path].bytes);
+      assert!(Package::local(&root).is_err(), "{path} {key}");
+    }
+    save(&file, &original)?;
+  }
+  Package::local(&root)?;
+  Ok(())
+}
+
+#[test]
+fn rechecking_a_deployment_rejects_same_size_changes_to_execution_inputs() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let root = tmp.path().join("bundle");
+  fixture(&root, MODEL, 1)?;
+  let check = || Package::open(&root, true, true);
+  check()?;
+  for (name, changed) in [
+    ("tokens.txt", "1 7 8"),
+    ("policy.txt", "248320 128 1 248044 16 1"),
+    ("policy.txt", "248320 128 0 248045 16 1"),
+    ("policy.txt", "248320 128 0 248044 15 1"),
+    ("policy.txt", "248320 128 0 248044 16 2"),
+  ] {
+    let path = root.join("request").join(name);
+    let original = fs::read(&path)?;
+    assert_eq!(original.len(), changed.len());
+    fs::write(&path, changed)?;
+    assert!(check().is_err(), "{changed}");
+    // A failed deployment must not prevent the host from collecting its evidence.
+    Package::local(&root)?;
+    fs::write(&path, original)?;
+  }
+  Ok(())
 }
 
 #[test]
@@ -76,8 +100,7 @@ fn missing_executables_wrong_abi_unsafe_paths_and_undeclared_files_are_rejected(
   let root = tmp.path().join("a");
   let doc = fixture(&root, MODEL, 1)?;
   let p = Package::local(&root)?;
-  assert_eq!(p.command(tmp.path())?[0], root.join(PROGRAM));
-  assert_eq!(p.constant_limit, 1 << 30);
+  assert_eq!(p.request.options.constant_limit(), 1 << 30);
   for invalid in [
     "../escapes",
     "/absolute",

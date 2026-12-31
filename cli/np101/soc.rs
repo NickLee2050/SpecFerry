@@ -3,7 +3,7 @@ use super::{
   host::{isolated, namespace, Gate},
   transport::{self, Remote},
 };
-use crate::deploy::np101::{publication_id, validate};
+use crate::deploy::np101::{publication_id, qwen, validate};
 use clap::Args;
 use serde_json::{json, Value};
 use specferry_inference::Result;
@@ -31,6 +31,15 @@ struct Target {
 }
 
 impl Target {
+  // Collection must still retrieve the board evidence for a failed numerical check.
+  fn checked_package(&self) -> Result<Package> {
+    let package = Package::local(&self.bundle)?;
+    let dir = package.root.join("request");
+    qwen::validate_metadata(&package.request_metadata, &package.request, "soc")?;
+    qwen::validate_reference(&dir, &package.request)?;
+    Ok(package)
+  }
+
   fn destination(&self) -> Result<PathBuf> {
     policy::check_host(&self.host)?;
     let destination = match &self.remote {
@@ -63,7 +72,7 @@ pub struct Deploy {
 impl Deploy {
   pub fn run(&self, root: &Path) -> Result<Value> {
     let dest = self.target.destination()?;
-    let bundle = Package::local(&self.target.bundle)?;
+    let bundle = self.target.checked_package()?;
     let sources = self
       .reuse_from
       .iter()
@@ -212,7 +221,7 @@ fn submit_and_watch(
 
 impl Run {
   pub fn run(&self, root: &Path) -> Result<Value> {
-    let package = Package::local(&self.target.bundle)?;
+    let package = self.target.checked_package()?;
     let diagnostic = self
       .diagnostic_baseline
       .as_deref()
@@ -330,14 +339,11 @@ fn collect(gate: &Gate, out: &Path, package: &Package, session: &Session) -> Res
     && board["output"] == json!(session.remote_output)
     && board["pack_id"] == m.pack_id
     && board["model_id"] == m.model_id
+    && board["model_family"] == m.model_family
     && board["sdk"] == json!(m.sdk);
   let numerical = if matching && policy::clean(&board) {
-    validate::evaluate(
-      &m.model_family,
-      &package.root.join("request"),
-      &folder.join("native"),
-    )
-    .unwrap_or_else(|error| json!({"passed":false,"error":error.to_string()}))
+    validate::evaluate(&package.root.join("request"), &folder.join("native"), "soc")
+      .unwrap_or_else(|error| json!({"passed":false,"error":error.to_string()}))
   } else {
     json!({"passed":false})
   };
@@ -398,8 +404,119 @@ fn collect(gate: &Gate, out: &Path, package: &Package, session: &Session) -> Res
 }
 
 #[cfg(test)]
+use specferry_supervise::np101::{identity, package::PROGRAM};
+#[cfg(test)]
+#[path = "../../tests/unit/tools/np101_fixture.rs"]
+mod np101_fixture;
+
+#[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn deployment_and_launch_reject_same_size_input_changes_before_the_gate() -> Result<()> {
+    use crate::deploy::np101::generation_defaults;
+    use np101_fixture::{fixture, refresh, MODEL, PACK};
+
+    let scratch = tempfile::tempdir()?;
+    let target = Target {
+      bundle: scratch.path().join("bundle"),
+      host: "np101".into(),
+      remote: None,
+    };
+    let doc = fixture(&target.bundle, MODEL, 1)?;
+    let dir = target.bundle.join("request");
+    let request = dir.join("request.json");
+    let reference = dir.join("reference.json");
+    let mut metadata = read(&request)?;
+    let source = json!({"engine":"specferry-qwen-cpu","version":1,"precision":"deployment-fp16",
+      "policy":"sequential","transformers_reference":"5.16.1"});
+    let mut effective = generation_defaults();
+    merge(&mut effective, metadata["selection"]["effective"].take())?;
+    merge(
+      &mut metadata,
+      json!({
+        "reference":source,
+        "selection":{"mode":"greedy","origin":"generation_config",
+          "defaults_from":"transformers-5.16.1",
+          "effective":effective,"overrides":{"max_new_tokens":16},
+          "empty_prompt":"empty token sequences are rejected, BOS sentinel is unused"}
+      }),
+    )?;
+    save(&request, &metadata)?;
+    let kv = json!({"shape":[1,2,3,256],"dtype":"<f2"});
+    save(
+      &reference,
+      &json!({"schema_version":2,"pack_id":PACK,"tokens":[248044],
+      "prompt_tokens":[1,7,9],"prompt_length":3,"consumed":3,"stop_reason":"eos",
+      "reference":source,"snapshots":{"keys":kv,"values":kv,
+        "hidden":{"shape":[1,1,1024],"dtype":"<f2"},
+        "recurrent":{"shape":[1,16,128,128],"dtype":"<f4"}}}),
+    )?;
+    for (name, bytes) in [
+      ("hidden", 2048),
+      ("recurrent", 1 << 20),
+      ("keys", 3072),
+      ("values", 3072),
+    ] {
+      fs::File::create(dir.join(format!("expected.{name}.bin")))?.set_len(bytes)?;
+    }
+    refresh(&target.bundle, doc)?;
+    target.checked_package()?;
+    let deploy = Deploy {
+      target: target.clone(),
+      verify_only: false,
+      reuse_from: vec![],
+    };
+    let run = Run {
+      target: target.clone(),
+      output: scratch.path().join("out"),
+      timeout: 300,
+      prepare_timeout: 240,
+      diagnostic_baseline: None,
+    };
+    // A regular file as workspace also prevents any accidental gate acquisition.
+    let blocked = target.bundle.join("bundle.json");
+    for (file, key) in [(&request, "tokens"), (&reference, "prompt_tokens")] {
+      let original = read(file)?;
+      let mut wrong = original.clone();
+      wrong[key] = json!([1, 7, 8]);
+      save(file, &wrong)?;
+      Package::local(&target.bundle)?;
+      let expected = target
+        .checked_package()
+        .err()
+        .ok_or("input change accepted")?
+        .to_string();
+      assert_eq!(deploy.run(&blocked).unwrap_err().to_string(), expected);
+      assert_eq!(run.run(&blocked).unwrap_err().to_string(), expected);
+      save(file, &original)?;
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn soc_preparation_and_execution_deadlines_are_fixed_before_launch() -> Result<()> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Command {
+      #[command(flatten)]
+      run: Run,
+    }
+    let parse = |extra: &[&str]| {
+      Command::try_parse_from(
+        ["run", "bundle", "--output", "out"]
+          .into_iter()
+          .chain(extra.iter().copied()),
+      )
+    };
+    let defaults = parse(&[])?.run;
+    assert_eq!((defaults.prepare_timeout, defaults.timeout), (240, 300));
+    assert_eq!(parse(&["--timeout", "600"])?.run.timeout, 600);
+    assert!(parse(&["--timeout", "601"]).is_err());
+    assert!(parse(&["--prepare-timeout", "241"]).is_err());
+    Ok(())
+  }
 
   fn session() -> Session {
     Session {

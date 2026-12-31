@@ -1,6 +1,5 @@
-//! Bounded EP operator checks. Model checks require their own reference fixtures.
+//! Bounded EP operator checks.
 use super::ep;
-use crate::deploy::np101::opt;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use specferry_inference::{fp16, Result};
@@ -55,26 +54,11 @@ enum Case {
   Kv,
   CacheAppend,
   Memory,
-  /// Run an independently prepared OPT decoder, teacher, IO or selection check.
-  Opt {
-    #[arg(long)]
-    fixture: PathBuf,
-    /// Required for real checkpoints. Selection has synthetic weights.
-    #[arg(long)]
-    deployment: Option<PathBuf>,
-  },
   CompiledGraph {
     #[arg(long)]
     fixture: PathBuf,
     #[arg(long)]
     repeat: bool,
-  },
-  /// Check OPT C64 with direct SDK port bindings and a separate full-cache commit graph.
-  CompiledModel {
-    #[arg(long)]
-    deployment: PathBuf,
-    #[arg(long)]
-    request: PathBuf,
   },
 }
 
@@ -97,29 +81,12 @@ impl Check {
       }
       Case::Kv => "kv_cache",
       Case::Memory => "memory",
-      Case::Opt {
-        fixture,
-        deployment,
-      } => {
-        let (name, arguments) = opt::component_arguments(fixture, deployment.as_deref(), &device)?;
-        args = arguments;
-        name
-      }
       Case::CompiledGraph { fixture, repeat } => {
         args.insert(0, fixture.canonicalize()?.into_os_string());
         if *repeat {
           args.push("12".into());
         }
         "compiled_graph"
-      }
-      Case::CompiledModel {
-        deployment,
-        request,
-      } => {
-        opt::model_check::validate(deployment, request)?;
-        args.insert(0, request.canonicalize()?.into_os_string());
-        args.insert(0, deployment.canonicalize()?.into_os_string());
-        "compiled_model"
       }
       Case::Sampling {
         dtype,
@@ -163,8 +130,6 @@ impl Check {
           classes,
           samples,
         } => samples_report(&device, dtype, *classes, *samples, evidence),
-        Case::Opt { fixture, .. } => opt::evaluate_component(fixture, &device),
-        Case::CompiledModel { request, .. } => opt::model_check::evaluate(request, &device),
         Case::CompiledGraph { .. } => {
           let run = optional(&device.join("execution.json"))?;
           Ok(

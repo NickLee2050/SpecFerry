@@ -1,7 +1,7 @@
 use super::{compiled::Block, Config};
 use crate::api::*;
 use specferry_inference::fp16;
-use specferry_inference::qwen_plan::{
+use specferry_inference::text::np101::{
   KvWrite, Layout, Options, Projections, ATTENTION_ROWS as ROWS,
 };
 use DataType::{Float16 as F16, Float32 as F32, Int32 as I32};

@@ -74,7 +74,7 @@ fn inputs(
   ids: &[usize],
   expected: &Expected,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-  let (h, width, count) = (c.width, c.ple(), c.family.dimensions().0);
+  let (h, width, count) = (c.width, c.ple(), c.family.dimensions().layers);
   let mut x = Vec::new();
   for &token in ids {
     x.extend(ck.row("embed_tokens.weight", token, h)?);
@@ -179,7 +179,7 @@ impl Replay<'_> {
       let mut gate = self.linear(&x, "per_layer_input_gate")?;
       for (row, table) in gate
         .chunks_exact_mut(width)
-        .zip(ple.chunks_exact(width * self.c.family.dimensions().0))
+        .zip(ple.chunks_exact(width * self.c.family.dimensions().layers))
       {
         for (v, &scale) in row.iter_mut().zip(&table[self.index * width..]) {
           *v = gelu(*v) * scale;
@@ -410,7 +410,7 @@ impl Job {
   }
   pub fn run(&self, worker: &mut Worker) -> Result<Value> {
     let c = Architecture::read(&self.checkpoint)?;
-    let owners = (0..c.family.dimensions().0)
+    let owners = (0..c.family.dimensions().layers)
       .map(|i| Ok(c.family.layer(i)?.owner))
       .collect::<Result<Vec<_>>>()?;
     let ids: Vec<usize> = serde_json::from_value(reference::run(json!({"action":"dense",

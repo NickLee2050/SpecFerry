@@ -5,7 +5,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{read_json, write_json, Dtype, Port},
-  qwen_plan::{weight_specs, Components, Mixer, DELTA_LAYERS, LAYERS, VOCABULARY},
+  text::np101::{
+    weight_specs, Components, Mixer, DELTA_LAYERS, LAYERS, MODEL_ID, REVISION, VOCABULARY,
+  },
   Result,
 };
 use std::{
@@ -14,8 +16,6 @@ use std::{
   path::{Path, PathBuf},
 };
 
-pub(super) const MODEL_ID: &str = "Qwen/Qwen3.5-0.8B";
-pub(super) const REVISION: &str = "2fc06364715b967f1860aea9cf38778875588b17";
 const BLOCK_ROWS: u32 = 4096;
 
 #[derive(Debug, Args)]
@@ -207,8 +207,7 @@ fn verify_metadata(m: &Value) -> Result<()> {
 }
 
 pub fn verify(deployment: &Path) -> Result<Value> {
-  weights::verify(deployment)?;
-  let m = read_json(&deployment.join("deployment-manifest.json"))?;
+  let m = weights::verified_manifest(deployment)?;
   verify_metadata(&m)?;
   Ok(m)
 }

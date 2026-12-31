@@ -9,13 +9,13 @@ use crate::deploy::{
   onnx, publish,
 };
 use clap::{Args, ValueEnum};
-use onnx_protobuf::ModelProto;
+use onnx_protobuf::{attribute_proto::AttributeType, Message, ModelProto};
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{write_json, Sdk, SCHEMA},
-  qwen_plan::{
+  text::np101::{
     sources, validate_entry, validate_manifest, Components, Metadata, Mixer, Options, Package,
     LAYERS,
   },
@@ -123,10 +123,13 @@ impl ExportGraphs {
         Options::default()
       }
     } else {
-      let delta = if self.part == Part::Mixer { rows } else { 1 };
-      let ffn = if self.part == Part::Mixer { 8 } else { rows };
+      let delta = if self.part == Part::Mixer || rows == 32 {
+        rows
+      } else {
+        1
+      };
       Options::preparation(&json!({"state_commit":"ffn","kv_write_mode":"mapped",
-        "decoder_layout":"fused-attention-norm","ffn_batch_tokens":ffn,
+        "decoder_layout":"fused-attention-norm","ffn_batch_tokens":rows,
         "delta_batch_tokens":delta}))?
     };
     options.validate(&self.target, Some(self.capacity))?;
@@ -136,7 +139,11 @@ impl ExportGraphs {
   fn metadata(&self, c: &Components, layer: usize) -> Result<(&'static str, Metadata)> {
     let mixer = c.mixer(layer)?;
     let attention = mixer == Mixer::Attention;
-    let rows = self.batch_tokens;
+    let rows = if self.batch_tokens == 32 && attention {
+      16
+    } else {
+      self.batch_tokens
+    };
     let role = if self.part == Part::FeedForward {
       "ffn"
     } else if attention {
@@ -200,7 +207,8 @@ impl ExportGraphs {
     if g.sources != required {
       return Err(format!("Incomplete ONNX source set at layer {layer}").into());
     }
-    let model = g.finish(&format!("Qwen {rows}-token {role}"))?;
+    let mut model = g.finish(&format!("Qwen {rows}-token {role}"))?;
+    preserve_zero_attributes(&mut model);
     let path = dir.join("model.onnx");
     onnx::save(&model, &path)?;
     let bytes = compiled::length(&path)?;
@@ -211,12 +219,18 @@ impl ExportGraphs {
     let Some(root) = &self.rootfs else {
       return Ok(None);
     };
-    compiled::compile_model(root, &dir, "float32")?;
+    compiled::compile_model(root, &dir)?;
     audit_precision(&dir)?;
     let binary = dir.join(compiled::BINARY);
     let bytes = compiled::length(&binary)?;
     let constant_bytes = bytes.max(compiled::length(&dir.join("model.data"))?);
-    let (inputs, outputs) = ports(&dir, &model, role, rows)?;
+    let (wrapper, aliases) = wrapper_names(&model, role, rows);
+    let (inputs, mut outputs) = compiled::compiled_ports(&dir, &wrapper)?;
+    for port in &mut outputs.ports {
+      if let Some(name) = aliases.get(&port.name) {
+        port.name.clone_from(name);
+      }
+    }
     let block = Block {
       role: role.to_owned(),
       layer: Some(layer),
@@ -225,10 +239,10 @@ impl ExportGraphs {
       constant_bytes,
       graph_version: compiled::version(&dir)?,
       sources: required,
-      inputs,
-      outputs,
-      input_order: compiled::public_port_order(&dir, "input")?,
-      output_order: compiled::public_port_order(&dir, "output")?,
+      inputs: inputs.ports,
+      outputs: outputs.ports,
+      input_order: inputs.order,
+      output_order: outputs.order,
       metadata: meta,
     };
     validate_entry(&block, layer, role, rows, &src.sizes, self.target == "soc")?;
@@ -327,7 +341,22 @@ impl ExportGraphs {
   }
 }
 
-type Ports = Vec<specferry_inference::artifacts::Port>;
+// Pegasus checks attribute presence. onnx-protobuf 0.2.3 omits zero scalars,
+// so emit the missing AttributeProto.f (2) and .i (3) fields explicitly.
+fn preserve_zero_attributes(model: &mut ModelProto) {
+  for node in &mut model.graph.mut_or_insert_default().node {
+    for attr in &mut node.attribute {
+      match attr.type_.enum_value() {
+        Ok(AttributeType::FLOAT) if attr.f == 0.0 => {
+          let bits = attr.f.to_bits();
+          attr.mut_unknown_fields().add_fixed32(2, bits);
+        }
+        Ok(AttributeType::INT) if attr.i == 0 => attr.mut_unknown_fields().add_varint(3, 0),
+        _ => {}
+      }
+    }
+  }
+}
 
 fn wrapper_names(
   model: &ModelProto,
@@ -357,17 +386,6 @@ fn wrapper_names(
     }
   }
   (wrapper, aliases)
-}
-
-fn ports(dir: &Path, model: &ModelProto, role: &str, rows: usize) -> Result<(Ports, Ports)> {
-  let (wrapper, aliases) = wrapper_names(model, role, rows);
-  let (inputs, mut outputs) = compiled::compiled_ports(dir, &wrapper, false)?;
-  for p in &mut outputs {
-    if let Some(name) = aliases.get(&p.name) {
-      p.name = name.clone();
-    }
-  }
-  Ok((inputs, outputs))
 }
 
 fn audit_precision(dir: &Path) -> Result<()> {
@@ -411,6 +429,7 @@ mod tests {
       (1, "present_recurrent"),
       (8, "step07.present_recurrent"),
       (16, "step15.present_recurrent"),
+      (32, "step31.present_recurrent"),
     ] {
       let (public, _) = wrapper_names(&model, "delta", rows);
       assert_eq!(public.graph.output[0].name, name);

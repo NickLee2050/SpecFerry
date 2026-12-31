@@ -8,7 +8,7 @@ mod model;
 
 use crate::api::*;
 pub use execution::{execute, Session};
-use specferry_inference::qwen_plan::Components;
+use specferry_inference::text::np101::Components;
 use std::ops::Deref;
 
 struct Config {

@@ -1,14 +1,14 @@
 //! Apply the same independent numerical and resource checks on EP and SoC.
-use super::{opt, qwen};
+use super::qwen;
 use crate::validate::{Comparator, Kernel};
 use serde_json::{json, Value};
 use specferry_inference::{
-  artifacts::read_json, metrics::valid_intervals, qwen_plan::Request, Result,
+  artifacts::read_json, metrics::valid_intervals, text::np101::Request, Result,
 };
 use specferry_supervise::np101::policy::native_complete;
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub(super) fn valid_timing(row: &Value, n: usize) -> Result<bool> {
+fn valid_timing(row: &Value, n: usize) -> Result<bool> {
   let intervals: Vec<f64> = serde_json::from_value(row["token_seconds"].clone())?;
   let number = |field: &str| row[field].as_f64().unwrap_or(-1.);
   let first = number("first_token_seconds");
@@ -19,20 +19,10 @@ pub(super) fn valid_timing(row: &Value, n: usize) -> Result<bool> {
       && row["decode_intervals"] == intervals.len()
       && number("state_preparation_seconds") >= 0.
       && (0.0..=first).contains(&number("prefill_seconds"))
-      && if n == 0 {
-        first == 0. && wall == 0. && intervals.is_empty()
-      } else {
-        first > 0. && valid_intervals(n, first, wall, &intervals)
-      },
+      && n > 0
+      && first > 0.
+      && valid_intervals(n, first, wall, &intervals),
   )
-}
-
-pub fn evaluate(family: &str, request: &Path, actual: &Path) -> Result<Value> {
-  match family {
-    "opt" => opt::evaluate(request, actual),
-    "qwen3_5" => evaluate_qwen(request, actual, "soc"),
-    _ => Err("Unknown NP101 model family".into()),
-  }
 }
 
 // Reset invalidates the prefix. A previously written but now masked suffix may
@@ -62,9 +52,9 @@ fn visible_only(
   })
 }
 
-pub(crate) fn evaluate_qwen(dir: &Path, actual: &Path, target: &str) -> Result<Value> {
+pub(crate) fn evaluate(dir: &Path, actual: &Path, target: &str) -> Result<Value> {
   let request = Request::read(dir, target)?;
-  qwen::validate_metadata(dir, &request, target)?;
+  qwen::validate_metadata(&read_json(&dir.join("request.json"))?, &request, target)?;
   qwen::validate_reference(dir, &request)?;
   let reference = read_json(&dir.join("reference.json"))?;
   let native = read_json(&actual.join("run.json"))?;
@@ -86,8 +76,7 @@ pub(crate) fn evaluate_qwen(dir: &Path, actual: &Path, target: &str) -> Result<V
   );
   checks.insert(
     "release".to_owned(),
-    native["schema_version"] == 2
-      && native_complete(&native, &native, request.options.constant_limit())
+    native_complete(&native, request.options.constant_limit())
       && native["completed_requests"] == request.repeats
       && native["pack_id"] == request.pack_id,
   );

@@ -115,7 +115,7 @@ impl Export<'_> {
       if width == 0 {
         return Err("Only Gemma4-E4B has a PLE table".into());
       }
-      let shape = [width * c.family.dimensions().0, c.width];
+      let shape = [width * c.family.dimensions().layers, c.width];
       for (name, dims) in [
         ("per_layer_model_projection.weight", shape.as_slice()),
         ("per_layer_projection_norm.weight", &[width]),

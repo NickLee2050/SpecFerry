@@ -9,8 +9,14 @@ mod tests;
 
 pub(super) use export::run as export_layers;
 pub(super) use replay::Job as Replay;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
+use specferry_inference::text::{
+  rk1828::{
+    e4b_layout, supported_capacity, Precision, LONG_CAPACITIES, M1_HEADS, UNIFIED_SPLIT_HEADS,
+  },
+  Family, Layer, E4B_PLE_WIDTH, E4B_PRODUCERS, E4B_SHARED_LAYERS, GEMMA4_E4B, QWEN35_08B,
+};
 use specferry_inference::Result;
 use std::collections::BTreeMap;
 
@@ -23,16 +29,6 @@ pub(super) fn portfolio(root: &std::path::Path, check_shapes: bool) -> Result<Va
     json!({"model_type":c.config["model_type"],"vocabulary":c.vocabulary,
     "positions":c.config["max_position_embeddings"],"eos_token_id":c.config["eos_token_id"]}),
   )
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Family {
-  Qwen,
-  QwenSmall,
-  E4b,
-  Unified,
-  Moe,
 }
 
 #[derive(Deserialize)]
@@ -67,168 +63,105 @@ struct Graph {
   packed_producers: bool,
 }
 
-#[derive(Serialize)]
-struct Layer {
-  kind: &'static str,
-  owner: usize,
-  heads: usize,
-  width: usize,
-}
-
-impl Family {
-  fn qwen(self) -> bool {
-    matches!(self, Self::Qwen | Self::QwenSmall)
-  }
-
-  fn identify(config: &Value) -> Result<Self> {
-    let (family, fields) = match config["model_type"].as_str() {
-      Some("qwen3_5_text") => (
-        if config["hidden_size"] == 1024 {
-          Self::QwenSmall
-        } else {
-          Self::Qwen
-        },
-        json!({"linear_num_key_heads":16,
-        "linear_num_value_heads":if config["hidden_size"] == 1024 {16} else {32},
+fn identify(config: &Value) -> Result<Family> {
+  let (family, fields) = match config["model_type"].as_str() {
+    Some("qwen3_5_text") => (
+      if config["hidden_size"] == QWEN35_08B.hidden {
+        Family::QwenSmall
+      } else {
+        Family::Qwen
+      },
+      json!({"linear_num_key_heads":16,
+        "linear_num_value_heads":if config["hidden_size"] == QWEN35_08B.hidden {16} else {32},
         "linear_key_head_dim":128,"linear_value_head_dim":128,
         "linear_conv_kernel_dim":4,"rms_norm_eps":1e-6}),
-      ),
-      Some("gemma4_unified_text") => (
-        Self::Unified,
-        json!({"hidden_size_per_layer_input":0,
+    ),
+    Some("gemma4_unified_text") => (
+      Family::Unified,
+      json!({"hidden_size_per_layer_input":0,
         "num_kv_shared_layers":0,"enable_moe_block":false,"attention_k_eq_v":true,
         "intermediate_size":15360,"num_attention_heads":16}),
-      ),
-      Some("gemma4_text") if config["enable_moe_block"] == true => (
-        Self::Moe,
-        json!({"hidden_size_per_layer_input":0,"num_kv_shared_layers":0,
+    ),
+    Some("gemma4_text") if config["enable_moe_block"] == true => (
+      Family::Moe,
+      json!({"hidden_size_per_layer_input":0,"num_kv_shared_layers":0,
           "top_k_experts":8,"moe_intermediate_size":704,"hidden_activation":"gelu_pytorch_tanh",
           "num_experts":64}),
-      ),
-      Some("gemma4_text") => (
-        Self::E4b,
-        json!({"hidden_size_per_layer_input":256,
-        "num_kv_shared_layers":18,"enable_moe_block":false}),
-      ),
-      _ => return Err("Unsupported RK1828 dense text checkpoint".into()),
-    };
-    let (layers, hidden) = family.dimensions();
-    if config["hidden_size"] != hidden
-      || config["num_hidden_layers"] != layers
-      || config["layer_types"].as_array().map(Vec::len) != Some(layers)
-    {
-      return Err("Unexpected RK1828 decoder dimensions".into());
-    }
-    for (name, expected) in fields.as_object().unwrap() {
-      if &config[name] != expected {
-        return Err(format!("Unexpected dense text checkpoint field {name}").into());
-      }
-    }
-    Ok(family)
+    ),
+    Some("gemma4_text") => (
+      Family::E4b,
+      json!({"hidden_size_per_layer_input":E4B_PLE_WIDTH,
+        "num_kv_shared_layers":E4B_SHARED_LAYERS,"enable_moe_block":false}),
+    ),
+    _ => return Err("Unsupported RK1828 dense text checkpoint".into()),
+  };
+  let dims = family.dimensions();
+  if config["hidden_size"] != dims.hidden
+    || config["num_hidden_layers"] != dims.layers
+    || config["layer_types"].as_array().map(Vec::len) != Some(dims.layers)
+  {
+    return Err("Unexpected RK1828 decoder dimensions".into());
   }
-
-  fn dimensions(self) -> (usize, usize) {
-    match self {
-      Self::Qwen => (32, 4096),
-      Self::QwenSmall => (24, 1024),
-      Self::E4b => (42, 2560),
-      Self::Unified => (48, 3840),
-      Self::Moe => (30, 2816),
+  for (name, expected) in fields.as_object().unwrap() {
+    if &config[name] != expected {
+      return Err(format!("Unexpected dense text checkpoint field {name}").into());
     }
   }
+  Ok(family)
+}
 
-  fn layer(self, index: usize) -> Result<Layer> {
-    if index >= self.dimensions().0 {
-      return Err("Layer index outside checkpoint".into());
+fn describe_checkpoint(config: &Value, family: Family) -> Result<Value> {
+  let dims = family.dimensions();
+  let (count, hidden) = (dims.layers, dims.hidden);
+  let mut layers = Vec::with_capacity(count);
+  let mut rotary = BTreeMap::new();
+  for index in 0..count {
+    let layer = family.layer(index)?;
+    if config["layer_types"][index] != layer.kind {
+      return Err(format!("Unexpected dense attention type at layer {index}").into());
     }
-    if self.qwen() && index % 4 != 3 {
-      return Ok(Layer {
-        kind: "linear_attention",
-        owner: index,
-        heads: 0,
-        width: 0,
-      });
+    if layer.heads != 0 {
+      rotary.entry(layer.kind).or_insert(index);
     }
-    let local = !self.qwen() && index % 6 != 5;
-    // E4B readers share the last producer of their own attention type.
-    let owner = if self == Self::E4b {
-      index.min(if local { 22 } else { 23 })
-    } else {
-      index
-    };
-    let (heads, width) = match (self, local) {
-      (Self::Qwen, _) => (4, 256),
-      (Self::QwenSmall, _) => (2, 256),
-      (Self::E4b, true) => (2, 256),
-      (_, true) => (8, 256),
-      (Self::Unified, false) => (1, 512),
-      (_, false) => (2, 512),
-    };
-    Ok(Layer {
-      kind: if local {
-        "sliding_attention"
-      } else {
-        "full_attention"
-      },
-      owner,
-      heads,
-      width,
-    })
+    layers.push(layer);
   }
-
-  fn checkpoint(config: &Value) -> Result<Value> {
-    let family = Self::identify(config)?;
-    let (count, hidden) = family.dimensions();
-    let mut layers = Vec::with_capacity(count);
-    let mut rotary = BTreeMap::new();
-    for index in 0..count {
-      let layer = family.layer(index)?;
-      if config["layer_types"][index] != layer.kind {
-        return Err(format!("Unexpected dense attention type at layer {index}").into());
-      }
-      if layer.heads != 0 {
-        rotary.entry(layer.kind).or_insert(index);
-      }
-      layers.push(layer);
+  let mut tables = json!({"embed_tokens":hidden});
+  if family == Family::E4b {
+    tables["embed_tokens_per_layer"] = json!(count * E4B_PLE_WIDTH);
+  }
+  let vocabulary = config["vocab_size"]
+    .as_u64()
+    .filter(|&n| n > 0)
+    .ok_or("Missing dense vocabulary size")?;
+  let mut slices = BTreeMap::new();
+  // Checkpoint inspection reports every divisible split, independently of the runner.
+  for count in [M1_HEADS as u64, UNIFIED_SPLIT_HEADS as u64] {
+    if vocabulary % count == 0 {
+      let width = vocabulary / count;
+      let ranges: Vec<_> = (0..count).map(|i| [i * width, (i + 1) * width]).collect();
+      slices.insert(count.to_string(), ranges);
     }
-    let mut tables = json!({"embed_tokens":hidden});
-    if family == Self::E4b {
-      tables["embed_tokens_per_layer"] = json!(count * 256);
-    }
-    let vocabulary = config["vocab_size"]
-      .as_u64()
-      .filter(|&n| n > 0)
-      .ok_or("Missing dense vocabulary size")?;
-    let mut slices = BTreeMap::new();
-    for count in [4u64, 8] {
-      if vocabulary % count == 0 {
-        let width = vocabulary / count;
-        let ranges: Vec<_> = (0..count).map(|i| [i * width, (i + 1) * width]).collect();
-        slices.insert(count.to_string(), ranges);
-      }
-    }
-    let head = if family.qwen() && config["tie_word_embeddings"] != true {
-      "lm_head.weight"
-    } else {
-      "embed_tokens.weight"
-    };
-    Ok(
-      json!({"family":family,"gemma":!family.qwen(),"layers":layers,"tables":tables,"rotary":rotary,
+  }
+  let head = if family.qwen() && config["tie_word_embeddings"] != true {
+    "lm_head.weight"
+  } else {
+    "embed_tokens.weight"
+  };
+  Ok(
+    json!({"family":family,"gemma":!family.qwen(),"layers":layers,"tables":tables,"rotary":rotary,
       "slices":slices,"head":head}),
-    )
-  }
+  )
 }
 
 fn e4b_packing(capacity: usize, rows: usize, packed: bool, producers: bool) -> Result<Vec<bool>> {
-  let short = capacity == 128 && matches!(rows, 1 | 16 | 48 | 64) && !(rows == 1 && producers);
-  let long =
-    matches!(capacity, 512 | 1024 | 2048) && ((rows == 1 && packed) || (rows == 128 && producers));
-  if (packed && producers) || !(short || long) {
+  if !e4b_layout(capacity, rows, packed, producers) {
     return Err("Invalid E4B capacity, row count or packing policy".into());
   }
-  (0..Family::E4b.dimensions().0)
-    .map(|i| Ok(packed || (producers && Family::E4b.layer(i)?.owner == i)))
-    .collect()
+  Ok(
+    (0..GEMMA4_E4B.layers)
+      .map(|i| packed || (producers && i < E4B_PRODUCERS))
+      .collect(),
+  )
 }
 
 impl Graph {
@@ -244,7 +177,7 @@ impl Graph {
       packed,
       packed_producers,
     } = self;
-    let count = family.dimensions().0;
+    let count = family.dimensions().layers;
     let mut packing = vec![packed; count];
     let capacity = match (mode, capacity) {
       (_, Some(n)) => n,
@@ -252,14 +185,11 @@ impl Graph {
       (Mode::Rows, None) => 128,
       _ => return Err("Missing RK1828 graph capacity".into()),
     };
-    let high = matches!(capacity, 512 | 1024 | 2048);
-    let precision = precision.as_deref();
-    if !matches!(precision, None | Some("w4a16" | "w6a16" | "w8a16")) {
-      return Err("Invalid RK1828 weight precision".into());
-    }
+    let high = LONG_CAPACITIES.contains(&capacity);
+    let precision = precision.as_deref().map(Precision::parse).transpose()?;
     match mode {
       Mode::Step => {
-        if rows != 1 || !(high || capacity == 128) || packed || packed_producers {
+        if rows != 1 || !supported_capacity(capacity) || packed || packed_producers {
           return Err("Expected a fixed M1 decoder".into());
         }
       }
@@ -295,12 +225,12 @@ impl Graph {
           }
           packing = e4b_packing(capacity, rows, packed, packed_producers)?;
         }
-        if window != Some(if family == Family::Unified { 1024 } else { 512 }) {
+        if window != family.window() {
           return Err("Unexpected Gemma4 sliding attention window".into());
         }
       }
     }
-    let (_, hidden) = family.dimensions();
+    let hidden = family.dimensions().hidden;
     let mut plans = Vec::with_capacity(count);
     for (index, packed) in packing.into_iter().enumerate() {
       if mode == Mode::Probe && family == Family::Moe && !matches!(index, 0 | 5) {
@@ -352,13 +282,13 @@ impl Graph {
 
 pub(super) fn run(request: Value) -> Result<Value> {
   match serde_json::from_value(request)? {
-    Request::Checkpoint { config } => Family::checkpoint(&config),
+    Request::Checkpoint { config } => describe_checkpoint(&config, identify(&config)?),
     Request::Graph(graph) => graph.plan(),
   }
 }
 
 #[test]
-fn e4b_layout() -> Result<()> {
+fn e4b_layout_packs_only_requested_producers() -> Result<()> {
   assert!(e4b_packing(512, 1, true, false)?.into_iter().all(|v| v));
   for (i, packed) in e4b_packing(512, 128, false, true)?.into_iter().enumerate() {
     assert_eq!(packed, i < 24);

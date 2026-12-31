@@ -2,7 +2,7 @@
 use super::diagnostics::Event;
 use super::{block, Options, Result};
 use specferry_rk1828::runtime::generation::{
-  retained_positions, Generation, GenerationPolicy, Mode, Phase, StopReason,
+  Generation, GenerationPolicy, Mode, Phase, StopReason,
 };
 use specferry_rk1828::runtime::requests::RequestPlan;
 use std::path::Path;
@@ -91,23 +91,17 @@ fn run_conversation(
   retain: bool,
 ) -> Result<Vec<Vec<u32>>> {
   let mut prompt = Vec::new();
-  let mut history = None;
+  let mut reused = 0;
   let mut outputs = Vec::with_capacity(turns.len());
   let mode = if retain { "retain" } else { "replay" };
   for (index, appended) in turns.iter().enumerate() {
     prompt.extend_from_slice(appended);
     policy.validate(&prompt, Mode::Generate(count))?;
-    let use_history = retain && index != 0;
     let start = Instant::now();
-    if !use_history {
+    if reused == 0 {
       request.reset()?;
     }
     let reset = start.elapsed();
-    let reused = if use_history {
-      retained_positions(history.as_deref(), &prompt)?
-    } else {
-      0
-    };
     let generation = generate(
       request,
       policy,
@@ -124,8 +118,11 @@ fn run_conversation(
       prompt.len() - generation.reused,
     );
     print_generation(repeat, &generation, reset);
+    // This runner appends turns itself, so the exact previous prompt is still in place.
     prompt.extend_from_slice(&generation.ids);
-    history = Some(prompt.clone());
+    if retain {
+      reused = generation.consumed;
+    }
     outputs.push(generation.ids);
   }
   Ok(outputs)
@@ -277,6 +274,20 @@ mod tests {
     .unwrap();
     assert_eq!(replay.ids, [STOP_IDS[0]; 3]);
     assert_eq!(engine.rows, [10, 20, 30, 40]);
+  }
+
+  #[test]
+  fn retained_turns_consume_the_same_tokens_as_full_replay() {
+    let mut engine = Stub::default();
+    let policy = GenerationPolicy::new(VOCAB, &STOP_IDS, 4).unwrap();
+    let turns = [vec![10, 20], vec![30]];
+    let replay = run_conversation(&mut engine, policy, &turns, 3, 1, false).unwrap();
+    assert_eq!(engine.resets, 2);
+    assert_eq!(engine.rows, [10, 20, STOP_IDS[0], 30]);
+    let retained = run_conversation(&mut engine, policy, &turns, 3, 1, true).unwrap();
+    assert_eq!(engine.resets, 3);
+    assert_eq!(engine.rows, [10, 20, STOP_IDS[0], 30]);
+    assert_eq!(retained, replay);
   }
 
   #[test]

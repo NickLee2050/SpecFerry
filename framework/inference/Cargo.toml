@@ -13,8 +13,6 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-rstest.workspace = true
-proptest.workspace = true
 
 # Offline tools consume the CPU contracts without linking a board SDK.
 [[bin]]

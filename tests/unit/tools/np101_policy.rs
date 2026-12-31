@@ -250,11 +250,17 @@ fn kernel_cursor_sees_events_arriving_after_preflight_and_rejects_dropped_record
 #[test]
 fn sdk_success_is_not_sufficient_without_release_and_both_budget_caps() {
   let good = json!({"schema_version":2,"status":"executed","phase":"complete","released":true,
+    "completed_requests":1,
     "const_live_bytes":0,"nonconst_live_bytes":0,"const_peak_bytes":1472<<20,
     "nonconst_peak_bytes":1<<30});
-  assert!(native_complete(&good, &good, 1472 << 20));
-  assert!(!native_complete(&good, &good, 1408 << 20));
+  assert!(native_complete(&good, 1472 << 20));
+  assert!(!native_complete(&good, 1408 << 20));
   for (field, value) in [
+    ("schema_version", json!(1)),
+    ("phase", json!("running")),
+    ("status", json!("failed")),
+    ("completed_requests", json!(0)),
+    ("completed_requests", Value::Null),
     ("const_live_bytes", json!(1)),
     ("const_peak_bytes", json!(0)),
     ("nonconst_peak_bytes", json!(0)),
@@ -265,7 +271,7 @@ fn sdk_success_is_not_sufficient_without_release_and_both_budget_caps() {
   ] {
     let mut bad = good.clone();
     bad[field] = value;
-    assert!(!native_complete(&bad, &good, 1472 << 20));
+    assert!(!native_complete(&bad, 1472 << 20), "{field}");
   }
   let mut result = released_run();
   assert!(clean(&result));
@@ -355,7 +361,7 @@ fn ssh_aliases_paths_limits_and_timeout_extensions_are_limited_to_eligible_sessi
     bundle_id: ID.into(),
     model_id: ID.into(),
     pack_id: ID.into(),
-    model_family: "opt".into(),
+    model_family: "qwen3_5".into(),
     files: Default::default(),
     payload_bytes: 0,
     sdk: specferry_inference::artifacts::Sdk {
@@ -366,16 +372,28 @@ fn ssh_aliases_paths_limits_and_timeout_extensions_are_limited_to_eligible_sessi
     driver_parameters: Default::default(),
     linux_memory_reserve_mib: 64,
   };
-  job.validate(&spec)?;
-  job.inference_timeout = 600;
-  assert!(job.validate(&spec).is_err());
+  let defaults = job.validate(&spec)?;
+  assert_eq!(defaults.preparation, Some(240));
+  assert_eq!(defaults.execution, 300);
+  for model in ["opt", "unknown", ""] {
+    spec.model_family = model.into();
+    assert!(job.validate(&spec).is_err(), "{model}");
+    job.inference_timeout = 600;
+    assert!(job.validate(&spec).is_err(), "{model}");
+    job.inference_timeout = 300;
+  }
   spec.model_family = "qwen3_5".into();
-  job.validate(&spec)?;
-  job.inference_timeout = 601;
-  assert!(job.validate(&spec).is_err());
+  job.inference_timeout = 600;
+  assert_eq!(job.validate(&spec)?.execution, 600);
+  for invalid in [0, 601] {
+    job.inference_timeout = invalid;
+    assert!(job.validate(&spec).is_err());
+  }
   job.inference_timeout = 300;
-  job.preparation_timeout = 241;
-  assert!(job.validate(&spec).is_err());
+  for invalid in [0, 241] {
+    job.preparation_timeout = invalid;
+    assert!(job.validate(&spec).is_err());
+  }
   job.preparation_timeout = 240;
   job.diagnostic = Some(Diagnostic {
     board_boot_id: BOOT.into(),

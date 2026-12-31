@@ -1,8 +1,11 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::{json, Value};
 use specferry::common::{locate, Options, Report};
+use specferry_supervise::np101::{identity, package::PROGRAM, save, SUPERVISOR};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+mod np101_fixture;
 
 #[test]
 fn location_and_truncation() {
@@ -826,18 +829,67 @@ fn deployment_is_complete_and_never_overwrites() {
     1,
   );
   assert!(!bad.exists());
-  dir.write("soc/model/data", "abc");
-  dir.write(
-    "soc/bundle.json",
-    &json!({"schema_version":2,"target":"np101-soc-riscv64",
-    "payload_bytes":3,"files":{"model/data":{"bytes":3,"executable":false}}})
-    .to_string(),
-  );
+}
+
+#[test]
+fn artifact_commands_require_an_identified_np101_bundle() -> specferry_inference::Result<()> {
+  let dir = Scratch::new("soc-publication");
   let soc = dir.0.join("soc");
+  let doc = np101_fixture::fixture(&soc, np101_fixture::MODEL, 1)?;
   let verify = ["manage", "artifacts", "--verify", soc.to_str().unwrap()];
+  let stage = |to: &Path, code| {
+    query(
+      &dir.0,
+      &[
+        "manage",
+        "artifacts",
+        "--stage",
+        soc.to_str().unwrap(),
+        "--output",
+        to.to_str().unwrap(),
+      ],
+      code,
+    )
+  };
+  let count = doc["files"].as_object().unwrap().len();
+  assert_eq!(query(&dir.0, &verify, 0)["summary"]["payload_files"], count);
+  assert_eq!(
+    stage(&dir.0.join("copy"), 0)["summary"]["payload_files"],
+    count
+  );
+  let rejected = || {
+    let bad = dir.0.join("bad");
+    query(&dir.0, &verify, 1);
+    stage(&bad, 1);
+    assert!(!bad.exists());
+  };
+  let manifest = soc.join("bundle.json");
+  for family in [None, Some("opt"), Some("unknown")] {
+    let mut wrong = doc.clone();
+    if let Some(family) = family {
+      wrong["model_family"] = json!(family);
+    } else {
+      wrong.as_object_mut().unwrap().remove("model_family");
+    }
+    save(&manifest, &wrong)?;
+    rejected();
+  }
+  save(&manifest, &doc)?;
+  let request = soc.join("request/request.json");
+  let mut changed = specferry_inference::artifacts::read_json(&request)?;
+  let original = changed.clone();
+  changed["target"] = json!("bad");
+  save(&request, &changed)?;
+  assert_eq!(
+    doc["files"]["request/request.json"]["bytes"],
+    request.metadata()?.len()
+  );
+  rejected();
+  save(&request, &original)?;
   query(&dir.0, &verify, 0);
-  std::os::unix::fs::symlink(&src, soc.join("alias")).unwrap();
+  std::os::unix::fs::symlink(dir.0.join("copy"), soc.join("alias"))?;
   query(&dir.0, &verify, 1);
+  Ok(())
 }
 
 #[test]

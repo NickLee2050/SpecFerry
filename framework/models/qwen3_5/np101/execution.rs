@@ -4,10 +4,10 @@ use super::Config;
 use crate::api::*;
 use serde_json::{json, Value};
 use specferry_inference::artifacts::write_json;
-use specferry_inference::qwen_plan::Request;
 use specferry_inference::requests::channel::HistoryMode;
 use specferry_inference::sdk_timing::{SdkScope, SdkTimings};
 use specferry_inference::session::ExecutionPaths;
+use specferry_inference::text::np101::{Mixer, Request};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -98,6 +98,10 @@ impl Session {
     stats["compiled_input_norm_layers"] = json!(fused);
     stats["compiled_feed_forward"] = json!(artifacts.feed_forward.len());
     stats["compiled_prefill_mixers"] = json!(artifacts.prefill.len());
+    if options.delta_batch_tokens == 32 {
+      stats["attention_batch_tokens"] = json!(options.mixer_width(Mixer::Attention));
+      stats["attention_ffn_batch_tokens"] = json!(options.ffn_width(Mixer::Attention));
+    }
     write_json(&output.join("initialization.json"), &stats)?;
     notify_model_ready()?;
     Ok((

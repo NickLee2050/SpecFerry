@@ -70,6 +70,7 @@ pub fn check_host(host: &str) -> Result<()> {
 
 impl Session {
   pub fn validate(&self, manifest: &Manifest) -> Result<Deadlines> {
+    manifest.check_model()?;
     check_host(&self.host)?;
     deployment(&self.remote_bundle)?;
     let run_id = self
@@ -104,7 +105,7 @@ impl Session {
     Deadlines {
       preparation: Some(self.preparation_timeout),
       execution: self.inference_timeout,
-      maximum: manifest.max_seconds(),
+      maximum: 600,
     }
     .validate()
   }
@@ -167,10 +168,12 @@ pub fn check_prior(session: &Session, prior: &Value, boot: &str) -> Result<()> {
   Ok(())
 }
 
-pub fn native_complete(run: &Value, execution: &Value, constant_limit: usize) -> bool {
-  [run, execution].iter().all(|item| {
-    item["schema_version"] == 2 && item["status"] == "executed" && item["released"] == true
-  }) && execution["phase"] == "complete"
+pub fn native_complete(run: &Value, constant_limit: usize) -> bool {
+  run["schema_version"] == 2
+    && run["status"] == "executed"
+    && run["released"] == true
+    && run["phase"] == "complete"
+    && run["completed_requests"].as_u64().is_some_and(|n| n > 0)
     && [("const", constant_limit), ("nonconst", 1 << 30)]
       .into_iter()
       .all(|(part, max)| {
@@ -342,17 +345,11 @@ fn final_checks(
   health::storage()?;
   if result["exit"] == 0 && result["stop_reason"].is_null() && result["error"].is_null() {
     let run = read(&out.join("native/run.json"))?;
-    let execution = if result["model_family"] == "qwen3_5" {
-      if run["completed_requests"].as_u64().is_none_or(|n| n == 0) {
-        return Err("no Qwen request completed".into());
-      }
-      &run
-    } else {
-      &read(&out.join("native/execution.json"))?
-    };
-    result["clean"] = json!(
-      run["pack_id"] == result["pack_id"] && native_complete(&run, execution, constant_limit)
-    );
+    if run["completed_requests"].as_u64().is_none_or(|n| n == 0) {
+      return Err("no Qwen request completed".into());
+    }
+    result["clean"] =
+      json!(run["pack_id"] == result["pack_id"] && native_complete(&run, constant_limit));
     result["clean"] = json!(clean(result));
   }
   Ok(())
@@ -430,7 +427,12 @@ fn run_inner(session: &Session, doc: &Value, result: &mut Value) -> Result<()> {
     result["monitor_error"] = json!(e.to_string());
   }
   monitor.delay(result);
-  if let Err(e) = final_checks(session, &before, package.constant_limit, result) {
+  if let Err(e) = final_checks(
+    session,
+    &before,
+    package.request.options.constant_limit(),
+    result,
+  ) {
     result["final_check_error"] = json!(e.to_string());
     result["clean"] = json!(false);
   }

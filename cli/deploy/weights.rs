@@ -1,5 +1,5 @@
 //! One index, one export ID and disjoint writes to the packed weight file.
-use crate::common::{child, Report};
+use crate::common::child;
 use rayon::prelude::*;
 use safetensors::tensor::Metadata;
 use serde_json::{json, Value};
@@ -189,28 +189,7 @@ pub fn build(
   root: &Path,
   entries: &[Entry],
   block: u32,
-  metadata: Value,
-) -> Result<Value> {
-  write(staging, root, entries, block, metadata, false)
-}
-
-pub fn build_raw(
-  staging: &Path,
-  root: &Path,
-  entries: &[Entry],
-  block: u32,
-  metadata: Value,
-) -> Result<Value> {
-  write(staging, root, entries, block, metadata, true)
-}
-
-fn write(
-  staging: &Path,
-  root: &Path,
-  entries: &[Entry],
-  block: u32,
   mut meta: Value,
-  raw: bool,
 ) -> Result<Value> {
   if entries.is_empty() || block == 0 || !meta.is_object() {
     return Err("Invalid weight pack options".into());
@@ -237,12 +216,7 @@ fn write(
     }
     if !sources.contains_key(&e.file) {
       let mut file = File::open(child(&root, &e.file)?)?;
-      let (base, info) = if raw {
-        (0, None)
-      } else {
-        let (n, meta) = header(&mut file)?;
-        (n, Some(meta))
-      };
+      let (base, info) = header(&mut file)?;
       sources.insert(e.file.clone(), (file, base, info));
     }
     let (source, base, info) = &sources[&e.file];
@@ -255,18 +229,16 @@ fn write(
     {
       return Err(format!("Invalid source range for {}", e.text_name).into());
     }
-    if let Some(info) = info {
-      let tensor = info.info(&e.source_name).ok_or("Missing source tensor")?;
-      if tensor.data_offsets != (start as usize, stop as usize)
-        || format!("{:?}", tensor.dtype) != e.dtype
-        || !tensor
-          .shape
-          .iter()
-          .copied()
-          .eq(e.shape.iter().map(|d| *d as usize))
-      {
-        return Err(format!("Source metadata changed for {}", e.text_name).into());
-      }
+    let tensor = info.info(&e.source_name).ok_or("Missing source tensor")?;
+    if tensor.data_offsets != (start as usize, stop as usize)
+      || format!("{:?}", tensor.dtype) != e.dtype
+      || !tensor
+        .shape
+        .iter()
+        .copied()
+        .eq(e.shape.iter().map(|d| *d as usize))
+    {
+      return Err(format!("Source metadata changed for {}", e.text_name).into());
     }
     let offset = end
       .checked_next_multiple_of(ALIGN)
@@ -322,8 +294,7 @@ fn write(
   let manifest = File::create_new(staging.join("deployment-manifest.json"))?;
   serde_json::to_writer_pretty(&manifest, &meta)?;
   manifest.sync_all()?;
-  verify(staging)?;
-  Ok(meta)
+  verified_manifest(staging)
 }
 
 fn validate_blocks(t: &Value, rows: u32, size: u64, offset: u64) -> Result<()> {
@@ -348,7 +319,7 @@ fn validate_blocks(t: &Value, rows: u32, size: u64, offset: u64) -> Result<()> {
   Ok(())
 }
 
-pub fn verify(dir: &Path) -> Result<Report> {
+pub(super) fn verified_manifest(dir: &Path) -> Result<Value> {
   let root = dir.canonicalize()?;
   let manifest = read_json(&child(&root, "deployment-manifest.json")?)?;
   let id = manifest["pack_id"]
@@ -403,11 +374,7 @@ pub fn verify(dir: &Path) -> Result<Report> {
       }
     }
   }
-  let mut report = Report::new(&["status", "tensors", "bytes"]);
-  report
-    .rows
-    .push(json!({"status":"verified","tensors":names.len(),"bytes":end,"pack_id":id}));
-  Ok(report)
+  Ok(manifest)
 }
 
 #[test]
@@ -435,21 +402,15 @@ fn conversion_matches_scalar_including_tail_and_overflow() -> Result<()> {
 fn weight_index_tracks_offsets_identity_and_file_length() -> Result<()> {
   let tmp = tempfile::tempdir()?;
   let p = tmp.path();
-  fs::write(p.join("a.raw"), [128, 63, 0, 128, 0, 0, 128, 63])?;
-  let tensor = |name: &str, src: &str, shape: Vec<u32>, start| Entry {
-    text_name: name.into(),
-    source_name: name.into(),
-    file: "a.raw".into(),
-    dtype: src.into(),
-    target_dtype: if src == "BF16" { "F16" } else { src }.into(),
-    shape,
-    data_offsets: [start, start + 4],
-  };
-  let entries = [
-    tensor("a", "BF16", vec![2, 1], 0),
-    tensor("b", "F32", vec![1], 4),
-  ];
-  let m = build_raw(p, p, &entries, 1, json!({"aliases":{"tied":"a"}}))?;
+  let header = serde_json::to_vec(&json!({
+    "a":{"dtype":"BF16","shape":[2,1],"data_offsets":[0,4]},
+    "b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}
+  }))?;
+  let mut file = File::create(p.join("model.safetensors"))?;
+  file.write_all(&(header.len() as u64).to_le_bytes())?;
+  file.write_all(&header)?;
+  file.write_all(&[128, 63, 0, 128, 0, 0, 128, 63])?;
+  let m = build(p, p, &inventory(p)?, 1, json!({"aliases":{"tied":"a"}}))?;
   assert_eq!(m["tensors"][0]["row_blocks"][1]["offset"], 2);
   assert_eq!(m["tensors"][1]["offset"], 64);
   let mut expected = vec![0, 60, 0, 128];
@@ -457,6 +418,6 @@ fn weight_index_tracks_offsets_identity_and_file_length() -> Result<()> {
   expected.extend([0, 0, 128, 63]);
   assert_eq!(fs::read(p.join("weights.bin"))?, expected);
   fs::write(p.join("weights.bin"), &expected[..67])?;
-  assert!(verify(p).is_err());
+  assert!(verified_manifest(p).is_err());
   Ok(())
 }

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{read_json, write_json},
   generation::{GenerationPolicy, Mode},
-  qwen_plan::{Components, Mixer, Request, VOCABULARY},
+  text::np101::{Components, Mixer, Request, VOCABULARY},
   Result,
 };
 use std::{
@@ -429,12 +429,14 @@ fn save(dir: &Path, name: &str, data: &[f32]) -> Result<()> {
   Ok(())
 }
 
+fn policy(r: &Request) -> Result<GenerationPolicy<'_>> {
+  GenerationPolicy::new(VOCABULARY, std::slice::from_ref(&r.eos), r.config.capacity)
+}
+
 pub(super) fn generate(root: &Path, dir: &Path, m: &Value, r: &Request) -> Result<Value> {
   let c = &r.config;
   let mut model = Model::load(root, m, c)?;
-  let stop = [r.eos];
-  let policy = GenerationPolicy::new(VOCABULARY, &stop, c.capacity)?;
-  let generation = policy.run(&r.prompt, Mode::Generate(r.maximum), 0, |ids, p, _| {
+  let generation = policy(r)?.run(&r.prompt, Mode::Generate(r.maximum), 0, |ids, p, _| {
     model.forward(c, ids, p)
   })?;
   let State::Delta(delta) = &model.layers[22].state else {
@@ -461,13 +463,10 @@ pub fn validate(dir: &Path, r: &Request) -> Result<()> {
   let ids: Vec<u32> = serde_json::from_value(record["tokens"].clone())?;
   let last = *ids.last().ok_or("Empty Qwen reference")?;
   let consumed = r.prompt.len() + ids.len() - 1;
-  let stop = if last == r.eos {
-    "eos"
-  } else if ids.len() == r.maximum {
-    "max_new_tokens"
-  } else {
-    "capacity"
-  };
+  let stop = policy(r)?
+    .budget(&r.prompt, Mode::Generate(r.maximum))?
+    .stop_reason(last, ids.len())
+    .ok_or("Incomplete Qwen CPU reference")?;
   if record["schema_version"] != 2
     || record["pack_id"] != r.pack_id
     || record["reference"] != origin()
@@ -478,8 +477,7 @@ pub fn validate(dir: &Path, r: &Request) -> Result<()> {
     || ids.iter().any(|&x| x >= VOCABULARY)
     || ids[..ids.len() - 1].contains(&r.eos)
     || consumed > r.config.capacity
-    || record["stop_reason"] != stop
-    || (stop == "capacity" && consumed != r.config.capacity)
+    || record["stop_reason"] != stop.label()
     || record["snapshots"] != contract(consumed)
   {
     return Err("Invalid Qwen CPU reference contract".into());
@@ -539,6 +537,10 @@ fn reference_snapshots_require_correct_precision_length_and_stop_position() -> R
   changed = record.clone();
   changed["tokens"] = json!([248044, 0]);
   assert!(check(&changed).is_err());
+  changed["tokens"] = json!([17, r.eos]);
+  assert!(check(&changed).is_err());
+  changed["stop_reason"] = json!("eos");
+  check(&changed)?;
   changed = record.clone();
   changed["stop_reason"] = json!("capacity");
   assert!(check(&changed).is_err());

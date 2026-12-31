@@ -1,7 +1,7 @@
 use super::Config;
 use crate::api::*;
 use specferry_inference::artifacts::Manifest;
-use specferry_inference::qwen_plan::*;
+use specferry_inference::text::np101::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 

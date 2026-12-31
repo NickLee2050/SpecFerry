@@ -205,8 +205,8 @@ fn delta_weights(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 }
 
 fn table(path: &Path, index: Option<usize>) -> Result<TensorProto> {
-  const ROWS: usize = 248320;
-  const WIDTH: usize = 1024;
+  const ROWS: usize = QWEN35_08B.vocabulary as usize;
+  const WIDTH: usize = QWEN35_08B.hidden;
   const SHARDS: usize = 8;
   let mut source = File::open(path)?;
   if source.metadata()?.len() != (ROWS * WIDTH * 2) as u64 || index.is_some_and(|i| i >= SHARDS) {

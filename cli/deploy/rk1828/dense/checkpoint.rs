@@ -3,6 +3,7 @@ use super::{Family, Layer};
 use crate::deploy::weights::header;
 use rayon::prelude::*;
 use serde_json::{json, Value};
+use specferry_inference::text::{E4B_PLE_WIDTH, GEMMA4_12B, GEMMA4_E4B, QWEN35_9B};
 use specferry_inference::{artifacts::read_json, Result};
 use std::{
   collections::BTreeMap,
@@ -54,14 +55,14 @@ impl Architecture {
     let defaults = if gemma {
       json!({"num_kv_shared_layers":0,"enable_moe_block":false,
       "max_position_embeddings":if unified {262144}else{131072},
-      "vocab_size":262144,"num_attention_heads":8,"intermediate_size":9216,
-      "hidden_size_per_layer_input":if unified {0}else{256},
+      "vocab_size":GEMMA4_E4B.vocabulary,"num_attention_heads":8,"intermediate_size":9216,
+      "hidden_size_per_layer_input":if unified {0}else{E4B_PLE_WIDTH},
       "attention_k_eq_v":false,"hidden_activation":"gelu_pytorch_tanh",
       "sliding_window":if unified {1024}else{512},"tie_word_embeddings":true,
       "rms_norm_eps":1e-6,"eos_token_id":1})
     } else {
       json!({"hidden_act":"silu","tie_word_embeddings":false,"rms_norm_eps":1e-6,
-        "max_position_embeddings":32768,"vocab_size":248320,"num_attention_heads":16,
+        "max_position_embeddings":32768,"vocab_size":QWEN35_9B.vocabulary,"num_attention_heads":16,
         "intermediate_size":12288,"linear_num_key_heads":16,"linear_num_value_heads":32,
         "linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4})
     };
@@ -80,7 +81,7 @@ impl Architecture {
     }
     if config["layer_types"].is_null() {
       let count = positive(&config, "num_hidden_layers")?;
-      if count > 48 {
+      if count > GEMMA4_12B.layers {
         return Err("Unexpected number of dense layers".into());
       }
       let period = if gemma {
@@ -103,9 +104,9 @@ impl Architecture {
         })
         .collect::<Vec<_>>());
     }
-    let family = Family::identify(&config)?;
-    let profile = Family::checkpoint(&config)?;
-    let width = family.dimensions().1;
+    let family = super::identify(&config)?;
+    let profile = super::describe_checkpoint(&config, family)?;
+    let width = family.dimensions().hidden;
     let queries = positive(&config, "num_attention_heads")?;
     let mlp = positive(&config, "intermediate_size")?;
     let vocabulary = positive(&config, "vocab_size")?;
@@ -121,7 +122,7 @@ impl Architecture {
     if !eps.is_finite() || eps <= 0. || queries > 128 || mlp > 65536 {
       return Err("Unsupported dense text geometry".into());
     }
-    for index in 0..family.dimensions().0 {
+    for index in 0..family.dimensions().layers {
       let layer = family.layer(index)?;
       if layer.heads == 0 {
         continue;
@@ -169,7 +170,7 @@ impl Architecture {
 
   pub fn ple(&self) -> usize {
     if self.family == Family::E4b {
-      256
+      E4B_PLE_WIDTH
     } else {
       0
     }
@@ -278,7 +279,7 @@ impl Architecture {
     model.insert("lm_head.weight".into(), table);
     model.insert("model.norm.weight".into(), vec![self.width]);
     if self.ple() > 0 {
-      let features = self.ple() * self.family.dimensions().0;
+      let features = self.ple() * self.family.dimensions().layers;
       model.insert(
         "model.embed_tokens_per_layer.weight".into(),
         vec![self.vocabulary, features],
@@ -292,7 +293,7 @@ impl Architecture {
         vec![self.ple()],
       );
     }
-    for i in 0..self.family.dimensions().0 {
+    for i in 0..self.family.dimensions().layers {
       for (name, shape) in self.layer_shapes(i)? {
         model.insert(format!("model.layers.{i}.{name}"), shape);
       }

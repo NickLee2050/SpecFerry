@@ -1,6 +1,6 @@
 use super::{Result, TransferOrder, VOCABULARY};
 use crate::fp16::from_float;
-use crate::runtime::generation::{GenerationPolicy, Mode as GenerationMode};
+use crate::runtime::generation::{GenerationPolicy, Mode as GenerationMode, PredictionBudget};
 
 pub(super) const CAP: usize = 128;
 pub(super) const GROUPS: usize = 6;
@@ -18,25 +18,12 @@ pub(super) struct Request {
 }
 
 impl Request {
-  pub fn limit(&self) -> Result<usize> {
+  pub fn budget(&self) -> Result<PredictionBudget<'_>> {
     if self.stops.is_empty() {
       return Err("Expected in-vocabulary stop IDs".into());
     }
-    let policy = GenerationPolicy::new(VOCABULARY as u32, &self.stops, CAP)?;
-    policy.validate(&self.prompt, GenerationMode::Generate(self.maximum))?;
-    Ok(self.maximum.min(CAP - self.prompt.len() + 1))
-  }
-
-  pub fn stop_reason(&self, last: u32, count: usize) -> Result<&'static str> {
-    if self.stops.contains(&last) {
-      Ok("eos")
-    } else if count == self.maximum {
-      Ok("max_new_tokens")
-    } else if self.prompt.len() + count == CAP + 1 {
-      Ok("capacity")
-    } else {
-      Err("Unfinished mixed generation".into())
-    }
+    GenerationPolicy::new(VOCABULARY as u32, &self.stops, CAP)?
+      .budget(&self.prompt, GenerationMode::Generate(self.maximum))
   }
 }
 

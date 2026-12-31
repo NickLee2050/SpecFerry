@@ -46,27 +46,6 @@ impl GraphBuilder {
     self.binary(Op::Multiply, input, inverse)
   }
 
-  pub fn layer_norm(
-    &self,
-    input: Tensor,
-    scale: Tensor,
-    bias: Tensor,
-    epsilon: f32,
-  ) -> Result<Tensor> {
-    if input.spec.dtype != Float16
-      || input.spec.shape.len() != 2
-      || scale.spec != TensorSpec::new(Float32, [input.spec.shape[0], 1])
-      || bias.spec != scale.spec
-    {
-      return Err("layer norm requires FP16 [width,tokens] and FP32 [width,1] affine".into());
-    }
-    let values = self.convert(input, Float32)?;
-    let centered = self.binary(Op::Subtract, values, self.reduce(values, true, 0)?)?;
-    let normalized = self.normalize(centered, true, epsilon, 0)?;
-    let scaled = self.binary(Op::Multiply, normalized, scale)?;
-    self.convert(self.binary(Op::Add, scaled, bias)?, Float16)
-  }
-
   pub fn rms_norm(
     &self,
     input: Tensor,

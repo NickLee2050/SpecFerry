@@ -65,7 +65,7 @@ impl<'a> Correction<'a> {
     } else {
       prompt.to_vec()
     };
-    self.advance(model, ids, maximum, true, false)
+    self.advance(model, ids, maximum, None, false)
   }
 
   pub fn apply(
@@ -99,8 +99,12 @@ impl<'a> Correction<'a> {
       return Err("Correction exceeds capacity".into());
     }
     finished |= prefix.len() > self.policy.capacity();
-    let reset = !self.retain || !prefix.starts_with(old);
-    self.advance(model, prefix, maximum, reset, finished)
+    let retained = if self.retain {
+      self.history.retained(&prefix)
+    } else {
+      None
+    };
+    self.advance(model, prefix, maximum, retained, finished)
   }
 
   fn advance(
@@ -108,7 +112,7 @@ impl<'a> Correction<'a> {
     model: &mut impl Executor,
     prefix: Vec<u32>,
     maximum: usize,
-    reset: bool,
+    prefix_rows: Option<usize>,
     finished: bool,
   ) -> Result<Response> {
     if !finished {
@@ -127,11 +131,9 @@ impl<'a> Correction<'a> {
     let generation = if finished {
       None
     } else {
-      if reset {
+      if prefix_rows.is_none() {
         self.history = History::default();
         replayed = prefix.len();
-      } else {
-        retained = self.history.tokens.len() - 1;
       }
       // Commit the accepted prefix only after generation succeeds. On failure, generation
       // invalidates the partially written state and only a fresh start may use the device.
@@ -142,13 +144,11 @@ impl<'a> Correction<'a> {
         maximum,
         Some(&mut self.history),
       )?;
-      if !reset {
+      if let Some(rows) = prefix_rows {
         replayed = output["replayed_prompt_tokens"]
           .as_u64()
           .unwrap_or_default() as usize;
-        retained = retained
-          .checked_sub(replayed)
-          .ok_or("Invalid replay count")?;
+        retained = rows.checked_sub(replayed).ok_or("Invalid replay count")?;
       }
       Some(output)
     };

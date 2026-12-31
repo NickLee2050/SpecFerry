@@ -3,8 +3,15 @@ use super::compiled::{Artifacts, Block};
 use super::delta::{add_copy, commit_graph, Delta};
 use super::Config;
 use crate::api::*;
-use specferry_inference::qwen_plan::{Layout, Mixer, Options, Projections, StateCommit};
+use specferry_inference::text::np101::{Layout, Mixer, Options, Projections, StateCommit, LAYERS};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mode {
+  Full,
+  InitialDeltaHalf,
+  FinalAttentionKvOnly,
+}
 
 #[derive(Clone, Copy, Default)]
 struct Readback {
@@ -101,6 +108,7 @@ pub(super) struct Decoder {
   batch_width: usize,
   capacity: usize,
   commit_in_ffn: bool,
+  final_attention: bool,
   readback: Readback,
   pub position: usize,
 }
@@ -120,7 +128,7 @@ impl Decoder {
     let kind = config.mixer(layer)?;
     let ffn = artifacts.feed_forward.get(&layer);
     let compiled = artifacts.mixers.get(&layer);
-    let batch_width = options.ffn_batch_tokens;
+    let batch_width = options.ffn_width(kind);
     let deferred = options.state_commit != StateCommit::PerLayer;
     let commit_in_ffn = options.state_commit == StateCommit::Ffn;
     if batch_width != ffn.map_or(1, |block| block.width)
@@ -265,6 +273,7 @@ impl Decoder {
       batch_width,
       capacity: config.capacity,
       commit_in_ffn,
+      final_attention: layer + 1 == LAYERS && kind == Mixer::Attention,
       readback: Readback::default(),
       position: 0,
     })
@@ -397,7 +406,13 @@ impl Decoder {
     Ok(output)
   }
 
-  pub fn prefill(&mut self, rows: &[u8], count: usize, publish: bool) -> Result<Vec<u8>> {
+  pub fn prefill(
+    &mut self,
+    rows: &[u8],
+    count: usize,
+    publish: bool,
+    mode: Mode,
+  ) -> Result<Vec<u8>> {
     self.check_position()?;
     let batch = self
       .batch
@@ -411,27 +426,57 @@ impl Decoder {
     {
       return Err("invalid Qwen prefill shape or capacity".into());
     }
-    let result = if full {
-      self.run_block(rows, count, publish)?
+    if mode == Mode::FinalAttentionKvOnly
+      && (!self.final_attention
+        || publish
+        || !full
+        || count != 16
+        || self.batch_width != 16
+        || self.shared_residual())
+    {
+      return Err("KV-only prefill requires unpublished final attention".into());
+    }
+    let half = mode == Mode::InitialDeltaHalf;
+    if half
+      && (self.position != 0
+        || publish
+        || count != 16
+        || self.mixer_width != 32
+        || self.batch_width != 32
+        || self.shared_residual()
+        || !matches!(self.state, State::Delta(_)))
+    {
+      return Err("initial half block requires empty M32 DeltaNet state".into());
+    }
+    let result = if half {
+      let mut padded = vec![0; 2 * rows.len()];
+      padded[rows.len()..].copy_from_slice(rows);
+      let mut output = self.run_block(&padded, count, publish, mode)?;
+      output.split_off(rows.len())
+    } else if full {
+      self.run_block(rows, count, publish, mode)?
     } else {
       self.run_scalar_rows(rows, count, publish)?
     };
     self.position += count;
     self.check_position()?;
     self.readback = Readback {
-      scalar_mixer: !full,
+      scalar_mixer: !(full || half),
       published: publish,
     };
     Ok(result)
   }
 
-  fn run_block(&mut self, rows: &[u8], count: usize, publish: bool) -> Result<Vec<u8>> {
+  fn run_block(&mut self, rows: &[u8], count: usize, publish: bool, mode: Mode) -> Result<Vec<u8>> {
     let mut mixed = match &mut self.state {
       State::Delta(m) => m.block(rows, count)?,
       State::Attention(m) => m.block(rows)?,
     };
     if mixed.len() != rows.len() {
       return Err("compiled Qwen mixer output length differs".into());
+    }
+    if mode == Mode::FinalAttentionKvOnly {
+      return Ok(Vec::new());
     }
     let bytes = self
       .batch

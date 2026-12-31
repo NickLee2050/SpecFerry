@@ -6,75 +6,21 @@ mod pipeline;
 pub use pipeline::{QwenPipeline, Schedule};
 
 use super::{
-  gemma_inputs, greedy, qwen_delta_with_team, Attention, AttentionToken, History, GEMMA_LAYERS,
-  GEMMA_WIDTH, MOE_WIDTH, PLE_WIDTH, QWEN_WIDTH, UNIFIED_WIDTH,
+  gemma_inputs, greedy, qwen_delta, AttentionToken, History, TextModel, PLE_WIDTH, QWEN_WIDTH,
 };
 use crate::fp16::from_float;
 use crate::graph::Graph;
 use crate::qwen4_delta::{DeltaM1, DeltaTeam};
-use crate::runtime::generation::{Generation, GenerationPolicy, Mode};
+use crate::runtime::generation::{Generation, Mode};
 use crate::runtime::tensor::{read_f32, read_words};
 use crate::runtime::Result;
+use specferry_inference::text::{
+  rk1828::{supported_capacity, M1_HEADS},
+  GEMMA4_FULL_WIDTH, GEMMA4_SLIDING_WIDTH, QWEN35_ROTARY_WIDTH,
+};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TextModel {
-  Qwen35,
-  Gemma4,
-  Gemma4Moe,
-  Gemma4Unified,
-}
-
-impl TextModel {
-  fn dimensions(self) -> (usize, usize) {
-    match self {
-      Self::Qwen35 => (32, QWEN_WIDTH),
-      Self::Gemma4 => (GEMMA_LAYERS, GEMMA_WIDTH),
-      Self::Gemma4Moe => (30, MOE_WIDTH),
-      Self::Gemma4Unified => (48, UNIFIED_WIDTH),
-    }
-  }
-
-  pub fn layer_count(self) -> usize {
-    self.dimensions().0
-  }
-
-  pub fn stop_ids(self) -> &'static [u32] {
-    match self {
-      Self::Qwen35 => &[248046, 248044],
-      Self::Gemma4 | Self::Gemma4Moe | Self::Gemma4Unified => &[1, 106, 50],
-    }
-  }
-
-  pub fn generation_policy(self, capacity: usize) -> Result<GenerationPolicy<'static>> {
-    GenerationPolicy::new(self.vocabulary(), self.stop_ids(), capacity)
-  }
-
-  pub const fn vocabulary(self) -> u32 {
-    match self {
-      Self::Qwen35 => 248320,
-      Self::Gemma4 | Self::Gemma4Moe | Self::Gemma4Unified => 262144,
-    }
-  }
-
-  pub(super) fn head_width(self, hidden: usize, slices: usize) -> Result<u32> {
-    let (_, expected) = self.dimensions();
-    let valid_split = slices == 4 || (self == Self::Gemma4Unified && slices == 8);
-    if hidden != expected || !valid_split {
-      return Err("Unexpected final hidden width or vocabulary split".into());
-    }
-    Ok(self.vocabulary() / slices as u32)
-  }
-
-  pub fn suppressed_tokens(self) -> &'static [u32] {
-    match self {
-      Self::Gemma4Unified => &[258882, 258883],
-      Self::Gemma4 | Self::Gemma4Moe | Self::Qwen35 => &[],
-    }
-  }
-}
 
 struct Table {
   data: File,
@@ -131,7 +77,7 @@ enum Layer<'a> {
   Attention {
     graph: &'a Graph,
     owner: usize,
-    kind: Attention,
+    sliding: bool,
   },
   Delta {
     projection: &'a Graph,
@@ -148,7 +94,6 @@ pub struct TextDecoder<'a> {
   ple: Option<(Table, &'a Graph)>,
   heads: Vec<&'a Graph>,
   capacity: usize,
-  vocabulary: u32,
 }
 
 impl<'a> TextDecoder<'a> {
@@ -159,7 +104,7 @@ impl<'a> TextDecoder<'a> {
     capacity: usize,
     graph: impl FnMut(&str) -> Result<&'a Graph>,
   ) -> Result<Self> {
-    Self::from_graphs_with_heads(root, model, capacity, 4, graph)
+    Self::from_graphs_with_heads(root, model, capacity, M1_HEADS, graph)
   }
 
   fn from_graphs_with_heads(
@@ -169,11 +114,11 @@ impl<'a> TextDecoder<'a> {
     head_count: usize,
     mut graph: impl FnMut(&str) -> Result<&'a Graph>,
   ) -> Result<Self> {
-    if !matches!(capacity, 128 | 512 | 1024 | 2048) {
+    if !supported_capacity(capacity) {
       return Err("Expected C128, C512, C1024 or C2048".into());
     }
-    let (count, width) = model.dimensions();
-    let vocabulary = model.vocabulary();
+    let dims = model.family().dimensions();
+    let (count, width, vocabulary) = (dims.layers, dims.hidden, dims.vocabulary);
     let scale = match model {
       TextModel::Qwen35 => 1.,
       _ => (width as f32).sqrt(),
@@ -205,7 +150,6 @@ impl<'a> TextDecoder<'a> {
       ple,
       heads,
       capacity,
-      vocabulary,
     })
   }
 
@@ -231,37 +175,17 @@ impl<'a> TextDecoder<'a> {
       .run(hidden, position, ranged, team, inputs.as_deref())
   }
 
-  /// Explicit greedy policy. Supply the checkpoint stop IDs. Reset is outside request timing.
-  pub fn generate_greedy(
-    &mut self,
-    prompt: &[u32],
-    stop_ids: &[u32],
-    limit: usize,
-  ) -> Result<Generation> {
-    self.generate_with_kv_sync(prompt, stop_ids, limit, false)
-  }
-
-  /// Ranged writes require exclusive graph ownership across consecutive token steps.
-  pub fn generate_with_kv_sync(
-    &mut self,
-    prompt: &[u32],
-    stop_ids: &[u32],
-    limit: usize,
-    ranged: bool,
-  ) -> Result<Generation> {
-    self.generate_with_team(prompt, stop_ids, limit, ranged, None)
-  }
-
+  /// Explicit greedy policy. Reset is outside request timing. Ranged writes require
+  /// exclusive graph ownership across consecutive token steps.
   /// Reuse one CPU team for all recurrent layers in both Prefill and Decode.
   pub fn generate_with_team(
     &mut self,
     prompt: &[u32],
-    stop_ids: &[u32],
     limit: usize,
     ranged: bool,
     team: Option<&DeltaTeam>,
   ) -> Result<Generation> {
-    let policy = GenerationPolicy::new(self.vocabulary, stop_ids, self.capacity)?;
+    let policy = self.family.generation_policy(self.capacity)?;
     policy.validate(prompt, Mode::Generate(limit))?;
     self.reset();
     policy.run(prompt, Mode::Generate(limit), 0, |ids, start, _| {
@@ -292,16 +216,18 @@ impl<'a> Decoder<'a> {
   ) -> Result<Self> {
     let start = range.start;
     let tables = root.join("tables");
-    let gemma = matches!(
-      model,
-      TextModel::Gemma4 | TextModel::Gemma4Moe | TextModel::Gemma4Unified
-    );
-    let rotary_width = if gemma { 512 } else { 64 };
+    let family = model.family();
+    let gemma = !family.qwen();
+    let rotary_width = if gemma {
+      GEMMA4_FULL_WIDTH
+    } else {
+      QWEN35_ROTARY_WIDTH
+    };
     let global = Rotary::open(&tables.join("full_attention.f16"), rotary_width, capacity)?;
     let local = if gemma {
       Some(Rotary::open(
         &tables.join("sliding_attention.f16"),
-        256,
+        GEMMA4_SLIDING_WIDTH,
         capacity,
       )?)
     } else {
@@ -311,7 +237,8 @@ impl<'a> Decoder<'a> {
     let mut history = Vec::with_capacity(range.len());
     for i in range {
       let path = format!("layer-{i:02}");
-      if !gemma && i % 4 != 3 {
+      let spec = family.layer(i)?;
+      if spec.heads == 0 {
         let weights = read_f32(&root.join(&path).join("delta.f32"))?;
         layers.push(Layer::Delta {
           projection: graph(&format!("{path}/projection"))?,
@@ -320,24 +247,19 @@ impl<'a> Decoder<'a> {
         });
         history.push(None);
       } else {
-        let (kind, owner) = match model {
-          TextModel::Gemma4Moe => (Attention::moe(i)?, i),
-          TextModel::Gemma4Unified => (Attention::unified(i)?, i),
-          TextModel::Gemma4 => Attention::gemma(i)?,
-          TextModel::Qwen35 => (Attention::Qwen, i),
-        };
+        let owner = spec.owner;
         if owner < start {
           return Err("A shared history producer must belong to the same stage".into());
         }
         history.push(if owner == i {
-          Some(History::new(kind, i, capacity)?)
+          Some(History::new(model, i, capacity)?)
         } else {
           None
         });
         layers.push(Layer::Attention {
           graph: graph(&format!("{path}/attention"))?,
           owner,
-          kind,
+          sliding: spec.kind == "sliding_attention",
         });
       }
     }
@@ -376,13 +298,16 @@ impl<'a> Decoder<'a> {
           projection,
           output,
           state,
-        } => qwen_delta_with_team(projection, output, state, &hidden, team)?,
-        Layer::Attention { graph, owner, kind } => {
-          let rotary = match *kind {
-            Attention::GemmaLocal | Attention::MoeLocal | Attention::UnifiedLocal => {
-              self.local.as_ref().ok_or("Missing local rotary table")?
-            }
-            _ => &self.global,
+        } => qwen_delta(projection, output, state, &hidden, team)?,
+        Layer::Attention {
+          graph,
+          owner,
+          sliding,
+        } => {
+          let rotary = if *sliding {
+            self.local.as_ref().ok_or("Missing local rotary table")?
+          } else {
+            &self.global
           };
           let (cos, sin) = rotary.position(position);
           let ple = inputs

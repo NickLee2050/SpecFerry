@@ -1,8 +1,9 @@
 //! Generation measurements exclude model loading, resets and warmup.
 pub fn decode_rate(tokens: usize, first: f64, wall: f64) -> Option<f64> {
-  (tokens > 1 && first >= 0. && wall.is_finite() && wall > first)
-    .then(|| (tokens - 1) as f64 / (wall - first))
-    .filter(|rate| rate.is_finite())
+  if first < 0. {
+    return None;
+  }
+  output_rate(tokens.saturating_sub(1), wall - first)
 }
 
 /// Optimistic planning only. This does not extend any live deadline.
@@ -35,5 +36,10 @@ fn generation_intervals_exclude_first() {
   assert!(!valid_intervals(3, 1., 1.6, &[0.2, 0.5]));
   assert!(!valid_intervals(2, 1., 2., &[0.]));
   assert_eq!(output_rate(1, 2.), Some(0.5));
+  assert_eq!(decode_rate(3, 1., 5.), Some(0.5));
   assert_eq!(decode_rate(1, 1., 2.), None);
+  assert_eq!(decode_rate(0, 0., 0.), None);
+  for (first, wall) in [(-1., 2.), (1., 1.), (f64::NAN, 1.), (1., f64::INFINITY)] {
+    assert_eq!(decode_rate(2, first, wall), None);
+  }
 }

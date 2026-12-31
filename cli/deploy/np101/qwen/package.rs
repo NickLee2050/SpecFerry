@@ -11,7 +11,7 @@ use clap::Args;
 use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{Dtype, Entry, Manifest, Sdk, SCHEMA},
-  qwen_plan::{validate_manifest, Metadata, Options, Package, PackageSet},
+  text::np101::{validate_manifest, Metadata, Options, Package, PackageSet},
   Result,
 };
 use std::{
@@ -259,12 +259,12 @@ impl ImportPrefill {
     let base = Group::read(&self.package.join(Package::Mixers.file()))?;
     let group = Group::read(&self.source.join(Package::Prefill.file()))?;
     let rows = group.graphs[0].metadata.batch_tokens;
-    if rows != 16 || base.sdk != group.sdk {
-      return Err("Expected matching SoC M1 and M16 prefill SDKs".into());
+    if !matches!(rows, 16 | 32) || base.sdk != group.sdk {
+      return Err("Expected matching SoC M1 and M16 or mixed-width prefill SDKs".into());
     }
     check_sdk(&group.sdk, "soc")?;
     let options = Options::preparation(&json!({"state_commit":"ffn","delta_batch_tokens":rows,
-      "ffn_batch_tokens":8,"kv_write_mode":"mapped","decoder_layout":"fused-attention-norm"}))?;
+      "ffn_batch_tokens":rows,"kv_write_mode":"mapped","decoder_layout":"fused-attention-norm"}))?;
     for (kind, root, manifest) in [
       (Package::Mixers, &self.package, &base),
       (Package::Prefill, &self.source, &group),

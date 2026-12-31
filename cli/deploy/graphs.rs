@@ -16,6 +16,7 @@ use clap::Args;
 use manifest::Inventory;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use specferry_inference::text::{GEMMA4_FULL_WIDTH, GEMMA4_SLIDING_WIDTH, QWEN35_ROTARY_WIDTH};
 use specferry_inference::Result;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -373,17 +374,21 @@ impl Stage<'_> {
   }
 
   fn rotary(&self, dir: &Path, capacity: u64, qwen: bool) -> Result<()> {
-    let width = if qwen { 64 } else { 512 };
+    let width = if qwen {
+      QWEN35_ROTARY_WIDTH
+    } else {
+      GEMMA4_FULL_WIDTH
+    };
     self.link(
       &dir.join("full_attention.f16"),
       "tables/full_attention.f16",
-      capacity * width * 4,
+      capacity * width as u64 * 4,
     )?;
     if !qwen {
       self.link(
         &dir.join("sliding_attention.f16"),
         "tables/sliding_attention.f16",
-        capacity * 256 * 4,
+        capacity * GEMMA4_SLIDING_WIDTH as u64 * 4,
       )?;
     }
     Ok(())

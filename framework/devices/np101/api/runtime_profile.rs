@@ -35,30 +35,6 @@ pub fn runtime_profile() -> &'static RuntimeProfile {
   &PROFILE
 }
 
-pub fn pointwise_prefill_layers() -> usize {
-  if cfg!(target_arch = "riscv64") {
-    4
-  } else {
-    0
-  }
-}
-
-pub fn prefill_embedding_block_rows(configured: usize) -> usize {
-  if cfg!(target_arch = "riscv64") && configured == 4096 {
-    8192
-  } else {
-    configured
-  }
-}
-
-pub fn verify_primary_model_last() -> bool {
-  cfg!(target_arch = "riscv64")
-}
-
-pub fn reuse_prefill_cache_outputs() -> bool {
-  cfg!(target_arch = "riscv64")
-}
-
 #[cfg(target_arch = "x86_64")]
 pub fn verify_driver() -> Result<()> {
   let version = fs::read_to_string("/sys/module/galcore/srcversion")?;

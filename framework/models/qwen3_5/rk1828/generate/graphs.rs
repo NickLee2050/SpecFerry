@@ -3,6 +3,7 @@ use super::{Options, Result, GIB, SHARDS, TILE, VOCABULARY, WIDTH};
 use crate::fp16::from_float;
 use crate::graph::{FixedPort, FixedState, Graph, Scalar};
 use crate::runtime::tensor::save_results;
+use specferry_inference::text::{Family, QWEN35_08B, QWEN35_ROTARY_WIDTH as ROTARY};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -162,7 +163,7 @@ struct Group<'g> {
 
 impl<'g> Group<'g> {
   fn bind(graph: &'g Graph, index: usize, options: &Options<'_>) -> Result<Self> {
-    let layers = if options.packed { 24 } else { 4 };
+    let layers = if options.packed { QWEN35_08B.layers } else { 4 };
     let mut states = Vec::with_capacity(layers * 2);
     for layer in index * layers..(index + 1) * layers {
       let prefix = format!("L{layer}_");
@@ -171,26 +172,18 @@ impl<'g> Group<'g> {
         states.push(State { pair, snapshot });
         Ok(())
       };
-      if layer % 4 == 3 {
-        let length = 2 * options.capacity * 256;
-        bind(
-          "key",
-          length,
-          Scalar::F16,
-          (layer == 23).then_some("keys.bin"),
-        )?;
-        bind(
-          "value",
-          length,
-          Scalar::F16,
-          (layer == 23).then_some("values.bin"),
-        )?;
+      let spec = Family::QwenSmall.layer(layer)?;
+      if spec.heads != 0 {
+        let length = spec.heads * options.capacity * spec.width;
+        let last = layer + 1 == QWEN35_08B.layers;
+        bind("key", length, Scalar::F16, last.then_some("keys.bin"))?;
+        bind("value", length, Scalar::F16, last.then_some("values.bin"))?;
       } else {
         bind(
           "recurrent",
           16 * 128 * 128,
           Scalar::F32,
-          (layer == 22).then_some("recurrent.bin"),
+          (layer + 2 == QWEN35_08B.layers).then_some("recurrent.bin"),
         )?;
         bind("convolution", 6144 * 4, Scalar::F16, None)?;
       }
@@ -199,8 +192,8 @@ impl<'g> Group<'g> {
       graph,
       hidden: graph.fixed("hidden", false, WIDTH, Scalar::F16)?,
       next: graph.fixed("next", true, WIDTH, Scalar::F16)?,
-      cosine: graph.fixed("cos", false, 64, Scalar::F16)?,
-      sine: graph.fixed("sin", false, 64, Scalar::F16)?,
+      cosine: graph.fixed("cos", false, ROTARY, Scalar::F16)?,
+      sine: graph.fixed("sin", false, ROTARY, Scalar::F16)?,
       mask: graph.fixed("mask", false, options.capacity, Scalar::F16)?,
       slot: graph.fixed("slot", false, options.capacity, Scalar::F16)?,
       states,
@@ -209,16 +202,17 @@ impl<'g> Group<'g> {
 }
 
 struct Rotation {
-  cosine: [Half; 64],
-  sine: [Half; 64],
+  cosine: [Half; ROTARY],
+  sine: [Half; ROTARY],
 }
 
 impl Rotation {
   fn new(position: usize) -> Self {
-    let mut cosine = [[0; 2]; 64];
-    let mut sine = [[0; 2]; 64];
-    for j in 0..64 {
-      let angle = position as f32 / 10_000_000.0_f32.powf((2 * (j % 32)) as f32 / 64.);
+    let mut cosine = [[0; 2]; ROTARY];
+    let mut sine = [[0; 2]; ROTARY];
+    for j in 0..ROTARY {
+      let exponent = (2 * (j % (ROTARY / 2))) as f32 / ROTARY as f32;
+      let angle = position as f32 / 10_000_000.0_f32.powf(exponent);
       cosine[j] = from_float(angle.cos()).to_le_bytes();
       sine[j] = from_float(angle.sin()).to_le_bytes();
     }

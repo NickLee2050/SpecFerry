@@ -18,11 +18,7 @@ pub(super) fn summary(path: &str) -> &'static str {
     "specferry bench np101 check kv" => "检查键值缓存的读写",
     "specferry bench np101 check cache-append" => "检查向缓存追加数据的结果",
     "specferry bench np101 check memory" => "检查设备内存分配和释放",
-    "specferry bench np101 check opt" => "用独立参考检查 OPT 解码层、整模、输入输出或选词",
     "specferry bench np101 check compiled-graph" => "用固定输入和预期输出检查编译图",
-    "specferry bench np101 check compiled-model" => {
-      "检查 OPT C64 整模的公开端口，用 17 个输入 token 验证 16 个生成 token 和末层状态"
-    }
     "specferry bench np101 ep" => "核对已准备的生成请求并在 EP 监护下执行",
     "specferry bench np101 deploy" => "部署或重新核对 NP101 SoC 包，不运行模型",
     "specferry bench np101 run" => "在 NP101 SoC 上提交一次限时运行并收集证据",
@@ -51,33 +47,15 @@ pub(super) fn summary(path: &str) -> &'static str {
     "specferry manage" => "查看及管理环境、部署、负载和队列",
     "specferry manage env" => "初始化、查看和检查编译主机、目标与运行设备",
     "specferry manage models" => "查看定义或修改模型在本机的可用性，保留数据",
-    "specferry manage artifacts" => "列出、获取、暂存或验证部署包，不打开设备",
+    "specferry manage artifacts" => "列出、暂存或验证部署包，不打开设备",
     "specferry manage artifacts check-preparation" => "离线检查 NP101 SoC 准备配置和执行选项",
-    "specferry manage artifacts download" => "下载指定修订的 OPT-350M 检查点，支持离线预览",
     "specferry manage artifacts evaluate" => "用独立参考核对 NP101 的生成结果、状态及释放记录",
     "specferry manage artifacts bundle" => "用准备配置、权重和请求离线组装 NP101 SoC 部署包",
-    "specferry manage artifacts opt" => "离线准备和检查 NP101 的 OPT-350M 权重、请求及图",
-    "specferry manage artifacts opt export-weights" => "从本地检查点导出 FP16 权重包或只查元数据",
-    "specferry manage artifacts opt verify-weights" => {
-      "核对 OPT 权重来源、索引、形状和共享词表权重"
-    }
-    "specferry manage artifacts opt prepare" => "按检查点的生成规则准备常驻或图执行器的请求",
-    "specferry manage artifacts opt conversation" => "准备 EP 的 C256 三轮对话和独立 CPU 参考",
-    "specferry manage artifacts opt reference" => "对比 OPT 的缓存推理和前缀重算，保留 CPU 中间值",
-    "specferry manage artifacts opt prepare-components" => {
-      "生成解码层、强制输入、嵌入或合成选词测试的输入和参考"
-    }
-    "specferry manage artifacts opt evaluate-components" => {
-      "对比受监护的 OPT 组件输出和独立 CPU 参考"
-    }
-    "specferry manage artifacts opt export-graphs" => {
-      "导出固定形状的 OPT ONNX 图，可选编译为设备二进制图（NBG）"
-    }
-    "specferry manage artifacts opt package" => "核对 OPT 编译结果，仅发布运行所需的图和清单",
-    "specferry manage artifacts opt verify-package" => "按本地权重及 SDK 文件核对 OPT 运行包",
     "specferry manage artifacts qwen" => "离线准备和检查 NP101 的 Qwen3.5-0.8B 文本模型",
     "specferry manage artifacts qwen export-weights" => "检查或导出 Qwen 文本权重并估算内存",
-    "specferry manage artifacts qwen verify-weights" => "核对 Qwen 文本张量清单、轴顺序和精度规则",
+    "specferry manage artifacts qwen verify-weights" => {
+      "核对 Qwen 文本张量、分块、索引、轴顺序和精度规则"
+    }
     "specferry manage artifacts qwen prepare" => {
       "套用单轮聊天模板并确定贪心生成规则，可生成 CPU 参考"
     }
@@ -88,14 +66,11 @@ pub(super) fn summary(path: &str) -> &'static str {
       "导出单步或分块 ONNX 图，可选编译并检查整组 NBG"
     }
     "specferry manage artifacts qwen import-prefill" => {
-      "核对权重来源和 VPMN 描述符，导入 M16 预填充图"
+      "核对权重来源和 VPMN 描述符，导入 M16 或含 M32 的混合宽度预填充图"
     }
     "specferry manage artifacts qwen package" => "按请求组合单步图、前馈图和可选预填充图",
     "specferry manage artifacts qwen verify-package" => {
       "离线核对完整 Qwen 图包、请求和 CPU 参考，不加载 SDK"
-    }
-    "specferry manage artifacts verify-weights" => {
-      "单次读取核验 NP101 权重包、张量、行块和原生索引"
     }
     "specferry manage artifacts pack-graphs" => {
       "打包本地 RK1828 单核图，用于 Qwen3.5 或 Gemma4 四卡 M1"
@@ -130,59 +105,11 @@ pub(super) fn summary(path: &str) -> &'static str {
 
 fn artifact(action: &str, flag: &str) -> Option<&'static str> {
   Some(match (action, flag) {
-    ("download", "output") => "模型存储根目录，按所有者和模型名分层",
-    ("download", "dry-run") => "显示已固定的仓库、修订和目的地，不访问网络",
-    ("download", "workers") => "下载并行数，范围 1 到 80",
-    ("download", "http-only") => "禁用 Xet 传输，改用直接 HTTPS",
     ("bundle", "config") => "准备配置 JSON，其中的相对路径以配置文件所在目录为准",
     ("bundle", "output") => "SoC 部署包的新目录，不覆盖既有包",
-    ("evaluate", "family") => "实测请求的模型系列",
     ("evaluate", "actual") => "设备实际输出目录，包含运行和释放记录",
     ("evaluate", "target") => "产生实测数据的 NP101 平台",
     ("evaluate", "request") => "准备阶段生成的请求及独立参考目录",
-    ("opt prepare", "prompt") => "一条纯文本提示，由检查点的分词器插入起始符 BOS",
-    ("opt prepare", "prompt-tokens") => "只取编码后提示的前 N 个 token，计入 BOS",
-    ("opt prepare", "requests") => "已分词的请求文件，每行一组 ID，须包含所需的特殊 token",
-    ("opt prepare", "layers") => "仅取前 N 层用于诊断，完整模型有 24 层",
-    ("opt prepare", "graph-options") => "启用图执行器，读取此 JSON 文件中的选项",
-    ("opt prepare", "cpu-reference") => "用 CPU 独立计算贪心输出及所需状态快照",
-    ("opt prepare", "reference") => "导入格式版本 2 的参考 JSON 及配套快照",
-    ("opt prepare", "expected") => "逐行给出预期输出 ID，须和独立参考完全一致",
-    ("opt prepare", "warmups") => "正式测量前的预热次数",
-    ("opt prepare", "sample") => "在常驻执行器上显式启用未过滤的多项分布采样",
-    ("opt prepare", "seed") => "常驻执行器的采样随机种子",
-    ("opt conversation", "package") => "与请求目录共用父目录的 C256 前馈网络图包",
-    ("opt conversation", "history-mode") => "reuse 复用历史，reset 每轮重置后重算",
-    ("opt conversation", "max-new-tokens") => "每轮最多生成的 token 数，范围 1 到 16",
-    ("opt reference", "prompt") => "可重复指定自选文本，替换默认的三条 CPU 测试提示",
-    ("opt prepare-components", "mode") => {
-      "依次可选解码层片段、强制输入整模、真实嵌入与输出、合成共享权重选词"
-    }
-    ("opt prepare-components", "tokens") => {
-      "单行强制输入 ID 文件，替换默认重复序列，与 --steps 互斥"
-    }
-    ("opt prepare-components", "reference") => {
-      "含 trace/manifest.json 和 reference.json 的参考目录"
-    }
-    ("opt prepare-components", "first-layer") => "检查的起始层编号，从 0 开始",
-    ("opt prepare-components", "layers") => "从起始层连续检查的层数",
-    ("opt prepare-components", "steps") => "按默认序列执行的步数",
-    ("opt prepare-components", "prompt") => "参考目录中的提示编号，从 0 开始",
-    ("opt evaluate-components", "fixture") => "prepare-components 生成的输入和参考目录",
-    ("opt evaluate-components", "actual") => "本次组件检查的实际输出目录",
-    ("opt evaluate-components", "evidence") => "此次运行的进程监护证据文件",
-    ("opt evaluate-components", "output") => "写入数值比较结果的新文件，失败也保留报告",
-    ("opt export-graphs", "validate-only") => "只在内存中构建并核对 ONNX 图，不保存或调用厂商工具",
-    ("opt export-graphs", "scope") => "导出整图、各解码层，或前馈网络末段及选定的附加图",
-    ("opt export-graphs", "kv-update") => {
-      "scatter、select 或 narrow-select。仅 narrow-select 单独输出当前 KV 槽"
-    }
-    ("opt export-graphs", "prefill") => "除 M1 解码图外，另导出按 16 行对齐的预填充图",
-    ("opt export-graphs", "ordinary-layers") => "整图 M16 预填充中单独构建前馈网络的前 N 层",
-    ("opt export-graphs", "projections") => "导出前馈末段时包含 QKV 和输出投影图",
-    ("opt export-graphs", "head") => "导出前馈末段时包含与嵌入共享权重的词表头",
-    ("opt export-graphs", "target") => "用于编译 NBG 的 NP101 SDK 目标",
-    ("opt package", "exports") => "包含编译结果和导出元数据的目录",
     ("qwen export-weights", "capacity") => "仅用于估算内存的容量，实际请求另选支持的容量",
     ("qwen export-weights", "pool-bytes") => "已知设备内存池大小（字节），不代表当前空闲量",
     ("qwen export-weights", "sdk-overhead-bytes") => "预计 SDK 副本和打包所占的字节数",
@@ -220,12 +147,11 @@ fn artifact(action: &str, flag: &str) -> Option<&'static str> {
     ("pack-session", "model") => "本地首段或单段模型，同目录需有配套 .weight 和 .safetensors",
     ("pack-session", "tail") => "本地分段 Gemma4-E4B 或 Qwen3.5-9B 的第二段模型",
     ("pack-qwen4-inputs", "output") => "保存嵌入和旋转位置表的新目录",
-    ("opt export-graphs" | "qwen export-graphs", "output") => "新的导出目录，转换失败时保留日志",
-    ("opt reference" | "qwen reference", "output") => "保存 CPU 参考、状态快照和诊断结果的新目录",
-    ("opt prepare" | "opt conversation" | "qwen prepare", "output") => "发布输入和请求配置的新目录",
-    ("opt export-weights" | "qwen export-weights", "output") => "新权重目录，检查模式不发布文件",
-    ("opt prepare-components", "output") => "写入组件检查输入和参考结果的新目录",
-    _ if action.starts_with("opt ") || action.starts_with("qwen ") => match flag {
+    ("qwen export-graphs", "output") => "新的导出目录，转换失败时保留日志",
+    ("qwen reference", "output") => "保存 CPU 参考、状态快照和诊断结果的新目录",
+    ("qwen prepare", "output") => "发布输入和请求配置的新目录",
+    ("qwen export-weights", "output") => "新权重目录，检查模式不发布文件",
+    _ if action.starts_with("qwen ") => match flag {
       "model" => "含原始配置、分词器及权重的本地检查点目录",
       "deployment" => "由 export-weights 发布的权重目录",
       "package" => "待核对的运行图包目录",
@@ -234,7 +160,6 @@ fn artifact(action: &str, flag: &str) -> Option<&'static str> {
       "target" => "NP101 执行平台",
       "capacity" => "上下文容量，单位为 token",
       "inspect" => "只检查源文件元数据，不读张量内容或发布权重包",
-      "cache-dtype" => "整模原生 KV 精度，可选 F16 或 F32",
       "max-new-tokens" => "单次请求的最大生成 token 数",
       "repeats" => "请求的正式测量次数",
       "rootfs" => "指定厂商根文件系统后隔离编译 NBG，省略时只导出 ONNX",
@@ -253,19 +178,16 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
       "dtype" => return "采样输入类型，F16_TO_F32 表示先从 FP16 转到 FP32",
       "classes" => return "采样类别数，8 到 50272 之间的 8 的倍数",
       "samples" => return "采样次数，范围 1 到 8192",
-      "fixture" if path.ends_with(" opt") => return "prepare-components 生成的输入和参考目录",
       "fixture" => return "含编译图及配套测试数据的目录",
       "repeat" => return "在同一进程中重复执行编译图 12 次",
-      "deployment" if path.ends_with(" opt") => return "真实检查点的权重目录，合成选词检查不需要",
       "deployment" => return "已核对的 NP101 权重目录",
-      "family" => return "请求所用的模型系列",
       "request" => return "含执行配置、生成规则和参考结果的请求目录",
-      "package" => return "Qwen 的图包目录。OPT 在请求中指定相对路径，不传此项",
+      "package" => return "已核对的 Qwen 图包目录",
       "output" if path.ends_with(" collect") => return "原运行留下的结果目录，须含 session.json",
       "output" => return "保存原始输出和监护证据的新目录",
       "prepare-only" => return "只检查输入并预览运行器参数，不打开设备",
       "timeout" if path.ends_with(" run") => {
-        return "就绪后整批推理时限（秒）。OPT 最多 300，Qwen 可预先指定至 600"
+        return "就绪后整批推理时限（秒）。默认 300，启动前可指定至 600"
       }
       "timeout" => return "EP 子进程总时限（秒），范围 1 到 300",
       "prepare-timeout" => return "加载、建图、验证及预热的总时限（秒），最多 240",
@@ -296,9 +218,6 @@ pub(super) fn description(path: &str, flag: &str) -> &'static str {
   }
   if path.ends_with("check-preparation") && flag == "config" {
     return "准备配置 JSON，省略则从标准输入读取";
-  }
-  if path.ends_with("verify-weights") && flag == "directory" {
-    return "含部署清单、权重和索引的目录";
   }
   if path.ends_with("patch-qwen4") {
     match flag {

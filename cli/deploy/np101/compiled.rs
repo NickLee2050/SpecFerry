@@ -56,9 +56,9 @@ pub fn jobs(requested: Option<usize>) -> Result<rayon::ThreadPool> {
 }
 
 const PEGASUS: &str = "/root/Quantize_toolkit/quantize-toolkit-binary/bin/pegasus";
-pub const SIMULATOR: &str = "/usr/local/VeriSilicon/VivanteIDE5.6.0/cmdtools/vsimulator";
+const SIMULATOR: &str = "/usr/local/VeriSilicon/VivanteIDE5.6.0/cmdtools/vsimulator";
 
-pub fn invoke(rootfs: &Path, directory: &Path, label: &str, arguments: &[&str]) -> Result<()> {
+fn invoke(rootfs: &Path, directory: &Path, label: &str, arguments: &[&str]) -> Result<()> {
   if !label
     .bytes()
     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -68,7 +68,11 @@ pub fn invoke(rootfs: &Path, directory: &Path, label: &str, arguments: &[&str]) 
   }
   let log = fs::File::create(directory.join(format!("{label}.log")))?;
   let mut cmd = Command::new("timeout");
+  // Clear the host environment before launching bubblewrap. Version 0.4
+  // supports --setenv but lacks --clearenv.
   cmd
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
     .args([
       "--kill-after=10",
       "1800",
@@ -89,7 +93,6 @@ pub fn invoke(rootfs: &Path, directory: &Path, label: &str, arguments: &[&str]) 
       "/work",
       "--chdir",
       "/work",
-      "--clearenv",
       "--setenv",
       "HOME",
       "/tmp",
@@ -109,14 +112,8 @@ pub fn invoke(rootfs: &Path, directory: &Path, label: &str, arguments: &[&str]) 
       "OPENBLAS_NUM_THREADS",
       "2",
       "--",
-    ]);
-  if !matches!(
-    arguments[0],
-    "env" | "bash" | "sh" | "/bin/bash" | "/bin/sh"
-  ) {
-    cmd.arg(PEGASUS);
-  }
-  cmd
+      PEGASUS,
+    ])
     .args(arguments)
     .stdin(Stdio::null())
     .stderr(log.try_clone()?)
@@ -133,10 +130,7 @@ pub fn invoke(rootfs: &Path, directory: &Path, label: &str, arguments: &[&str]) 
   Ok(())
 }
 
-pub fn compile_model(rootfs: &Path, dir: &Path, precision: &str) -> Result<()> {
-  if !matches!(precision, "float" | "float32") {
-    return Err("Unsupported converter precision".into());
-  }
+pub fn compile_model(rootfs: &Path, dir: &Path) -> Result<()> {
   let run = |label: &str, args: &[&str]| invoke(rootfs, dir, label, args);
   run(
     "import",
@@ -212,7 +206,7 @@ pub fn compile_model(rootfs: &Path, dir: &Path, precision: &str) -> Result<()> {
       "--model-data",
       "model.data",
       "--dtype",
-      precision,
+      "float32",
       "--target-ide-project",
       "linux64",
       "--with-input-meta",
@@ -238,12 +232,6 @@ pub fn version(directory: &Path) -> Result<[u32; 3]> {
     values[index] = pattern.captures(&header).ok_or("Missing VNN version")?[1].parse()?;
   }
   Ok(values)
-}
-
-fn wrapper(path: &Path) -> Result<String> {
-  Ok(fs::read_to_string(
-    path.join("export_model_nbg_unify/vnn_network.c"),
-  )?)
 }
 
 fn bindings(text: &str, direction: &str) -> Result<(Vec<usize>, Vec<usize>)> {
@@ -287,10 +275,6 @@ fn bindings(text: &str, direction: &str) -> Result<(Vec<usize>, Vec<usize>)> {
   Ok((slots, order))
 }
 
-pub fn public_port_order(dir: &Path, direction: &str) -> Result<Vec<usize>> {
-  Ok(bindings(&wrapper(dir)?, direction)?.1)
-}
-
 // The exporter may decorate e.g. "hidden_out". A short matching prefix
 // ("hidden") must not override that longer source port.
 fn resolve_name<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Result<&'a str> {
@@ -307,12 +291,14 @@ fn resolve_name<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Result<
   }
 }
 
-pub fn compiled_ports(
-  dir: &Path,
-  model: &ModelProto,
-  saved_public_graph: bool,
-) -> Result<(Vec<Port>, Vec<Port>)> {
-  let text = wrapper(dir)?;
+/// Node descriptors and the mapping from public graph ports to their node slots.
+pub struct PortBindings {
+  pub ports: Vec<Port>,
+  pub order: Vec<usize>,
+}
+
+pub fn compiled_ports(dir: &Path, model: &ModelProto) -> Result<(PortBindings, PortBindings)> {
+  let text = fs::read_to_string(dir.join("export_model_nbg_unify/vnn_network.c"))?;
   let graph = model.graph.as_ref().ok_or("Missing source graph")?;
   let pattern = Regex::new(concat!(
     r"(?s)/\*\s*@([^*]+):out0\s*\*/(.*?",
@@ -360,21 +346,21 @@ pub fn compiled_ports(
       return Err("Duplicate tensor definition".into());
     }
   }
-  let resolve = |direction: &str, expected: usize| -> Result<Vec<Port>> {
+  let resolve = |direction: &str, expected: usize| -> Result<PortBindings> {
     let (slots, order) = bindings(&text, direction)?;
     if slots.len() != expected {
       return Err("Generated port count differs".into());
     }
-    // Saving a public graph exposes its graph ports instead of the node bindings.
-    (0..expected)
-      .map(|i| {
-        let index = if saved_public_graph { order[i] } else { i };
+    let ports = slots
+      .iter()
+      .map(|slot| {
         definitions
-          .get(&slots[index])
+          .get(slot)
           .cloned()
-          .ok_or_else(|| "Missing tensor definition".into())
+          .ok_or("Missing tensor definition")
       })
-      .collect()
+      .collect::<std::result::Result<_, _>>()?;
+    Ok(PortBindings { ports, order })
   };
   Ok((
     resolve("input", graph.input.len())?,
@@ -384,17 +370,51 @@ pub fn compiled_ports(
 
 #[test]
 fn port_order_uses_identity_even_when_shapes_match() -> Result<()> {
-  for wrapped in ["hidden_out", "hidden_out_0"] {
-    assert_eq!(
-      resolve_name(wrapped, ["hidden", "hidden_out"].into_iter())?,
-      "hidden_out"
-    );
+  assert_eq!(
+    resolve_name("hidden_out", ["hidden", "hidden_out"].into_iter())?,
+    "hidden_out"
+  );
+  let temp = tempfile::tempdir()?;
+  let path = temp.path().join("export_model_nbg_unify");
+  fs::create_dir(&path)?;
+  let wrapper = path.join("vnn_network.c");
+  let mut model = ModelProto::new();
+  let graph = model.graph.mut_or_insert_default();
+  let port = |name: &str| onnx_protobuf::ValueInfoProto {
+    name: name.into(),
+    ..Default::default()
+  };
+  graph.input.push(port("input"));
+  graph.output.extend([port("hidden"), port("hidden_out")]);
+  let mut text = String::new();
+  for (slot, name) in [(2, "input"), (3, "hidden_out_0"), (4, "hidden")] {
+    text.push_str(&format!(
+      "/* @{name}:out0 */ attr.dim_num = 1; attr.size[0] = 16;
+       NEW_NORM_TENSOR(norm_tensor[{slot}], attr, VSI_NN_TYPE_FLOAT16);\n"
+    ));
   }
-  let text = "node[0]->output.tensors[0] = norm_tensor[3];
+  text.push_str(
+    "node[0]->input.tensors[0] = norm_tensor[2];
+    graph->input.tensors[0] = norm_tensor[2];
+    node[0]->output.tensors[0] = norm_tensor[3];
     node[0]->output.tensors[1] = norm_tensor[4];
     graph->output.tensors[1] = norm_tensor[3];
-    graph->output.tensors[0] = norm_tensor[4];";
-  assert_eq!(bindings(text, "output")?.1, [1, 0]);
+    graph->output.tensors[0] = norm_tensor[4];",
+  );
+  fs::write(&wrapper, &text)?;
+  let (inputs, outputs) = compiled_ports(temp.path(), &model)?;
+  assert_eq!(inputs.order, [0]);
+  assert_eq!(outputs.order, [1, 0]);
+  assert_eq!(outputs.ports[0].name, "hidden_out");
+  assert_eq!(outputs.ports[1].name, "hidden");
   assert!(bindings(&text.replace("[4]", "[3]"), "output").is_err());
+  for bad in [
+    text.replace("hidden_out_0", "unknown"),
+    text.replace("[4]", "[3]"),
+    text.replace("attr.size[0]", "attr.size[1]"),
+  ] {
+    fs::write(&wrapper, bad)?;
+    assert!(compiled_ports(temp.path(), &model).is_err());
+  }
   Ok(())
 }

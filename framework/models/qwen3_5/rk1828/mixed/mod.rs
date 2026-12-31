@@ -99,7 +99,7 @@ fn options(args: &[OsString], single: bool) -> Result<(Request, Mode)> {
   if request.stops.is_empty() {
     request.stops.extend(STOPS.into_iter().rev());
   }
-  request.limit()?;
+  request.budget()?;
   Ok((request, mode.unwrap_or(MODES[0])))
 }
 
@@ -108,7 +108,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     Some("--plan") => {
       let (request, _) = options(&args[1..], false)?;
       let input = request.prompt.len();
-      let limit = request.limit()?;
+      let limit = request.budget()?.limit;
       let padding = CAP - input;
       println!("context={CAP} input={input} padding={padding} maximum={limit} states={STATES}");
       Ok(())
@@ -149,25 +149,28 @@ mod tests {
       maximum: 16,
       stops: vec![248046, 248044],
     };
-    assert!(request.limit().is_err());
+    assert!(request.budget().is_err());
     request.prompt = vec![12; 96];
-    assert_eq!(request.limit().unwrap(), 16);
-    assert_eq!(request.stop_reason(248046, 16).unwrap(), "eos");
-    assert_eq!(request.stop_reason(248044, 1).unwrap(), "eos");
-    assert_eq!(request.stop_reason(7, 16).unwrap(), "max_new_tokens");
+    let budget = request.budget().unwrap();
+    assert_eq!(budget.limit, 16);
+    assert_eq!(budget.stop_reason(248046, 16).unwrap().label(), "eos");
+    assert_eq!(budget.stop_reason(248044, 1).unwrap().label(), "eos");
+    assert_eq!(budget.stop_reason(7, 16).unwrap().label(), "max_new_tokens");
+    assert_eq!(budget.stop_reason(7, 15), None);
     request.maximum = 512;
-    assert_eq!(request.limit().unwrap(), 33);
-    assert_eq!(request.stop_reason(7, 33).unwrap(), "capacity");
+    let budget = request.budget().unwrap();
+    assert_eq!(budget.limit, 33);
+    assert_eq!(budget.stop_reason(7, 33).unwrap().label(), "capacity");
     request.prompt.resize(128, 12);
-    assert_eq!(request.limit().unwrap(), 1);
+    assert_eq!(request.budget().unwrap().limit, 1);
     request.maximum = 0;
-    assert!(request.limit().is_err());
+    assert!(request.budget().is_err());
     request.maximum = 1;
     request.prompt[3] = u32::MAX;
-    assert!(request.limit().is_err());
+    assert!(request.budget().is_err());
     request.prompt[3] = 1;
     request.stops = vec![VOCABULARY as u32];
-    assert!(request.limit().is_err());
+    assert!(request.budget().is_err());
 
     let path = std::env::temp_dir().join(format!("specferry-mixed-{}.ids", std::process::id()));
     crate::runtime::tensor::save_results(&path, b"1 2\n").unwrap();

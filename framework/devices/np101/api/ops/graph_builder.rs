@@ -400,19 +400,11 @@ impl GraphBuilder {
     Ok(output)
   }
 
-  pub fn setup(&self, inputs: &[Tensor], outputs: &[Tensor]) -> Result<()> {
+  pub fn compile(&self, inputs: &[Tensor], outputs: &[Tensor]) -> Result<()> {
     let mut ids = self.ids(inputs)?;
     ids.extend_from_slice(&self.weight_inputs.borrow());
-    self.graph.setup(ids, self.ids(outputs)?)
-  }
-
-  pub fn verify(&self) -> Result<()> {
+    self.graph.setup(ids, self.ids(outputs)?)?;
     self.graph.verify()
-  }
-
-  pub fn compile(&self, inputs: &[Tensor], outputs: &[Tensor]) -> Result<()> {
-    self.setup(inputs, outputs)?;
-    self.verify()
   }
 
   pub fn run(&self) -> Result<()> {

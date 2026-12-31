@@ -21,12 +21,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Package {
-  /// Fetch the pinned OPT-350M checkpoint through the Hugging Face CLI.
-  Download(np101::download::Download),
-  /// Check generation outputs, state and release against an independent NP101 fixture.
+  /// Check generation outputs, state and release against an independent NP101 Qwen fixture.
   Evaluate {
-    #[arg(long,value_parser=["qwen3_5","opt"])]
-    family: String,
     #[arg(long,value_parser=["ep","soc"])]
     target: String,
     #[arg(long)]
@@ -34,9 +30,6 @@ pub enum Package {
     #[arg(long)]
     actual: PathBuf,
   },
-  /// Export and prepare NP101 OPT deployments and requests offline.
-  #[command(subcommand)]
-  Opt(np101::opt::OptAction),
   /// Export, prepare and check Qwen3.5 assets for NP101.
   #[command(subcommand)]
   Qwen(np101::qwen::QwenAction),
@@ -53,12 +46,6 @@ pub enum Package {
     /// Input JSON file. Omit to read stdin.
     #[arg(long)]
     config: Option<PathBuf>,
-  },
-  /// Verify an NP101 weight pack and its native index in one pass.
-  VerifyWeights {
-    /// Directory with weights, index and deployment manifest.
-    #[arg(long)]
-    directory: PathBuf,
   },
   /// Package local RK1828 single-core Qwen3.5 or Gemma4 graphs for four-card M1.
   PackGraphs(graphs::PackGraphs),
@@ -148,30 +135,20 @@ pub(crate) fn payload_report(value: serde_json::Value) -> Report {
 impl Package {
   pub fn run(&self, root: &Path) -> Result<Report> {
     let (path, count) = match self {
-      Self::Download(input) => return Ok(payload_report(input.run(root)?)),
       Self::Evaluate {
-        family,
         target,
         request,
         actual,
       } => {
-        let report = if family == "qwen3_5" {
-          np101::validate::evaluate_qwen(request, actual, target)?
-        } else {
-          if target == "soc" {
-            np101::opt::validate_soc_request(request)?;
-          }
-          np101::opt::evaluate(request, actual)?
-        };
-        return Ok(payload_report(report));
+        return Ok(payload_report(np101::validate::evaluate(
+          request, actual, target,
+        )?))
       }
-      Self::Opt(action) => return Ok(payload_report(action.run()?)),
       Self::Qwen(action) => return Ok(payload_report(action.run()?)),
       Self::Rk1828 => return rk1828::run(root),
       Self::Qwen4Inputs(args) => return args.run(),
       Self::Bundle(b) => return Ok(payload_report(b.run()?)),
       Self::CheckPreparation { config } => return preparation::check(config.as_deref()),
-      Self::VerifyWeights { directory } => return weights::verify(directory),
       Self::PackGraphs(args) => return args.run(),
       Self::PackE4bBank(args) => return args.run(),
       Self::PackUnifiedBank(args) => return args.run(),

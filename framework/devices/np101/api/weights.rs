@@ -3,7 +3,7 @@ use super::{
   Result, TensorId, TensorSpec,
 };
 use specferry_inference::{artifacts::valid_id, fp16, sdk_timing::sdk_call};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -187,7 +187,6 @@ struct Bank {
   storage: Graph,
   source: RefCell<Option<Rc<()>>>,
   tensors: RefCell<BTreeMap<WeightKey, TensorId>>,
-  bytes: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -199,7 +198,6 @@ impl WeightBank {
       storage: Graph::new(context, 1024, 0)?,
       source: RefCell::default(),
       tensors: RefCell::default(),
-      bytes: Cell::new(0),
     })))
   }
 
@@ -226,19 +224,7 @@ impl WeightBank {
     let id = add_tensor(&self.0.storage, spec, false, &data)
       .map_err(|e| format!("shared weight {} at {offset}: {e}", record.name))?;
     self.0.tensors.borrow_mut().insert(key, id);
-    self.0.bytes.set(self.0.bytes.get() + data.len());
     Ok(id)
-  }
-
-  pub fn preload(
-    &self,
-    store: &WeightStore,
-    record: &WeightRecord,
-    spec: TensorSpec,
-    offset: usize,
-  ) -> Result<()> {
-    self.ensure_loaded(store, record, spec, offset)?;
-    Ok(())
   }
 
   pub fn bind(
@@ -252,9 +238,5 @@ impl WeightBank {
     let id = self.ensure_loaded(store, record, spec, offset)?;
     retain_tensor(&self.0.storage, id, graph)
       .map_err(|e| format!("shared weight bind {} at {offset}: {e}", record.name).into())
-  }
-
-  pub fn payload_bytes(&self) -> usize {
-    self.0.bytes.get()
   }
 }

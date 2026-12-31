@@ -1,12 +1,12 @@
 //! Render one non-thinking text turn using the checkpoint's local template and tokenizer.
-use super::weights::{checkpoint, components, verify, MODEL_ID, REVISION};
+use super::weights::{checkpoint, components, verify};
 use crate::deploy::{np101::generation_defaults, publish};
 use clap::Args;
 use minijinja::{context, Environment, Error, ErrorKind};
 use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{read_json, write_json},
-  qwen_plan::{Options, Request, VOCABULARY},
+  text::np101::{Options, Request, MODEL_ID, REVISION, VOCABULARY},
   Result,
 };
 use std::{
@@ -236,31 +236,25 @@ pub(super) fn validate_request(dir: &Path, m: &Value, target: &str) -> Result<Re
   if c.to_text() != request.config.to_text() || m["pack_id"] != request.pack_id {
     return Err("Qwen request and weights differ".into());
   }
-  validate_metadata(dir, &request, target)?;
+  validate_metadata(&read_json(&dir.join("request.json"))?, &request, target)?;
   Ok(request)
 }
 
-pub(crate) fn validate_metadata(dir: &Path, request: &Request, target: &str) -> Result<()> {
-  let report = read_json(&dir.join("request.json"))?;
+pub(crate) fn validate_metadata(report: &Value, request: &Request, target: &str) -> Result<()> {
+  request.check_inputs(report)?;
   let effective = &report["selection"]["effective"];
   let origin = report["selection"]["origin"]
     .as_str()
     .filter(|s| matches!(*s, "generation_config" | "pinned_reference_model_defaults"))
     .ok_or("Unexpected Qwen selection origin")?;
-  let (bos, eos, selection) = resolve(effective, origin, request.maximum)?;
+  let (_, _, selection) = resolve(effective, origin, request.maximum)?;
   if report["schema_version"] != 2
     || report["reference"] != super::reference::origin()
     || report["target"] != target
     || report["repo_id"] != MODEL_ID
     || report["revision"] != REVISION
     || report["pack_id"] != request.pack_id
-    || report["options"] != json!(request.options)
-    || report["tokens"] != json!(request.prompt)
-    || report["capacity"] != request.config.capacity
-    || report["maximum"] != request.maximum
-    || report["repeats"] != request.repeats
     || report["selection"] != selection
-    || (bos, eos) != (request.bos, request.eos)
   {
     return Err("Qwen request metadata disagrees with the execution files".into());
   }
@@ -317,7 +311,7 @@ fn request_report_and_native_inputs_must_agree() -> Result<()> {
   assert_eq!(req.options.handwritten_ffn_layer, 9);
   assert_eq!(
     req.options.head_backend,
-    specferry_inference::qwen_plan::Head::SharedFclSplit
+    specferry_inference::text::np101::Head::SharedFclSplit
   );
   for field in [
     "handwritten_ffn_layer",

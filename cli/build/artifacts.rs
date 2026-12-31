@@ -147,6 +147,6 @@ fn incomplete_build_leaves_previous_release_in_place() {
     None,
   )
   .unwrap_err();
-  assert!(error.contains("np101_kv_cache_check") && error.contains("specferry_opt_generate"));
+  assert!(error.contains("np101_kv_cache_check") && error.contains("specferry_qwen_generate"));
   assert_eq!(fs::read(&old).unwrap(), b"previous");
 }

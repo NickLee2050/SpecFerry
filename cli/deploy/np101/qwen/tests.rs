@@ -2,7 +2,7 @@ use super::{package::Block, weights::components};
 use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{Dtype, Manifest, Sdk, SCHEMA},
-  qwen_plan::{
+  text::np101::{
     ports, sources, validate_entry, weight_specs, Metadata, Mixer, Options, Package, PackageSet,
   },
   Result,
@@ -76,7 +76,7 @@ fn block(
 #[test]
 fn compiled_ffn_orders_and_attention_precision_are_semantic() -> Result<()> {
   let weights = inventory()?;
-  for rows in [1, 4, 8, 16] {
+  for rows in [1, 4, 8, 16, 32] {
     let mut graph = block(&weights, "ffn", 0, rows)?;
     let check = |g: &Block| validate_entry(g, 0, "ffn", rows, &weights, true);
     graph.inputs.swap(0, 1);
@@ -111,7 +111,13 @@ fn compiled_ffn_orders_and_attention_precision_are_semantic() -> Result<()> {
 fn extended_payload_is_available_only_to_the_requested_mixer() -> Result<()> {
   let m1 = Options::preparation(&json!({}))?;
   assert_eq!(m1.constant_limit(), 1 << 30);
-  for (width, ffn, limit) in [(1, 8, 1024), (8, 8, 1408), (16, 8, 1472)] {
+  for (width, ffn, limit) in [
+    (1, 8, 1024),
+    (8, 8, 1408),
+    (16, 8, 1472),
+    (16, 16, 1472),
+    (32, 32, 1472),
+  ] {
     let options = Options::preparation(&json!({"delta_batch_tokens":width,
       "ffn_batch_tokens":ffn,"kv_write_mode":"mapped","state_commit":"ffn",
       "decoder_layout":"fused-attention-norm"}))?;
@@ -123,14 +129,14 @@ fn extended_payload_is_available_only_to_the_requested_mixer() -> Result<()> {
 }
 
 #[test]
-fn prefill_package_requires_distinct_files_and_checked_m1_and_prefill_budgets() -> Result<()> {
+fn mixed_package_requires_distinct_files_and_checked_m1_and_prefill_budgets() -> Result<()> {
   use std::fs;
   let staging = tempfile::tempdir()?;
   let root = staging.path();
   let c = components(&config(), 128)?;
   let weights = inventory()?;
-  let options = Options::preparation(&json!({"delta_batch_tokens":16,
-    "ffn_batch_tokens":8,"kv_write_mode":"mapped","state_commit":"ffn",
+  let options = Options::preparation(&json!({"delta_batch_tokens":32,
+    "ffn_batch_tokens":32,"kv_write_mode":"mapped","state_commit":"ffn",
     "decoder_layout":"fused-attention-norm"}))?;
   let id = "1234567890abcdef1234567890abcdef";
   let make = |kind: Package| -> Result<Manifest<Metadata>> {
@@ -139,8 +145,8 @@ fn prefill_package_requires_distinct_files_and_checked_m1_and_prefill_budgets() 
       let (role, width) = match (kind, mixer) {
         (Package::Mixers, Mixer::Delta) => ("delta", 1),
         (Package::Mixers, Mixer::Attention) => continue,
-        (Package::FeedForward, _) => ("ffn", options.ffn_batch_tokens),
-        (Package::Prefill, Mixer::Delta) => ("delta", 16),
+        (Package::FeedForward, _) => ("ffn", options.ffn_width(mixer)),
+        (Package::Prefill, Mixer::Delta) => ("delta", 32),
         (Package::Prefill, Mixer::Attention) => ("attention", 16),
       };
       graphs.push(block(&weights, role, i, width)?);

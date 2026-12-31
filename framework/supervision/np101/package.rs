@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use specferry_inference::{
   artifacts::{valid_id, Sdk},
-  opt_plan, qwen_plan, Result,
+  text::np101::{Request, MODEL_ID, REVISION},
+  Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -22,6 +23,20 @@ const INDEX: &str = "weights/weights.index";
 const WEIGHT_MANIFEST: &str = "weights/deployment-manifest.json";
 const REQUEST: &str = "request/run-options.json";
 const MODEL_DIRS: [&str; 2] = ["weights", "model"];
+pub const MODEL_FAMILY: &str = "qwen3_5";
+pub const PROGRAM: &str = "bin/specferry_qwen_generate";
+pub const REQUEST_FILES: [&str; 10] = [
+  "request.json",
+  "reference.json",
+  "run-options.json",
+  "components.txt",
+  "policy.txt",
+  "tokens.txt",
+  "expected.hidden.bin",
+  "expected.recurrent.bin",
+  "expected.keys.bin",
+  "expected.values.bin",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +68,7 @@ pub fn safe_name(s: &str) -> bool {
       .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-fn safe_relative(name: &str) -> bool {
+pub fn safe_relative(name: &str) -> bool {
   !name.contains(['\r', '\n', '\t', '\\', '\0'])
     && !name.split('/').any(|s| matches!(s, "" | "." | ".."))
 }
@@ -88,6 +103,13 @@ fn elf(path: &Path) -> Result<()> {
 }
 
 impl Manifest {
+  pub(super) fn check_model(&self) -> Result<()> {
+    if self.model_family != MODEL_FAMILY {
+      return Err(format!("unsupported NP101 model family: {}", self.model_family).into());
+    }
+    Ok(())
+  }
+
   pub fn parse(doc: &Value) -> Result<Self> {
     if doc["schema_version"] != 2
       || doc["target"] != identity::SOC_PROFILE
@@ -97,6 +119,7 @@ impl Manifest {
       return Err("unsupported SoC package or supervisor".into());
     }
     let m: Self = serde_json::from_value(doc.clone())?;
+    m.check_model()?;
     if ![&m.pack_id, &m.model_id, &m.bundle_id]
       .into_iter()
       .all(|id| valid_id(id))
@@ -131,17 +154,18 @@ impl Manifest {
     }
     let mut total = 0u64;
     for (name, entry) in &m.files {
-      if !safe_relative(name)
-        || matches!(
-          name.as_str(),
-          MANIFEST
-            | RECEIPT
-            | SOURCE
-            | "model/verified-prefill-cache.txt"
-            | "model/cache-producer.bin"
-        )
-        || name.starts_with("model/verify-cache/")
-      {
+      let valid = match name.as_str() {
+        PROGRAM | SUPERVISOR => entry.executable && entry.bytes >= 20,
+        _ if entry.executable => false,
+        INDEX | WEIGHTS | WEIGHT_MANIFEST => entry.bytes > 0,
+        "model/verified-prefill-cache.txt" | "model/cache-producer.bin" => false,
+        _ if name.starts_with("model/verify-cache/") => false,
+        _ if name.starts_with("model/") || name.starts_with("runtime/") => true,
+        _ => name
+          .strip_prefix("request/")
+          .is_some_and(|file| REQUEST_FILES.contains(&file) && entry.bytes > 0),
+      };
+      if !safe_relative(name) || !valid {
         return Err(format!("invalid or retired payload path: {name}").into());
       }
       total = total
@@ -151,41 +175,24 @@ impl Manifest {
     if total != m.payload_bytes {
       return Err("incorrect declared payload size".into());
     }
-    for name in [m.program()?, SUPERVISOR] {
-      if !m
-        .files
-        .get(name)
-        .is_some_and(|e| e.executable && e.bytes >= 20)
-      {
-        return Err(format!("missing listed executable {name}").into());
+    for name in [
+      PROGRAM,
+      SUPERVISOR,
+      INDEX,
+      WEIGHTS,
+      WEIGHT_MANIFEST,
+      "model/model-id.txt",
+    ] {
+      if !m.files.contains_key(name) {
+        return Err(format!("missing listed payload {name}").into());
       }
     }
-    for name in [INDEX, WEIGHTS, WEIGHT_MANIFEST, REQUEST] {
-      if !m
-        .files
-        .get(name)
-        .is_some_and(|e| !e.executable && e.bytes > 0)
-      {
-        return Err(format!("missing data file {name}").into());
+    for name in REQUEST_FILES {
+      if !m.files.contains_key(&format!("request/{name}")) {
+        return Err(format!("missing request file {name}").into());
       }
     }
     Ok(m)
-  }
-
-  pub fn program(&self) -> Result<&'static str> {
-    match self.model_family.as_str() {
-      "opt" => Ok("bin/specferry_opt_graph_generate"),
-      "qwen3_5" => Ok("bin/specferry_qwen_generate"),
-      _ => Err("unknown NP101 model family".into()),
-    }
-  }
-
-  pub fn max_seconds(&self) -> u32 {
-    if self.model_family == "qwen3_5" {
-      600
-    } else {
-      300
-    }
   }
 
   fn model_files(&self, dir: &str) -> BTreeMap<&str, &Entry> {
@@ -201,17 +208,12 @@ impl Manifest {
   fn share(&self, other: &Self) -> &[&'static str] {
     if self.pack_id != other.pack_id
       || self.model_family != other.model_family
-      || self.sdk.profile != other.sdk.profile
-      || self.sdk.libraries != other.sdk.libraries
+      || self.sdk != other.sdk
       || self.model_files("weights") != other.model_files("weights")
     {
       return &[];
     }
-    if self.model_family == "qwen3_5"
-      && self.model_id == other.model_id
-      && !self.model_files("model").is_empty()
-      && self.model_files("model") == other.model_files("model")
-    {
+    if self.model_id == other.model_id && self.model_files("model") == other.model_files("model") {
       &MODEL_DIRS
     } else {
       &MODEL_DIRS[..1]
@@ -263,9 +265,15 @@ pub struct Package {
   pub root: PathBuf,
   pub doc: Value,
   pub manifest: Manifest,
-  pub constant_limit: usize,
+  pub request: Request,
+  pub request_metadata: Value,
   shared: BTreeMap<String, PathBuf>,
   receipt: Value,
+}
+
+fn payload_path(root: &Path, shared: &BTreeMap<String, PathBuf>, name: &str) -> PathBuf {
+  let top = name.split('/').next().unwrap_or_default();
+  shared.get(top).map_or(root, PathBuf::as_path).join(name)
 }
 
 fn sibling(root: &Path, name: &str) -> Result<PathBuf> {
@@ -325,73 +333,75 @@ impl Package {
     if names.iter().ne(manifest.files.keys()) {
       return Err("NP101 deployment inventory differs".into());
     }
-    let mut package = Self {
-      root: root.to_owned(),
-      doc,
-      manifest,
-      constant_limit: 0,
-      shared,
-      receipt: Value::Null,
-    };
-    for (name, item) in &package.manifest.files {
-      let path = package.path(name);
-      let state = stamp(&path)?;
+    let path = |name: &str| payload_path(root, &shared, name);
+    for (name, item) in &manifest.files {
+      let state = stamp(&path(name))?;
       let mode = state[7].as_u64().ok_or("missing file mode")?;
       if state[2] != item.bytes || item.executable != (mode & 0o111 != 0) {
         return Err(format!("size or executable permission differs: {name}").into());
       }
       stamps.insert(name.clone(), state);
     }
-    for name in [package.manifest.program()?, SUPERVISOR] {
+    for name in [PROGRAM, SUPERVISOR] {
       elf(&root.join(name))?;
     }
-    let mut index = BufReader::new(File::open(package.path(INDEX))?);
+    let mut index = BufReader::new(File::open(path(INDEX))?);
     let mut line = String::new();
     index.read_line(&mut line)?;
-    if line.trim_end() != format!("specferry-np101-weights 2 {}", package.manifest.pack_id) {
+    if line.trim_end() != format!("specferry-np101-weights 2 {}", manifest.pack_id) {
       return Err("weight index generation differs".into());
     }
-    let weights = read(&package.path(WEIGHT_MANIFEST))?;
+    let weights = read(&path(WEIGHT_MANIFEST))?;
     if weights["format"] != "specferry-np101-weights-v2"
       || weights["status"] != "complete"
-      || weights["pack_id"] != package.manifest.pack_id
-      || weights["files"]["weights.bin"]["bytes"] != package.manifest.files[WEIGHTS].bytes
-      || weights["files"]["weights.index"]["bytes"] != package.manifest.files[INDEX].bytes
+      || weights["repo_id"] != MODEL_ID
+      || weights["revision"] != REVISION
+      || weights["pack_id"] != manifest.pack_id
+      || weights["files"]["weights.bin"]["bytes"] != manifest.files[WEIGHTS].bytes
+      || weights["files"]["weights.index"]["bytes"] != manifest.files[INDEX].bytes
     {
-      return Err("weight manifest or file sizes differ from package".into());
+      return Err("Qwen weight identity, manifest or file sizes differ from package".into());
     }
-    if read(&root.join(REQUEST))? != package.manifest.request_options {
+    if read(&root.join(REQUEST))? != manifest.request_options {
       return Err("requested execution plan differs from publication".into());
     }
     let request = root.join("request");
-    package.constant_limit = if package.manifest.model_family == "qwen3_5" {
-      if fs::read_to_string(package.path("model/model-id.txt"))?
-        != format!("{}\n", package.manifest.model_id)
-      {
-        return Err("Qwen graph generation differs from publication".into());
-      }
-      qwen_plan::Request::read(&request, "soc")?
-        .options
-        .constant_limit()
-    } else {
-      let plan = opt_plan::GraphRequest::open(&request)?;
-      if plan.options.variant != opt_plan::Variant::CompiledFullgraph
-        || plan.options.kv_transfer != opt_plan::KvTransfer::MappedSlot
-        || plan.options.package.as_deref() != Some(Path::new("model"))
-      {
-        return Err("SoC OPT requires a mapped-slot full graph".into());
-      }
-      1 << 30
-    };
-    package.receipt = json!({"schema_version":2,"bundle_id":package.manifest.bundle_id,
-      "pack_id":package.manifest.pack_id,"model_id":package.manifest.model_id,
+    let metadata = read(&request.join("request.json"))?;
+    if metadata["schema_version"] != 2
+      || metadata["repo_id"] != MODEL_ID
+      || metadata["revision"] != REVISION
+      || metadata["target"] != "soc"
+      || metadata["pack_id"] != manifest.pack_id
+    {
+      return Err("Qwen request identity differs from publication".into());
+    }
+    if fs::read_to_string(path("model/model-id.txt"))? != format!("{}\n", manifest.model_id) {
+      return Err("Qwen graph generation differs from publication".into());
+    }
+    let request = Request::read(&request, "soc")?;
+    if request.pack_id != manifest.pack_id {
+      return Err("Qwen execution request differs from publication".into());
+    }
+    // The host also needs to open the local bundle to collect evidence after a failed run.
+    if deployed {
+      request.check_inputs(&metadata)?;
+    }
+    let receipt = json!({"schema_version":2,"bundle_id":manifest.bundle_id,
+      "pack_id":manifest.pack_id,"model_id":manifest.model_id,
       "manifest":manifest_stamp,"files":stamps});
-    Ok(package)
+    Ok(Self {
+      root: root.to_owned(),
+      doc,
+      manifest,
+      request,
+      request_metadata: metadata,
+      shared,
+      receipt,
+    })
   }
 
   pub fn path(&self, name: &str) -> PathBuf {
-    let top = name.split('/').next().unwrap_or_default();
-    self.shared.get(top).unwrap_or(&self.root).join(name)
+    payload_path(&self.root, &self.shared, name)
   }
 
   fn require_receipt(&self) -> Result<()> {
@@ -422,14 +432,14 @@ impl Package {
   }
 
   pub fn command(&self, out: &Path) -> Result<Vec<OsString>> {
-    let mut args = vec![
-      self.root.join(self.manifest.program()?),
+    self.manifest.check_model()?;
+    let args = [
+      self.root.join(PROGRAM),
       self.path("weights"),
+      self.path("model"),
+      self.root.join("request"),
+      out.join("native"),
     ];
-    if self.manifest.model_family == "qwen3_5" {
-      args.push(self.path("model"));
-    }
-    args.extend([self.root.join("request"), out.join("native")]);
     Ok(args.into_iter().map(PathBuf::into_os_string).collect())
   }
 }

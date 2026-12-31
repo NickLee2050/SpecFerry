@@ -1,22 +1,14 @@
 //! Causal Gemma4 chunks and grouped single-row attention. Producers append the block inside the
 //! graph. Shared readers see the same block in its final host cache positions.
 
-use super::{
-  read, Attention, AttentionToken, History, GEMMA_WIDTH, LANES, PLE_WIDTH, UNIFIED_WIDTH,
-};
+use super::{read, AttentionToken, History, TextModel, LANES, PLE_WIDTH};
+#[cfg(test)]
+use super::{GEMMA_WIDTH, UNIFIED_WIDTH};
 use crate::fp16::from_float;
 use crate::graph::{Graph, TensorLayout};
 use crate::runtime::Result;
+use specferry_inference::text::{rk1828::e4b_rows, QWEN35_ROTARY_WIDTH};
 use std::ops::Range;
-
-/// E4B C128 accepts the original pilot widths. The longer contexts use a
-/// packed one-row bank and a separate M128 bank with unpacked shared readers.
-pub fn e4b_rows(capacity: usize, rows: usize) -> bool {
-  matches!(
-    (capacity, rows),
-    (128, 1 | 16 | 48 | 64) | (512 | 1024 | 2048, 1 | 128)
-  )
-}
 
 struct Chunk {
   window: usize,
@@ -33,20 +25,21 @@ struct Chunk {
 impl Chunk {
   fn new(history: &History, token: &AttentionToken<'_>, rows: usize, valid: usize) -> Result<Self> {
     let position = token.position;
-    let shared = token.layer != history.owner;
-    let (heads, width) = history.kind.dimensions();
+    let family = history.model.family();
+    if family.layer(token.layer)? != history.layer {
+      return Err("Incompatible layer or KV history".into());
+    }
+    let shared = token.layer != history.layer.owner;
+    let (heads, width) = (history.layer.heads, history.layer.width);
     let capacity = history.capacity;
-    // The Qwen rotary table covers only 64 of 256 channels.
-    let shape = match history.kind {
-      Attention::Qwen if token.layer < 32 && token.layer % 4 == 3 => Some((super::QWEN_WIDTH, 64)),
-      Attention::MoeLocal | Attention::MoeGlobal
-        if Attention::moe(token.layer)? == history.kind =>
-      {
-        Some((super::MOE_WIDTH, width))
-      }
-      _ => None,
-    };
-    if let Some((hidden, rotary)) = shape {
+    let hidden = family.dimensions().hidden;
+    if matches!(history.model, TextModel::Qwen35 | TextModel::Gemma4Moe) {
+      // The Qwen rotary table covers only 64 of 256 channels.
+      let rotary = if family.qwen() {
+        QWEN35_ROTARY_WIDTH
+      } else {
+        width
+      };
       if shared
         || rows != 1
         || valid != 1
@@ -60,51 +53,31 @@ impl Chunk {
       {
         return Err("Invalid grouped M1 history or row".into());
       }
-      return Ok(Self {
-        window: history.kind.window(capacity),
-        position,
-        rows,
-        valid,
-        width,
-        shared,
-        capacity,
-        heads,
-        hidden,
-      });
-    }
-    let unified = matches!(
-      history.kind,
-      Attention::UnifiedLocal | Attention::UnifiedGlobal
-    );
-    let (kind, owner) = if unified {
-      (Attention::unified(token.layer)?, token.layer)
     } else {
-      Attention::gemma(token.layer)?
-    };
-    let hidden = if unified { UNIFIED_WIDTH } else { GEMMA_WIDTH };
-    let valid_shape = if unified {
-      capacity >= 512 && matches!(rows, 1 | 64 | 128)
-    } else {
-      e4b_rows(capacity, rows)
-    };
-    if (kind, owner) != (history.kind, history.owner)
-      || !valid_shape
-      || !(1..=rows).contains(&valid)
-      || position > capacity - rows
-      || position % rows != 0
-      || history.cache.occupied() != position + if shared { valid } else { 0 }
-    {
-      return Err("Incompatible Gemma chunk or out-of-order KV history".into());
-    }
-    if token.hidden.len() != rows * hidden
-      || token.sin.len() != rows * width
-      || token.cos.len() != rows * width
-      || token.ple.map(<[u16]>::len) != (!unified).then_some(rows * PLE_WIDTH)
-    {
-      return Err("Unexpected Gemma chunk inputs".into());
+      let unified = history.model == TextModel::Gemma4Unified;
+      let valid_shape = if unified {
+        capacity >= 512 && matches!(rows, 1 | 64 | 128)
+      } else {
+        e4b_rows(capacity, rows)
+      };
+      if !valid_shape
+        || !(1..=rows).contains(&valid)
+        || position > capacity - rows
+        || position % rows != 0
+        || history.cache.occupied() != position + if shared { valid } else { 0 }
+      {
+        return Err("Incompatible Gemma chunk or out-of-order KV history".into());
+      }
+      if token.hidden.len() != rows * hidden
+        || token.sin.len() != rows * width
+        || token.cos.len() != rows * width
+        || token.ple.map(<[u16]>::len) != (!unified).then_some(rows * PLE_WIDTH)
+      {
+        return Err("Unexpected Gemma chunk inputs".into());
+      }
     }
     Ok(Self {
-      window: kind.window(capacity),
+      window: history.window(),
       position,
       rows,
       valid,
@@ -320,21 +293,8 @@ fn pack_history(keys: &[u16], values: &[u16], heads: usize) -> Vec<u16> {
   packed
 }
 
-/// Use one graph per layer and visit consecutive chunks starting at position
-/// zero. Only the final chunk may have fewer valid tokens than compiled rows.
-pub fn step(
-  history: &mut History,
-  graph: &Graph,
-  token: AttentionToken<'_>,
-  rows: usize,
-  valid: usize,
-  packed: bool,
-) -> Result<Vec<u16>> {
-  step_with_sync(history, graph, token, rows, valid, packed, true)
-}
-
 /// Pass `ranged=false` to initialize a different graph at a phase boundary.
-pub fn step_with_sync(
+pub(super) fn step_with_sync(
   history: &mut History,
   graph: &Graph,
   token: AttentionToken<'_>,
@@ -362,9 +322,9 @@ mod tests {
   #[test]
   fn e4b_c512_owner_and_reader_agree_on_a_partial_fourth_chunk() {
     for layer in [22, 23, 24, 29] {
-      let (kind, owner) = Attention::gemma(layer).unwrap();
-      let (heads, width) = kind.dimensions();
-      let mut history = History::new(kind, owner, 512).unwrap();
+      let owner = TextModel::Gemma4.family().layer(layer).unwrap().owner;
+      let mut history = History::new(TextModel::Gemma4, owner, 512).unwrap();
+      let (heads, width) = (history.layer.heads, history.layer.width);
       let shared = layer != owner;
       let row = vec![1; heads * width];
       for _ in 0..384 + usize::from(shared) {
@@ -400,9 +360,8 @@ mod tests {
   #[test]
   fn unified_tail_keeps_only_real_rows_and_all_live_lanes() {
     for layer in [0, 5] {
-      let kind = Attention::unified(layer).unwrap();
-      let (heads, width) = kind.dimensions();
-      let mut history = History::new(kind, layer, 512).unwrap();
+      let mut history = History::new(TextModel::Gemma4Unified, layer, 512).unwrap();
+      let (heads, width) = (history.layer.heads, history.layer.width);
       let hidden = vec![0; 128 * UNIFIED_WIDTH];
       let angles = vec![0; 128 * width];
       let row = vec![7; heads * width];
@@ -448,14 +407,14 @@ mod tests {
 
   #[test]
   fn local_and_global_windows_use_absolute_query_positions() {
-    for kind in [
-      Attention::GemmaLocal,
-      Attention::MoeLocal,
-      Attention::UnifiedLocal,
-      Attention::GemmaGlobal,
-      Attention::Qwen,
+    for (model, index) in [
+      (TextModel::Gemma4, 0),
+      (TextModel::Gemma4Moe, 0),
+      (TextModel::Gemma4Unified, 0),
+      (TextModel::Gemma4, 5),
+      (TextModel::Qwen35, 3),
     ] {
-      let window = kind.window(2048);
+      let window = History::new(model, index, 2048).unwrap().window();
       for position in [384, 512, 896, 1024, 1920] {
         for shared in [false, true] {
           let mut chunk = Chunk {
@@ -553,8 +512,8 @@ mod tests {
 
   #[test]
   fn packed_and_separate_outputs_commit_identical_live_heads() {
-    let mut packed = History::new(Attention::GemmaLocal, 22, CAPACITY).unwrap();
-    let mut split = History::new(Attention::GemmaLocal, 22, CAPACITY).unwrap();
+    let mut packed = History::new(TextModel::Gemma4, 22, CAPACITY).unwrap();
+    let mut split = History::new(TextModel::Gemma4, 22, CAPACITY).unwrap();
     let chunk = Chunk {
       window: CAPACITY,
       heads: HEADS,

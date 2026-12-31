@@ -1,12 +1,11 @@
 use super::super::sdk::*;
 use super::super::weights::CHUNK_LIMIT;
 use super::super::{
-  add_tensor, read_tensor, upload_tensor, Context, DataType::*, Graph, Result, TensorBinding,
-  TensorId, TensorReadback, TensorSpec, WeightRecord, WeightStore,
+  add_tensor, read_tensor, read_tensor_region_into, upload_tensor, Context, DataType::*, Graph,
+  Result, TensorBinding, TensorId, TensorReadback, TensorSpec, WeightRecord, WeightStore,
 };
 use super::{GraphBuilder, LinearBackend, Op, Tensor};
 use specferry_inference::sdk_timing::SdkScope;
-use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VocabularyLookup {
@@ -15,13 +14,8 @@ pub enum VocabularyLookup {
   GatherNd,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SamplingOptions {
-  pub enabled: bool,
-  pub seed: u32,
-}
-
 impl GraphBuilder {
+  #[cfg(feature = "device-checks")]
   pub fn multinomial(&self, input: Tensor, seed: Tensor, count: usize) -> Result<Tensor> {
     if input.spec.shape.len() != 2
       || !matches!(input.spec.dtype, Float16 | Float32)
@@ -123,6 +117,7 @@ pub fn greedy_token(g: &GraphBuilder, logits: &[Tensor], rows: usize) -> Result<
 struct Lookup {
   builder: GraphBuilder,
   index: Tensor,
+  output: Tensor,
 }
 
 impl Lookup {
@@ -130,16 +125,21 @@ impl Lookup {
     context: &Context,
     table: &TensorBinding,
     spec: TensorSpec,
-    destination: TensorBinding,
+    destination: Option<TensorBinding>,
     op: VocabularyLookup,
+    count: usize,
   ) -> Result<Self> {
     let builder = GraphBuilder::new(context, 3, 1, None)?;
     let index = builder.tensor(match op {
-      VocabularyLookup::Gather => TensorSpec::new(Int32, [1]),
-      VocabularyLookup::GatherNd => TensorSpec::new(Int32, [1, 1]),
+      VocabularyLookup::Gather => TensorSpec::new(Int32, [count]),
+      VocabularyLookup::GatherNd => TensorSpec::new(Int32, [1, count]),
     })?;
     let values = builder.bind(table, spec)?;
-    let output = builder.bind(&destination, TensorSpec::new(Float16, [spec.shape[0], 1]))?;
+    let rows = TensorSpec::new(Float16, [spec.shape[0], count]);
+    let output = match destination {
+      Some(dest) => builder.bind(&dest, rows)?,
+      None => builder.tensor(rows)?,
+    };
     match op {
       VocabularyLookup::Gather => builder.gather_into(values, index, 1, output)?,
       VocabularyLookup::GatherNd => {
@@ -147,7 +147,11 @@ impl Lookup {
       }
     }
     builder.compile(&[values, index], &[output])?;
-    Ok(Self { builder, index })
+    Ok(Self {
+      builder,
+      index,
+      output,
+    })
   }
 
   fn run(&self, indices: &[u8]) -> Result<()> {
@@ -157,6 +161,7 @@ impl Lookup {
 }
 
 pub struct Vocabulary {
+  prefill: Vec<Lookup>,
   lookups: Vec<Lookup>,
   storage: Graph,
   blocks: Vec<Tensor>,
@@ -164,6 +169,7 @@ pub struct Vocabulary {
   rows: usize,
   width: usize,
   block_rows: usize,
+  batch: usize,
 }
 
 impl Vocabulary {
@@ -203,11 +209,13 @@ impl Vocabulary {
         context,
         &storage.binding(id),
         spec,
-        storage.binding(output),
+        Some(storage.binding(output)),
         op,
+        1,
       )?);
     }
     Ok(Self {
+      prefill: Vec::new(),
       lookups,
       storage,
       blocks,
@@ -215,6 +223,7 @@ impl Vocabulary {
       rows,
       width,
       block_rows,
+      batch: 0,
     })
   }
 
@@ -232,6 +241,75 @@ impl Vocabulary {
     let _role = SdkScope::new("role", "embedding.lookup");
     let (shard, local) = self.locate(token)?;
     self.lookups[shard].run(&local.to_le_bytes())
+  }
+
+  pub fn enable_prefill(&mut self, context: &Context, batch: usize) -> Result<()> {
+    if self.batch != 0 || batch < 2 {
+      return Err("invalid batched vocabulary setup".into());
+    }
+    self.prefill = self
+      .blocks
+      .iter()
+      .map(|block| {
+        Lookup::new(
+          context,
+          &self.storage.binding(block.id),
+          block.spec,
+          None,
+          VocabularyLookup::GatherNd,
+          batch,
+        )
+      })
+      .collect::<Result<_>>()?;
+    self.batch = batch;
+    Ok(())
+  }
+
+  pub fn lookup_prompt(&self, tokens: &[i32]) -> Result<Vec<u8>> {
+    if self.batch == 0 {
+      return Err("batched vocabulary lookup is not configured".into());
+    }
+    let mut shards = vec![Vec::new(); self.blocks()];
+    for (index, &token) in tokens.iter().enumerate() {
+      let (shard, local) = self.locate(token)?;
+      shards[shard].push((index, local));
+    }
+    let stride = self.width * 2;
+    let mut result = vec![
+      0;
+      tokens
+        .len()
+        .checked_mul(stride)
+        .ok_or("prompt size overflow")?
+    ];
+    let mut ids = vec![0; self.batch * 4];
+    let mut data = Vec::new();
+    for (shard, rows) in shards.iter().enumerate() {
+      for chunk in rows.chunks(self.batch) {
+        if chunk.len() == 1 {
+          self.lookup(tokens[chunk[0].0])?;
+          data = read_tensor(&self.storage, self.output, TensorReadback::MappedHost)?;
+        } else {
+          ids.fill(0);
+          for (word, (_, local)) in ids.chunks_exact_mut(4).zip(chunk) {
+            word.copy_from_slice(&local.to_le_bytes());
+          }
+          let group = &self.prefill[shard];
+          group.run(&ids)?;
+          read_tensor_region_into(
+            &group.builder.graph,
+            group.output.id,
+            [0, 0],
+            [self.width, chunk.len()],
+            &mut data,
+          )?;
+        }
+        for (&(index, _), row) in chunk.iter().zip(data.chunks_exact(stride)) {
+          result[index * stride..(index + 1) * stride].copy_from_slice(row);
+        }
+      }
+    }
+    Ok(result)
   }
 
   pub fn embedding(&self) -> TensorBinding {
@@ -272,7 +350,6 @@ impl Vocabulary {
 
 struct ProjectionGroup {
   builder: GraphBuilder,
-  logits: Vec<Tensor>,
   score: Tensor,
   token: Tensor,
 }
@@ -319,12 +396,11 @@ impl ProjectionGroup {
     let best = g.argmax(scores, 0)?;
     let score = g.gather(scores, best, 0)?;
     let token = g.gather(tokens, best, 0)?;
-    let mut outputs = logits.clone();
+    let mut outputs = logits;
     outputs.extend([score, token]);
     g.compile(&inputs, &outputs)?;
     Ok(Self {
       builder: g,
-      logits,
       score,
       token,
     })
@@ -335,11 +411,8 @@ pub struct VocabularyHead {
   // Selection retains group outputs. Release this consumer before its producers.
   builder: GraphBuilder,
   groups: Vec<ProjectionGroup>,
-  logits: Vec<Tensor>,
   rows: usize,
-  seed: Option<(Tensor, u32)>,
   token: Tensor,
-  draws: Cell<u32>,
 }
 
 impl VocabularyHead {
@@ -347,15 +420,13 @@ impl VocabularyHead {
     context: &Context,
     table: &Vocabulary,
     source: &TensorBinding,
-    sampling: SamplingOptions,
     backend: LinearBackend,
     blocks_per_graph: usize,
   ) -> Result<Self> {
     let n = table.blocks();
     let rows = table.rows();
-    let draws = Cell::new(0);
     if blocks_per_graph != 0 {
-      if sampling.enabled || backend != LinearBackend::FullyConnected || blocks_per_graph != 8 {
+      if backend != LinearBackend::FullyConnected || blocks_per_graph != 8 {
         return Err("split head requires greedy shared FCL groups of eight blocks".into());
       }
       let g = GraphBuilder::new(context, 64, 32, None)?;
@@ -382,48 +453,26 @@ impl VocabularyHead {
       return Ok(Self {
         builder: g,
         groups,
-        logits: vec![],
         rows,
-        seed: None,
         token,
-        draws,
       });
     }
     let g = GraphBuilder::new(context, n * 16 + 8, n * 12 + 4, None)?;
-    let (mut inputs, logits) = project_blocks(&g, table, source, 0..n, backend)?;
-    let (token, seed) = if sampling.enabled {
-      let values = g.convert(concatenate(&g, &logits)?, Float32)?;
-      let seed = g.tensor(TensorSpec::new(Int32, [4]))?;
-      inputs.push(seed);
-      (g.multinomial(values, seed, 1)?, Some((seed, sampling.seed)))
-    } else {
-      (greedy_token(&g, &logits, table.block_rows())?, None)
-    };
-    let mut outputs = logits.clone();
+    let (inputs, mut outputs) = project_blocks(&g, table, source, 0..n, backend)?;
+    let token = greedy_token(&g, &outputs, table.block_rows())?;
+    // Keep the logits as explicit graph outputs in the SDK's original port order.
     outputs.push(token);
     g.compile(&inputs, &outputs)?;
     Ok(Self {
       builder: g,
       groups: vec![],
-      logits,
       rows,
-      seed,
       token,
-      draws,
     })
   }
 
   pub fn select(&self, readback: TensorReadback) -> Result<i32> {
     let _role = SdkScope::new("role", "lm-head-selection");
-    if let Some((tensor, seed)) = self.seed {
-      if self.draws.get() == u32::MAX {
-        return Err("sampling draw counter exhausted".into());
-      }
-      let mut bytes = [0; 16];
-      bytes[..4].copy_from_slice(&seed.to_le_bytes());
-      bytes[4..8].copy_from_slice(&self.draws.get().to_le_bytes());
-      upload_tensor(&self.builder.graph, tensor.id, &bytes)?;
-    }
     for group in &self.groups {
       group.builder.run()?;
     }
@@ -433,28 +482,6 @@ impl VocabularyHead {
     if token < 0 || token as usize >= self.rows {
       return Err("head returned a token outside the vocabulary".into());
     }
-    if self.seed.is_some() {
-      self.draws.set(self.draws.get() + 1);
-    }
     Ok(token)
-  }
-
-  pub fn reset(&self) {
-    self.draws.set(0)
-  }
-
-  pub fn read_logits(&self) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(self.rows * 2);
-    let mut append = |graph: &Graph, parts: &[Tensor]| -> Result<()> {
-      for tensor in parts {
-        bytes.extend(read_tensor(graph, tensor.id, TensorReadback::SdkCopy)?);
-      }
-      Ok(())
-    };
-    for group in &self.groups {
-      append(&group.builder.graph, &group.logits)?;
-    }
-    append(&self.builder.graph, &self.logits)?;
-    Ok(bytes)
   }
 }

@@ -2,8 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const WIDTH: usize = 1024;
-const VOCABULARY: usize = 248320;
+const WIDTH: usize = QWEN35_08B.hidden;
 const SELECTOR: &str = "history_shift_weights";
 
 impl Graph {
@@ -60,7 +59,7 @@ impl Graph {
       json!({"axis":1,"keepdims":1}),
     );
     self.cast("id64", "id", INT32);
-    self.output("logits", HALF, &[1, VOCABULARY]);
+    self.output("logits", HALF, &[1, QWEN35_08B.vocabulary as usize]);
     self.output("id", INT32, &[1, 1]);
     Ok(self)
   }

@@ -1,15 +1,15 @@
 //! Gemma4-12B. Admit the whole mixed placement before opening any graph.
 use super::{benchmark, Gemma, Graphs, Options, Snapshot};
+use specferry_inference::text::{
+  rk1828::{TextModel, TextProfile, M1_HEADS, UNIFIED_SPLIT_HEADS},
+  GEMMA4_12B,
+};
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::runtime::{
   generation::Mode,
   package::{numbers, open, requests, FOUR_CARD_ORDER},
   requests::RequestOptions,
   Result,
-};
-use specferry_rk1828::text::{
-  profile::{Precision, TextProfile},
-  TextModel,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -46,11 +46,7 @@ impl Placement {
     let rows = width.parse()?;
     let deployment = TextProfile::parse(identity)?;
     let shape_pair = profile == ["pair4"];
-    if deployment.model != TextModel::Gemma4Unified
-      || !(deployment.supports_wide(rows)
-        || (shape_pair
-          && deployment.capacity >= 512
-          && matches!(deployment.precision, Precision::W6A16 | Precision::W8A16)))
+    if !deployment.supports_unified(rows, shape_pair)
       || !matches!(*mode, "prefill" | "generate")
       || !matches!(*layout, "packed" | "separate")
     {
@@ -59,8 +55,8 @@ impl Placement {
     let prefill_only = *mode == "prefill";
     let resident = !profile.is_empty();
     let head_count = match profile {
-      [] | ["resident4"] | ["pair4"] => 4,
-      ["resident8"] => 8,
+      [] | ["resident4"] | ["pair4"] => M1_HEADS,
+      ["resident8"] => UNIFIED_SPLIT_HEADS,
       _ => return Err("Unknown placement profile".into()),
     };
     if resident && (rows != 128 || prefill_only || *layout != "packed") {
@@ -110,7 +106,7 @@ impl Placement {
       count += 1;
     }
     let mut wide_per_card = [0; 4];
-    for i in 0..48 {
+    for i in 0..GEMMA4_12B.layers {
       let name = format!("layer-{i:02}/attention");
       let wide = graphs.get(&format!("wide/{name}"));
       let single = graphs.get(&name);
@@ -130,7 +126,15 @@ impl Placement {
     if count != graphs.len() || (!shape_pair && wide_count == 0) {
       return Err("Unexpected graph set or missing wide layers".into());
     }
-    if resident && !shape_pair && wide_per_card != [if head_count == 8 { 12 } else { 11 }; 4] {
+    if resident
+      && !shape_pair
+      && wide_per_card
+        != [if head_count == UNIFIED_SPLIT_HEADS {
+          12
+        } else {
+          11
+        }; 4]
+    {
       return Err("Unexpected resident layer count".into());
     }
     Ok(Self {

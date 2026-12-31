@@ -4,10 +4,11 @@ pub mod mixed;
 pub use generate::{generate, USAGE};
 
 use crate::runtime::{metrics, Result};
+use specferry_inference::text::QWEN35_08B;
 use std::fmt::Write;
 
-const WIDTH: usize = 1024;
-const VOCABULARY: usize = 248320;
+const WIDTH: usize = QWEN35_08B.hidden;
+const VOCABULARY: usize = QWEN35_08B.vocabulary as usize;
 const STOPS: [u32; 2] = [248044, 248046];
 const GIB: u64 = 1 << 30;
 

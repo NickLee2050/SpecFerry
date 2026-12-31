@@ -201,7 +201,7 @@ impl Delta {
       .as_ref()
       .ok_or("missing DeltaNet prefill graph")?;
     let width = block.input.spec.shape[1];
-    if count != width {
+    if count != width && !(width == 32 && count == 16 && self.position == 0) {
       return Err("invalid DeltaNet block length".into());
     }
     let rows = block.run(input)?;

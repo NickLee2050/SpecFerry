@@ -2,10 +2,8 @@
 pub mod bundle;
 pub mod compiled;
 mod defaults;
-pub mod download;
 pub mod ep;
 pub use defaults::generation_defaults;
-pub mod opt;
 pub mod qwen;
 pub use specferry_supervise::np101::identity;
 pub mod reference;

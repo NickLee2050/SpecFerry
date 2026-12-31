@@ -284,14 +284,14 @@ fn dispatch(args: &[OsString]) -> Result<Option<Value>> {
   if action == "watchdog" {
     return super::watchdog::dispatch(&packet).map(Some);
   }
+  let doc = &packet["manifest"];
+  let manifest = Manifest::parse(doc)?;
   let state = Path::new(STATE);
   if action == "stage" {
     idle(false)?;
     fs::create_dir_all(state)?;
   }
   direct(state)?;
-  let doc = &packet["manifest"];
-  let manifest = Manifest::parse(doc)?;
   let root = Path::new(
     packet["remote_bundle"]
       .as_str()

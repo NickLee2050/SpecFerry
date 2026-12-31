@@ -1,5 +1,6 @@
 //! Transform the pinned Qwen IO and rotary expressions without decoding weight data.
 use super::*;
+use specferry_inference::text::QWEN35_ROTARY_WIDTH;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize)]
@@ -21,9 +22,14 @@ impl Graph {
       ("present", self.outputs, &mut axes.outputs),
     ] {
       let mut expected = BTreeMap::new();
-      for layer in (3..24).step_by(4) {
+      for layer in 0..QWEN35_08B.layers {
+        let spec = Family::QwenSmall.layer(layer)?;
+        if spec.heads == 0 {
+          continue;
+        }
+        let shape = [spec.heads, capacity, spec.width];
         for field in ["key", "value"] {
-          expected.insert(format!("L{layer}_{kind}_{field}"), ([2, capacity, 256], 1));
+          expected.insert(format!("L{layer}_{kind}_{field}"), (shape, 1));
         }
       }
       if kind == "past" {
@@ -214,7 +220,7 @@ impl Graph {
     if replacements.len() != 2 {
       return Err("Expected both Q and K rotary operations".into());
     }
-    self.constant("rope_half_widths", "i8", [32, 32]);
+    self.constant("rope_half_widths", "i8", [QWEN35_ROTARY_WIDTH / 2; 2]);
     for n in original {
       if let Some(nodes) = replacements.remove(&n.origin) {
         self.nodes.extend(nodes);

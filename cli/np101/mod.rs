@@ -15,7 +15,7 @@ use std::path::Path;
 pub enum Action {
   /// Run one bounded, explicitly selected NP101 EP probe.
   Check(check::Check),
-  /// Validate a prepared generation request and run it with the EP supervisor.
+  /// Validate a prepared Qwen generation request and run it with the EP supervisor.
   Ep(crate::deploy::np101::ep::Run),
   /// Stage or reverify an NP101 SoC deployment without running a model.
   Deploy(soc::Deploy),
@@ -56,6 +56,33 @@ mod tests {
   struct Command {
     #[command(subcommand)]
     action: Action,
+  }
+
+  #[test]
+  fn ep_requires_a_graph_package_and_rejects_retired_commands() {
+    let ep = [
+      "np101",
+      "ep",
+      "--deployment",
+      "w",
+      "--request",
+      "r",
+      "--output",
+      "out",
+    ];
+    assert!(Command::try_parse_from(ep).is_err());
+    let ep = ep
+      .into_iter()
+      .chain(["--package", "model", "--prepare-only"]);
+    assert!(Command::try_parse_from(ep.clone()).is_ok());
+    assert!(Command::try_parse_from(ep.chain(["--family", "opt"])).is_err());
+    for args in [
+      &["opt", "--fixture", "f"][..],
+      &["compiled-model", "--deployment", "w", "--request", "r"],
+    ] {
+      let check = ["np101", "check", "--output", "out"];
+      assert!(Command::try_parse_from(check.into_iter().chain(args.iter().copied())).is_err());
+    }
   }
 
   #[test]

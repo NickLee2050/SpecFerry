@@ -2,26 +2,24 @@
 //! The caller owns placement and the supervised graph lifetime.
 
 mod model;
-pub mod profile;
-pub mod rows;
-pub use model::gemma;
-pub use model::{QwenPipeline, Schedule, TextDecoder, TextModel};
-// Existing users can migrate without changing their deployment command.
-pub use model::TextDecoder as DenseModel;
+mod rows;
+pub use model::{gemma, QwenPipeline, Schedule, TextDecoder};
 
 use crate::fp16::{from_float, to_float};
 use crate::graph::{Graph, TensorLayout};
 use crate::qwen4_delta::{DeltaM1, DeltaTeam};
 use crate::runtime::kv::AttentionCache;
 use crate::runtime::Result;
+use specferry_inference::text::{
+  rk1828::{supported_capacity, TextModel},
+  Layer, E4B_PLE_WIDTH as PLE_WIDTH, GEMMA4_12B, GEMMA4_E4B, QWEN35_9B,
+};
 
 const LANES: usize = 16;
-const QWEN_WIDTH: usize = 4096;
-const GEMMA_WIDTH: usize = 2560;
-const UNIFIED_WIDTH: usize = 3840;
-const MOE_WIDTH: usize = 2816;
-const PLE_WIDTH: usize = 256;
-const GEMMA_LAYERS: usize = 42;
+const QWEN_WIDTH: usize = QWEN35_9B.hidden;
+const GEMMA_WIDTH: usize = GEMMA4_E4B.hidden;
+const UNIFIED_WIDTH: usize = GEMMA4_12B.hidden;
+const GEMMA_LAYERS: usize = GEMMA4_E4B.layers;
 
 fn row(graph: &Graph, name: &str, values: &[u16]) -> Result<()> {
   if values.iter().any(|v| v & 0x7c00 == 0x7c00) {
@@ -59,16 +57,7 @@ fn result(graph: &Graph, width: usize) -> Result<Vec<u16>> {
 }
 
 /// Both graphs must belong to the same layer as the FP32 weights in state.
-pub fn qwen_delta(
-  projection: &Graph,
-  output: &Graph,
-  state: &mut DeltaM1,
-  hidden: &[u16],
-) -> Result<Vec<u16>> {
-  qwen_delta_with_team(projection, output, state, hidden, None)
-}
-
-fn qwen_delta_with_team(
+fn qwen_delta(
   projection: &Graph,
   output: &Graph,
   state: &mut DeltaM1,
@@ -100,7 +89,7 @@ fn qwen_delta_with_team(
 }
 
 /// Scaled main embedding and unscaled per-layer table row for the current token.
-pub fn gemma_inputs(graph: &Graph, hidden: &[u16], table: &[u16]) -> Result<Vec<u16>> {
+fn gemma_inputs(graph: &Graph, hidden: &[u16], table: &[u16]) -> Result<Vec<u16>> {
   row(graph, "hidden", hidden)?;
   row(graph, "table", table)?;
   graph.run()?;
@@ -112,111 +101,46 @@ pub fn gemma_inputs(graph: &Graph, hidden: &[u16], table: &[u16]) -> Result<Vec<
   )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attention {
-  Qwen,
-  GemmaLocal,
-  GemmaGlobal,
-  MoeLocal,
-  MoeGlobal,
-  UnifiedLocal,
-  UnifiedGlobal,
-}
-
-impl Attention {
-  // The current token is one of the W visible keys. Storage and RoPE
-  // positions remain absolute so later readers see the original prefix.
-  fn window(self, capacity: usize) -> usize {
-    match self {
-      Self::GemmaLocal => 512,
-      Self::UnifiedLocal | Self::MoeLocal => 1024,
-      _ => capacity,
-    }
-  }
-
-  fn dimensions(self) -> (usize, usize) {
-    match self {
-      Self::Qwen => (4, 256),
-      Self::GemmaLocal => (2, 256),
-      Self::GemmaGlobal | Self::MoeGlobal => (2, 512),
-      Self::MoeLocal | Self::UnifiedLocal => (8, 256),
-      Self::UnifiedGlobal => (1, 512),
-    }
-  }
-
-  fn unified(index: usize) -> Result<Self> {
-    if index >= 48 {
-      return Err("Invalid Gemma4-12B layer".into());
-    }
-    Ok(if index % 6 == 5 {
-      Self::UnifiedGlobal
-    } else {
-      Self::UnifiedLocal
-    })
-  }
-
-  fn moe(index: usize) -> Result<Self> {
-    if index >= 30 {
-      return Err("Invalid Gemma MoE layer".into());
-    }
-    Ok(if index % 6 == 5 {
-      Self::MoeGlobal
-    } else {
-      Self::MoeLocal
-    })
-  }
-
-  pub fn gemma(index: usize) -> Result<(Self, usize)> {
-    if index >= GEMMA_LAYERS {
-      return Err("Invalid Gemma layer".into());
-    }
-    let (kind, last) = if index % 6 == 5 {
-      (Self::GemmaGlobal, 23)
-    } else {
-      (Self::GemmaLocal, 22)
-    };
-    Ok((kind, index.min(last)))
-  }
-}
-
 /// The extra row lets a shared layer read the final producer update even at capacity.
-pub struct History {
-  kind: Attention,
-  owner: usize,
+struct History {
+  model: TextModel,
+  layer: Layer,
   capacity: usize,
   cache: AttentionCache,
 }
 
 impl History {
-  pub fn new(kind: Attention, owner: usize, capacity: usize) -> Result<Self> {
-    let valid = match kind {
-      Attention::Qwen => owner < 32 && owner % 4 == 3,
-      Attention::MoeLocal | Attention::MoeGlobal => Attention::moe(owner)? == kind,
-      Attention::UnifiedLocal | Attention::UnifiedGlobal => Attention::unified(owner)? == kind,
-      _ => Attention::gemma(owner)? == (kind, owner),
-    };
-    if !valid || !matches!(capacity, 128 | 512 | 1024 | 2048) {
+  fn new(model: TextModel, owner: usize, capacity: usize) -> Result<Self> {
+    let layer = model.family().layer(owner)?;
+    if layer.heads == 0 || layer.owner != owner || !supported_capacity(capacity) {
       return Err("Unexpected dense history owner or capacity".into());
     }
-    let (heads, width) = kind.dimensions();
     Ok(Self {
-      kind,
-      owner,
+      model,
+      layer,
       capacity,
-      cache: AttentionCache::new(capacity + 1, heads, width, LANES)?,
+      cache: AttentionCache::new(capacity + 1, layer.heads, layer.width, LANES)?,
     })
   }
 
-  pub fn reset(&mut self) {
+  // The current token is one of the W visible keys. Storage and RoPE positions stay absolute.
+  fn window(&self) -> usize {
+    if self.layer.kind == "sliding_attention" {
+      self.model.family().window().unwrap_or(self.capacity)
+    } else {
+      self.capacity
+    }
+  }
+
+  fn reset(&mut self) {
     self.cache.reset();
   }
 
   fn shared(&self, layer: usize, position: usize) -> Result<bool> {
-    let shared = layer != self.owner;
+    let shared = layer != self.layer.owner;
     if position >= self.capacity
       || self.cache.occupied() != position + usize::from(shared)
-      || (shared
-        && (self.kind == Attention::Qwen || Attention::gemma(layer)? != (self.kind, self.owner)))
+      || (shared && self.model.family().layer(layer)? != self.layer)
     {
       return Err("Missing, stale or incompatible attention history".into());
     }
@@ -227,21 +151,17 @@ impl History {
     let (keys, values, mask) = self.cache.inputs()?;
     let mut mask = mask[..self.capacity * LANES].to_vec();
     let end = self.cache.occupied() + usize::from(!shared);
-    let expired = end.saturating_sub(self.kind.window(self.capacity));
+    let expired = end.saturating_sub(self.window());
     for slot in mask[..expired * LANES].chunks_exact_mut(LANES) {
       slot[0] = from_float(-10_000.);
     }
     let mut n = keys.len();
     if !shared {
       // The producer graph appends the current token after the fixed-size prefix.
-      n -= self.kind.dimensions().1 * LANES;
+      n -= self.layer.width * LANES;
       mask[(self.capacity - 1) * LANES] = 0;
     }
     Ok((&keys[..n], &values[..n], mask))
-  }
-
-  pub fn step(&mut self, graph: &Graph, token: AttentionToken<'_>) -> Result<Vec<u16>> {
-    self.step_with_sync(graph, token, false)
   }
 
   fn step_with_sync(
@@ -251,7 +171,7 @@ impl History {
     ranged: bool,
   ) -> Result<Vec<u16>> {
     let shared = self.shared(token.layer, token.position)?;
-    let (heads, width) = self.kind.dimensions();
+    let Layer { heads, width, .. } = self.layer;
     let (keys, values, mask) = self.ports(shared)?;
     let slots = self.capacity - usize::from(!shared);
     for (name, data) in [("key", keys), ("value", values)] {
@@ -283,16 +203,14 @@ impl History {
     row(graph, "hidden", token.hidden)?;
     row(graph, "cos", token.cos)?;
     row(graph, "sin", token.sin)?;
-    let hidden_width = match (self.kind, token.ple) {
-      (Attention::Qwen, None) => QWEN_WIDTH,
-      (Attention::MoeLocal | Attention::MoeGlobal, None) => MOE_WIDTH,
-      (Attention::UnifiedLocal | Attention::UnifiedGlobal, None) => UNIFIED_WIDTH,
-      (Attention::GemmaGlobal | Attention::GemmaLocal, Some(ple)) => {
-        row(graph, "ple", ple)?;
-        GEMMA_WIDTH
+    match (self.model, token.ple) {
+      (TextModel::Gemma4, Some(ple)) => row(graph, "ple", ple)?,
+      (TextModel::Gemma4, None) | (_, Some(_)) => {
+        return Err("Incompatible per-layer input".into())
       }
-      _ => return Err("Incompatible per-layer input".into()),
-    };
+      (_, None) => (),
+    }
+    let hidden_width = self.model.family().dimensions().hidden;
     graph.run()?;
     let output = result(graph, hidden_width)?;
     if !shared {
@@ -305,13 +223,13 @@ impl History {
   }
 }
 
-pub struct AttentionToken<'a> {
-  pub layer: usize,
-  pub position: usize,
-  pub hidden: &'a [u16],
-  pub cos: &'a [u16],
-  pub sin: &'a [u16],
-  pub ple: Option<&'a [u16]>,
+struct AttentionToken<'a> {
+  layer: usize,
+  position: usize,
+  hidden: &'a [u16],
+  cos: &'a [u16],
+  sin: &'a [u16],
+  ple: Option<&'a [u16]>,
 }
 
 /// Explicit greedy override. Keep the first token ID on tied logits across ranges.
@@ -373,24 +291,22 @@ mod tests {
   #[test]
   fn unified_kv_geometry() {
     for i in [0, 5, 42, 47] {
-      let kind = Attention::unified(i).unwrap();
+      let history = History::new(TextModel::Gemma4Unified, i, 512).unwrap();
       assert_eq!(
-        kind.dimensions(),
+        (history.layer.heads, history.layer.width),
         if i % 6 == 5 { (1, 512) } else { (8, 256) }
       );
-      let history = History::new(kind, i, 512).unwrap();
       assert!(!history.shared(i, 0).unwrap());
     }
-    assert!(Attention::unified(48).is_err());
+    assert!(History::new(TextModel::Gemma4Unified, 48, 512).is_err());
   }
 
   #[test]
   fn moe_layers_own_their_history() {
     for layer in 0..30 {
-      let kind = Attention::moe(layer).unwrap();
+      let mut history = History::new(TextModel::Gemma4Moe, layer, 128).unwrap();
       let (heads, width) = if layer % 6 == 5 { (2, 512) } else { (8, 256) };
-      assert_eq!(kind.dimensions(), (heads, width));
-      let mut history = History::new(kind, layer, 128).unwrap();
+      assert_eq!((history.layer.heads, history.layer.width), (heads, width));
       let row = vec![1; width * heads];
       history.cache.append_row(&row, &row).unwrap();
       assert!(!history.shared(layer, 1).unwrap());
@@ -401,14 +317,14 @@ mod tests {
 
   #[test]
   fn decode_expires_only_local_keys_and_resets_before_reuse() {
-    for (kind, owner, window) in [
-      (Attention::GemmaLocal, 22, 512),
-      (Attention::UnifiedLocal, 0, 1024),
-      (Attention::MoeLocal, 0, 1024),
-      (Attention::Qwen, 3, 2048),
+    for (model, owner, window) in [
+      (TextModel::Gemma4, 22, 512),
+      (TextModel::Gemma4Unified, 0, 1024),
+      (TextModel::Gemma4Moe, 0, 1024),
+      (TextModel::Qwen35, 3, 2048),
     ] {
-      let mut bank = History::new(kind, owner, 2048).unwrap();
-      let (heads, width) = kind.dimensions();
+      let mut bank = History::new(model, owner, 2048).unwrap();
+      let Layer { heads, width, .. } = bank.layer;
       let row = vec![1; heads * width];
       for position in 0..2048 {
         let boundary = matches!(position, 511..=513 | 1023..=1025 | 2047);
@@ -420,7 +336,7 @@ mod tests {
           }
         }
         bank.cache.append_row(&row, &row).unwrap();
-        if boundary && kind == Attention::GemmaLocal {
+        if boundary && model == TextModel::Gemma4 {
           let (_, _, mask) = bank.ports(true).unwrap();
           for slot in 0..2048 {
             let live = slot <= position && slot + window > position;
@@ -438,12 +354,9 @@ mod tests {
 
   #[test]
   fn shared_layers_read_current_and_final_row_without_appending() {
-    for (kind, owner, consumer, wrong) in [
-      (Attention::GemmaLocal, 22, 24, 29),
-      (Attention::GemmaGlobal, 23, 41, 40),
-    ] {
-      let mut bank = History::new(kind, owner, 128).unwrap();
-      let (_, width) = kind.dimensions();
+    for (owner, consumer, wrong) in [(22, 24, 29), (23, 41, 40)] {
+      let mut bank = History::new(TextModel::Gemma4, owner, 128).unwrap();
+      let width = bank.layer.width;
       for position in 0..128 {
         assert!(bank.shared(consumer, position).is_err());
         assert!(!bank.shared(owner, position).unwrap());

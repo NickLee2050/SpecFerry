@@ -1,13 +1,16 @@
 //! NP101 Qwen execution contracts shared by host preparation and the device runner.
+use super::{qwen_delta_layer, QWEN35_08B, QWEN35_08B_INTERMEDIATE};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const LAYERS: usize = 24;
-pub const VOCABULARY: u32 = 248_320;
-pub const HIDDEN: usize = 1024;
-pub const INTERMEDIATE: usize = 3584;
-pub const DELTA_LAYERS: usize = 18;
+pub const MODEL_ID: &str = "Qwen/Qwen3.5-0.8B";
+pub const REVISION: &str = "2fc06364715b967f1860aea9cf38778875588b17";
+pub const LAYERS: usize = QWEN35_08B.layers;
+pub const VOCABULARY: u32 = QWEN35_08B.vocabulary;
+pub const HIDDEN: usize = QWEN35_08B.hidden;
+pub const INTERMEDIATE: usize = QWEN35_08B_INTERMEDIATE;
+pub const DELTA_LAYERS: usize = LAYERS - LAYERS / 4;
 pub const ATTENTION_ROWS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,11 +152,16 @@ impl Options {
     if !matches!(target, "soc" | "ep") {
       return Err("unknown Qwen target".into());
     }
-    if !matches!(delta, 1 | 8 | 16) || !matches!(ffn, 1 | 8 | 16) {
+    if !matches!(delta, 1 | 8 | 16 | 32) || !matches!(ffn, 1 | 8 | 16 | 32) {
       return Err("unsupported Qwen batch width".into());
     }
-    if delta > 1 && !(ffn == 8 && commit && fused && shared && mapped) {
-      return Err("blocked Qwen prefill requires fused FFN commits at width 8".into());
+    if (delta == 32) != (ffn == 32) {
+      return Err("Qwen M32 requires both DeltaNet and its FFN at width 32".into());
+    }
+    if delta > 1 && !((ffn == 8 || ffn == delta) && commit && fused && shared && mapped) {
+      return Err(
+        "blocked Qwen prefill requires fused FFN commits at width 8 or the mixer width".into(),
+      );
     }
     if commit && ffn == 1 {
       return Err("FFN state commit requires batched FFN".into());
@@ -194,7 +202,7 @@ impl Options {
   }
 
   pub fn attention_prefill(self) -> bool {
-    self.delta_batch_tokens == ATTENTION_ROWS
+    matches!(self.delta_batch_tokens, 16 | 32)
   }
 
   pub fn constant_limit(self) -> usize {
@@ -206,21 +214,36 @@ impl Options {
       * 1024
   }
 
-  /// An M16 mixer spans two M8 FFNs. The tail uses the single-step mixers.
-  pub fn next_rows(self, remaining: usize) -> usize {
-    if self.attention_prefill() && remaining >= ATTENTION_ROWS {
+  pub fn mixer_width(self, mixer: Mixer) -> usize {
+    physical_width(self.delta_batch_tokens, mixer)
+  }
+
+  pub fn ffn_width(self, mixer: Mixer) -> usize {
+    physical_width(self.ffn_batch_tokens, mixer)
+  }
+
+  /// A full M16 mixer may span two M8 FFNs. An initial partial M32 block
+  /// uses zero padding only when the recurrent and convolution states are empty.
+  pub fn next_rows(self, position: usize, remaining: usize) -> usize {
+    let width = self.delta_batch_tokens;
+    if width == 32 && position == 0 && remaining % 32 >= 16 {
       ATTENTION_ROWS
+    } else if self.attention_prefill() && remaining >= width {
+      width
     } else {
       self.ffn_batch_tokens.min(remaining)
     }
   }
 }
 
-pub fn validate_options(opts: &Value) -> Result<()> {
-  Options::preparation(opts).map(|_| ())
+fn physical_width(width: usize, mixer: Mixer) -> usize {
+  if width == 32 && mixer == Mixer::Attention {
+    ATTENTION_ROWS
+  } else {
+    width
+  }
 }
 
-#[path = "contracts.rs"]
 mod contracts;
 pub use contracts::*;
 
@@ -359,7 +382,7 @@ impl Components {
         .layer_types
         .iter()
         .enumerate()
-        .any(|(index, kind)| (*kind == Mixer::Attention) != (index % 4 == 3))
+        .any(|(index, kind)| (*kind == Mixer::Delta) != qwen_delta_layer(index))
     {
       return Err("complete Qwen model requires the fixed text deployment geometry".into());
     }
@@ -379,8 +402,30 @@ pub struct Request {
 }
 
 impl Request {
+  /// Check the inputs consumed by the runner against the published request.
+  pub fn check_inputs(&self, report: &Value) -> Result<()> {
+    let effective = &report["selection"]["effective"];
+    let bos = effective
+      .get("bos_token_id")
+      .ok_or("Missing Qwen BOS setting")?;
+    if report["options"] != json!(self.options)
+      || report["tokens"] != json!(self.prompt)
+      || report["capacity"] != self.config.capacity
+      || report["maximum"] != self.maximum
+      || report["repeats"] != self.repeats
+      || report["selection"]["mode"] != "greedy"
+      || effective["do_sample"] != false
+      || effective["max_new_tokens"] != self.maximum
+      || effective["eos_token_id"] != self.eos
+      || (*bos != self.bos && !(bos.is_null() && self.bos == 0))
+    {
+      return Err("Qwen request metadata disagrees with the execution files".into());
+    }
+    Ok(())
+  }
+
   pub fn read(directory: &std::path::Path, target: &str) -> Result<Self> {
-    use crate::session::{read_requests, RunSettings};
+    use crate::session::{read_requests, read_run_options};
     let read = |name| std::fs::read_to_string(directory.join(name));
     let config = Components::parse(&read("components.txt")?)?;
     config.validate_model()?;
@@ -404,7 +449,7 @@ impl Request {
       read_requests(&directory.join("tokens.txt"), vocabulary, config.capacity)?
         .try_into()
         .map_err(|_| "Expected one Qwen prompt")?;
-    let mut raw = RunSettings::open(directory)?.into_value();
+    let mut raw = read_run_options(directory)?;
     let pack_id = raw
       .as_object_mut()
       .and_then(|record| record.remove("pack_id"))
@@ -524,15 +569,15 @@ mod tests {
       (1, 4, false),
       (8, 8, true),
       (16, 8, true),
-      (16, 16, false),
+      (16, 16, true),
       (16, 32, false),
       (1, 32, false),
-      (32, 32, false),
+      (32, 32, true),
       (32, 8, false),
       (32, 16, false),
     ] {
       let raw = blocked(delta, ffn);
-      assert_eq!(validate_options(&raw).is_ok(), valid);
+      assert_eq!(Options::preparation(&raw).is_ok(), valid);
       let mut runtime = raw;
       runtime["head_backend"] = json!("shared-fcl-split");
       assert_eq!(Options::request(runtime.clone(), "soc", 128).is_ok(), valid);
@@ -545,10 +590,26 @@ mod tests {
   }
 
   #[test]
-  fn m16_uses_m8_ffn_for_partial_blocks() {
-    let options = Options::preparation(&blocked(16, 8)).unwrap();
-    assert_eq!(options.next_rows(48), 16);
-    assert_eq!(options.next_rows(15), 8);
-    assert_eq!(options.next_rows(7), 7);
+  fn mixed_width_uses_m16_attention_and_pads_only_initial_delta_state() {
+    let options = Options::preparation(&blocked(32, 32)).unwrap();
+    for mixer in [Mixer::Attention, Mixer::Delta] {
+      let width = if mixer == Mixer::Attention { 16 } else { 32 };
+      assert_eq!(options.mixer_width(mixer), width);
+      assert_eq!(options.ffn_width(mixer), width);
+    }
+    for (start, total, expected) in [
+      (0, 96, vec![32, 32, 32]),
+      (0, 83, vec![16, 32, 32, 3]),
+      (4, 83, vec![32, 32, 19]),
+    ] {
+      let mut offset = 0;
+      let mut blocks = Vec::new();
+      while offset < total {
+        let rows = options.next_rows(start + offset, total - offset);
+        blocks.push(rows);
+        offset += rows;
+      }
+      assert_eq!(blocks, expected);
+    }
   }
 }

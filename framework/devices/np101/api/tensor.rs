@@ -1,7 +1,6 @@
 use super::sdk::{self, check};
 use super::{dtype_bytes, DataType, Graph, Result, TensorSpec};
 use specferry_inference::sdk_timing::sdk_call;
-use std::cell::Cell;
 use std::ptr::{self, NonNull};
 
 pub type TensorId = u32;
@@ -17,34 +16,6 @@ pub struct TensorCopyBinding {
   pub source: TensorBinding,
   pub destination: TensorBinding,
   pub spec: TensorSpec,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TensorTransfers {
-  pub uploads: usize,
-  pub upload_bytes: usize,
-  pub reads: usize,
-  pub read_bytes: usize,
-}
-
-thread_local! {
-  static TRANSFERS: Cell<TensorTransfers> = Cell::default();
-}
-
-pub fn tensor_transfers() -> TensorTransfers {
-  TRANSFERS.get()
-}
-
-fn transferred(write: bool, bytes: usize) {
-  let mut stats = tensor_transfers();
-  if write {
-    stats.uploads += 1;
-    stats.upload_bytes += bytes;
-  } else {
-    stats.reads += 1;
-    stats.read_bytes += bytes;
-  }
-  TRANSFERS.set(stats);
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -303,7 +274,6 @@ pub fn upload_tensor(graph: &Graph, id: TensorId, data: &[u8]) -> Result<()> {
       "CopyDataToTensor",
     )
   })?;
-  transferred(true, data.len());
   Ok(())
 }
 
@@ -323,7 +293,6 @@ pub fn read_tensor(graph: &Graph, id: TensorId, method: TensorReadback) -> Resul
     sdk::vsi_nn_Free(data.as_ptr().cast());
     packed
   };
-  transferred(false, bytes);
   Ok(result)
 }
 
@@ -455,9 +424,7 @@ fn transfer(
       "unmap host tensor transfer",
     )
   })?;
-  copied?;
-  transferred(write, bytes);
-  Ok(())
+  copied
 }
 
 pub fn read_tensor_region(
