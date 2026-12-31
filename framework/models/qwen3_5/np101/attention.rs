@@ -1,9 +1,7 @@
-use super::{compiled::Block, Config};
+use super::{compiled::Block, Config, LayerSetup};
 use crate::api::*;
 use specferry_inference::fp16;
-use specferry_inference::text::np101::{
-  KvWrite, Layout, Options, Projections, ATTENTION_ROWS as ROWS,
-};
+use specferry_inference::text::np101::{KvWrite, Layout, Projections, ATTENTION_ROWS as ROWS};
 use DataType::{Float16 as F16, Float32 as F32, Int32 as I32};
 
 fn rotary_table(config: &Config, sine: bool) -> Vec<f32> {
@@ -54,27 +52,15 @@ struct Projection {
   gate: Tensor,
 }
 
-struct Setup<'a> {
-  context: &'a Context,
-  weights: &'a WeightStore,
-  config: &'a Config,
-  bank: &'a WeightBank,
-  layer: usize,
-  shared: bool,
-}
-
-impl Setup<'_> {
+impl LayerSetup<'_> {
   fn weight(&self, graph: &GraphBuilder, name: &str, shape: impl AsRef<[usize]>) -> Result<Tensor> {
     let name = format!("model.layers.{}.self_attn.{name}.weight", self.layer);
     let record = self.weights.find(&name)?;
-    graph.weight(
-      self.weights,
-      record,
-      TensorSpec::new(F16, shape.as_ref().to_vec()),
-    )
+    graph.weight(self.weights, record, TensorSpec::new(F16, shape.as_ref()))
   }
 
-  fn projection(&self, input: &TensorBinding, fused: bool) -> Result<Projection> {
+  fn projection(&self, input: &TensorBinding) -> Result<Projection> {
+    let fused = self.options.decoder_layout == Layout::FusedAttentionNorm;
     let (tensors, nodes) = if fused { (116, 92) } else { (100, 80) };
     let graph = GraphBuilder::new(self.context, tensors, nodes, Some(self.bank))?;
     let config = self.config;
@@ -90,7 +76,7 @@ impl Setup<'_> {
     };
     let project = |name, rows| -> Result<Tensor> {
       let weights = self.weight(&graph, name, [config.hidden, rows])?;
-      if self.shared {
+      if self.options.projections == Projections::SharedFcl {
         graph.fully_connected(incoming, weights, true, None)
       } else {
         graph.matmul(incoming, weights, [rows, 1], false, true)
@@ -153,7 +139,7 @@ impl Setup<'_> {
     let width = config.head_dim * config.query_heads;
     let matrix = self.weight(&graph, "o_proj", [width, config.hidden])?;
     let incoming = graph.reshape(gated, [width, 1])?;
-    if self.shared {
+    if self.options.projections == Projections::SharedFcl {
       graph.fully_connected(incoming, matrix, true, Some(output))?;
     } else {
       graph.matmul_into(incoming, matrix, output, false, true)?;
@@ -294,34 +280,21 @@ pub(super) struct Attention {
 
 impl Attention {
   pub fn new(
-    context: &Context,
-    weights: &WeightStore,
-    config: &Config,
-    layer: usize,
-    bank: &WeightBank,
-    options: Options,
+    setup: &LayerSetup<'_>,
     input: &TensorBinding,
     output: &TensorBinding,
   ) -> Result<Self> {
-    let setup = Setup {
-      context,
-      weights,
-      config,
-      layer,
-      bank,
-      shared: options.projections == Projections::SharedFcl,
-    };
-    let producer = setup.projection(input, options.decoder_layout == Layout::FusedAttentionNorm)?;
-    let mode = match options.kv_write_mode {
+    let producer = setup.projection(input)?;
+    let mode = match setup.options.kv_write_mode {
       KvWrite::Mapped => KvWriteMode::MappedHost,
       KvWrite::CopyGraph => KvWriteMode::CopyGraph,
     };
     let cache = KvCache::new(
-      context,
+      setup.context,
       &producer.builder.graph,
       producer.key.id,
       producer.value.id,
-      config.kv,
+      setup.config.kv,
       mode,
     )?;
     let reader = setup.reader(&producer, &cache, output)?;

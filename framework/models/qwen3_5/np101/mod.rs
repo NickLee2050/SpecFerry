@@ -8,13 +8,23 @@ mod model;
 
 use crate::api::*;
 pub use execution::{execute, Session};
-use specferry_inference::text::np101::Components;
+use specferry_inference::text::np101::{Components, Options};
 use std::ops::Deref;
 
 struct Config {
   components: Components,
   kv: KvSpec,
   delta: DeltaSpec,
+}
+
+/// Borrowed only during construction. The model owns the bank and all graph bindings.
+struct LayerSetup<'a> {
+  context: &'a Context,
+  weights: &'a WeightStore,
+  config: &'a Config,
+  bank: &'a WeightBank,
+  layer: usize,
+  options: Options,
 }
 
 impl Deref for Config {

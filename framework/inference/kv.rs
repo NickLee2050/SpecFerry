@@ -1,3 +1,6 @@
+/// Blocked keys, blocked values and the attention mask, in graph port order.
+pub type AttentionInputs<'a> = (&'a [u16], &'a [u16], &'a [u16]);
+
 /// Fixed-capacity FP16 KV storage for the one-token RK1828 attention graph.
 ///
 /// Each returned dense KV tensor holds the previously populated prefix and the
@@ -110,7 +113,7 @@ impl AttentionCache {
     Ok(())
   }
 
-  pub fn inputs(&self) -> Result<(&[u16], &[u16], &[u16]), String> {
+  pub fn inputs(&self) -> Result<AttentionInputs<'_>, String> {
     if self.occupied == self.capacity {
       return Err("Attention context capacity reached".into());
     }

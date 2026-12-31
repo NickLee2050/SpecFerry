@@ -17,7 +17,6 @@ pub const QWEN35_08B: Dimensions = Dimensions {
   hidden: 1024,
   vocabulary: 248_320,
 };
-pub const QWEN35_08B_INTERMEDIATE: usize = 3584;
 pub const QWEN35_9B: Dimensions = Dimensions {
   layers: 32,
   hidden: 4096,
@@ -47,6 +46,60 @@ pub const E4B_PRODUCERS: usize = GEMMA4_E4B.layers - E4B_SHARED_LAYERS;
 
 pub const fn qwen_delta_layer(index: usize) -> bool {
   index % 4 != 3
+}
+
+pub const fn gemma_global_layer(index: usize) -> bool {
+  index % 6 == 5
+}
+
+/// Checkpoint geometry shared by exporters and packaging. This is independent
+/// of the set of models enabled for each device runner.
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen35 {
+  pub family: Family,
+  pub queries: usize,
+  pub kv_heads: usize,
+  pub value_heads: usize,
+  pub intermediate: usize,
+}
+
+impl Qwen35 {
+  pub const SMALL: Self = Self {
+    family: Family::QwenSmall,
+    queries: 8,
+    kv_heads: 2,
+    value_heads: 16,
+    intermediate: 3584,
+  };
+  pub const LARGE: Self = Self {
+    family: Family::Qwen,
+    queries: 16,
+    kv_heads: 4,
+    value_heads: 32,
+    intermediate: 12288,
+  };
+  pub const KEY_HEADS: usize = 16;
+  pub const HEAD_WIDTH: usize = 128;
+  pub const ATTENTION_WIDTH: usize = 256;
+  pub const TAPS: usize = 4;
+
+  pub fn from_hidden(hidden: usize) -> Result<Self> {
+    match hidden {
+      n if n == QWEN35_08B.hidden => Ok(Self::SMALL),
+      n if n == QWEN35_9B.hidden => Ok(Self::LARGE),
+      _ => Err("Unsupported Qwen3.5 hidden size".into()),
+    }
+  }
+
+  pub const fn delta_channels(self) -> usize {
+    (2 * Self::KEY_HEADS + self.value_heads) * Self::HEAD_WIDTH
+  }
+
+  /// DeltaNet convolution filter, two per-head vectors and RMS normalization.
+  pub fn delta_table_bytes(self) -> u64 {
+    let values = self.delta_channels() * Self::TAPS + 2 * self.value_heads + Self::HEAD_WIDTH;
+    (values * std::mem::size_of::<f32>()) as u64
+  }
 }
 
 /// The serialized names are the existing offline graph request identifiers.
@@ -103,7 +156,7 @@ impl Family {
         width: 0,
       });
     }
-    let local = !self.qwen() && index % 6 != 5;
+    let local = !self.qwen() && !gemma_global_layer(index);
     // E4B readers share the last producer of their own attention type.
     let owner = if self == Self::E4b {
       index.min(E4B_PRODUCERS - 1 - usize::from(local))
@@ -111,8 +164,8 @@ impl Family {
       index
     };
     let (heads, width) = match (self, local) {
-      (Self::Qwen, _) => (4, 256),
-      (Self::QwenSmall, _) => (2, 256),
+      (Self::Qwen, _) => (Qwen35::LARGE.kv_heads, Qwen35::ATTENTION_WIDTH),
+      (Self::QwenSmall, _) => (Qwen35::SMALL.kv_heads, Qwen35::ATTENTION_WIDTH),
       (Self::E4b, true) => (2, GEMMA4_SLIDING_WIDTH),
       (_, true) => (8, GEMMA4_SLIDING_WIDTH),
       (Self::Unified, false) => (1, GEMMA4_FULL_WIDTH),
@@ -129,4 +182,17 @@ impl Family {
       width,
     })
   }
+}
+
+#[test]
+fn qwen_geometry_distinguishes_checkpoint_sizes() -> Result<()> {
+  for (dims, kv, values, bytes) in [(QWEN35_08B, 2, 16, 98_944), (QWEN35_9B, 4, 32, 131_840)] {
+    let cfg = Qwen35::from_hidden(dims.hidden)?;
+    assert_eq!(cfg.family.dimensions().layers, dims.layers);
+    assert_eq!(cfg.family.layer(3)?.heads, kv);
+    assert_eq!(cfg.value_heads, values);
+    assert_eq!(cfg.delta_table_bytes(), bytes);
+  }
+  assert!(Qwen35::from_hidden(GEMMA4_E4B.hidden).is_err());
+  Ok(())
 }

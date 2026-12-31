@@ -2,7 +2,7 @@ use super::compiled::Artifacts;
 use super::decoder::{Decoder, Mode};
 use super::delta::commit_graph;
 use super::execution::phase;
-use super::Config;
+use super::{Config, LayerSetup};
 use crate::api::*;
 use serde_json::Value;
 use specferry_inference::generation::GenerationPolicy;
@@ -76,9 +76,17 @@ impl Model {
       } else {
         None
       };
-      layers.0.push(Decoder::new(
-        context, &config, weights, &bank, artifacts, options, layer, input, residual,
-      )?);
+      let layer_setup = LayerSetup {
+        context,
+        weights,
+        config: &config,
+        bank: &bank,
+        layer,
+        options,
+      };
+      layers
+        .0
+        .push(Decoder::new(&layer_setup, artifacts, input, residual)?);
     }
     let commit = if options.state_commit == StateCommit::Combined {
       setup("combined-state-commit")?;

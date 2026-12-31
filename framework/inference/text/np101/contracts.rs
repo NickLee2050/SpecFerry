@@ -1,6 +1,7 @@
 //! NBG port and source contracts; this module is also used by offline packing.
 use super::{Components, Mixer, Options, ATTENTION_ROWS, DELTA_LAYERS, HIDDEN, LAYERS};
 use crate::artifacts::{check_ports, Dtype, Entry, Manifest, Port};
+use crate::text::{Qwen35, QWEN35_ROTARY_WIDTH};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,13 +63,16 @@ pub fn ports(role: &str, width: usize) -> Result<(Vec<Port>, Vec<Port>)> {
     shape: shape.to_vec(),
   };
   let hidden = |name| port(name, F16, &[HIDDEN, width]);
-  if !matches!(width, 1 | 8 | 16 | 32) && !(role == "ffn" && width == 4) {
+  if !(matches!(width, 1 | 8 | 16 | 32) || role == "ffn" && width == 4) {
     return Err("unsupported Qwen NBG width".into());
   }
   match role {
     "delta" => {
-      let recurrent = |name| port(name, F32, &[128, 128, 16]);
-      let convolution = |name| port(name, F16, &[4, 6144]);
+      let heads = Qwen35::SMALL.value_heads;
+      let dim = Qwen35::HEAD_WIDTH;
+      let channels = Qwen35::SMALL.delta_channels();
+      let recurrent = |name| port(name, F32, &[dim, dim, heads]);
+      let convolution = |name| port(name, F16, &[Qwen35::TAPS, channels]);
       Ok((
         vec![
           hidden("hidden"),
@@ -83,8 +87,14 @@ pub fn ports(role: &str, width: usize) -> Result<(Vec<Port>, Vec<Port>)> {
       ))
     }
     "attention" if width == ATTENTION_ROWS => {
-      let rotation = |name| port(name, F16, &[64, 1, ATTENTION_ROWS]);
-      let kv = |name, rows| port(name, F16, &[256, rows, 2]);
+      let rotation = |name| port(name, F16, &[QWEN35_ROTARY_WIDTH, 1, ATTENTION_ROWS]);
+      let kv = |name, rows| {
+        port(
+          name,
+          F16,
+          &[Qwen35::ATTENTION_WIDTH, rows, Qwen35::SMALL.kv_heads],
+        )
+      };
       Ok((
         vec![
           hidden("hidden"),
@@ -321,23 +331,6 @@ impl PackageSet {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn attention_ports_require_the_right_semantic_channel() {
-    let (mut actual, _) = ports("attention", 16).unwrap();
-    let expected = actual.clone();
-    actual.swap(3, 4);
-    assert!(check_ports(&actual, &[0, 1, 2, 3, 4, 5], &expected, true).is_err());
-    check_ports(&actual, &[0, 1, 2, 4, 3, 5], &expected, true).unwrap();
-    actual[5].dtype = Dtype::F16;
-    assert!(check_ports(&actual, &[0, 1, 2, 4, 3, 5], &expected, true).is_err());
-    assert!(ports("attention", 32).is_err());
-  }
-}
-
 /// Checkpoint tensors use the SDK's contiguous dimension first.
 pub fn weight_specs(config: &Components) -> Result<Vec<Port>> {
   use super::{INTERMEDIATE, VOCABULARY};
@@ -398,4 +391,21 @@ pub fn weight_specs(config: &Components) -> Result<Vec<Port>> {
     }
   }
   Ok(specs)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn attention_ports_require_the_right_semantic_channel() {
+    let (mut actual, _) = ports("attention", 16).unwrap();
+    let expected = actual.clone();
+    actual.swap(3, 4);
+    assert!(check_ports(&actual, &[0, 1, 2, 3, 4, 5], &expected, true).is_err());
+    check_ports(&actual, &[0, 1, 2, 4, 3, 5], &expected, true).unwrap();
+    actual[5].dtype = Dtype::F16;
+    assert!(check_ports(&actual, &[0, 1, 2, 4, 3, 5], &expected, true).is_err());
+    assert!(ports("attention", 32).is_err());
+  }
 }

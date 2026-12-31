@@ -1,9 +1,9 @@
 use super::attention::Attention;
 use super::compiled::{Artifacts, Block};
 use super::delta::{add_copy, commit_graph, Delta};
-use super::Config;
+use super::{Config, LayerSetup};
 use crate::api::*;
-use specferry_inference::text::np101::{Layout, Mixer, Options, Projections, StateCommit, LAYERS};
+use specferry_inference::text::np101::{Layout, Mixer, Projections, StateCommit, LAYERS};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,16 +115,19 @@ pub(super) struct Decoder {
 
 impl Decoder {
   pub fn new(
-    context: &Context,
-    config: &Config,
-    weights: &WeightStore,
-    bank: &WeightBank,
+    setup: &LayerSetup<'_>,
     artifacts: &Artifacts,
-    options: Options,
-    layer: usize,
     incoming: TensorBinding,
     residual_block: Option<TensorBinding>,
   ) -> Result<Self> {
+    let LayerSetup {
+      context,
+      weights,
+      config,
+      bank,
+      layer,
+      options,
+    } = *setup;
     let kind = config.mixer(layer)?;
     let ffn = artifacts.feed_forward.get(&layer);
     let compiled = artifacts.mixers.get(&layer);
@@ -170,9 +173,7 @@ impl Decoder {
         &mixed,
         deferred,
       )?)),
-      Mixer::Attention => State::Attention(Box::new(Attention::new(
-        context, weights, config, layer, bank, options, &input, &mixed,
-      )?)),
+      Mixer::Attention => State::Attention(Box::new(Attention::new(setup, &input, &mixed)?)),
     };
     let mixer_output = match &state {
       State::Delta(delta) if deferred => delta.output()?,

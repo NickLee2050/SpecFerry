@@ -1,5 +1,5 @@
 //! NP101 Qwen execution contracts shared by host preparation and the device runner.
-use super::{qwen_delta_layer, QWEN35_08B, QWEN35_08B_INTERMEDIATE};
+use super::{qwen_delta_layer, Qwen35, QWEN35_08B, QWEN35_ROTARY_WIDTH};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,7 +9,7 @@ pub const REVISION: &str = "2fc06364715b967f1860aea9cf38778875588b17";
 pub const LAYERS: usize = QWEN35_08B.layers;
 pub const VOCABULARY: u32 = QWEN35_08B.vocabulary;
 pub const HIDDEN: usize = QWEN35_08B.hidden;
-pub const INTERMEDIATE: usize = QWEN35_08B_INTERMEDIATE;
+pub const INTERMEDIATE: usize = Qwen35::SMALL.intermediate;
 pub const DELTA_LAYERS: usize = LAYERS - LAYERS / 4;
 pub const ATTENTION_ROWS: usize = 16;
 
@@ -346,7 +346,11 @@ impl Components {
       || !spec.epsilon.is_finite()
       || spec.epsilon <= 0.0
       || spec.convolution_width < 2
-      || spec.delta_heads > max / (2 * spec.key_dim + spec.value_dim)
+      || spec
+        .key_dim
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(spec.value_dim))
+        .is_none_or(|channels| spec.delta_heads > max / channels)
       || spec.layer_types.is_empty()
     {
       return Err("unsupported Qwen component configuration".into());
@@ -367,14 +371,14 @@ impl Components {
     if self.hidden != HIDDEN
       || self.intermediate != INTERMEDIATE
       || self.epsilon != 1e-6
-      || self.delta_heads != 16
-      || self.key_dim != 128
-      || self.value_dim != 128
-      || self.convolution_width != 4
-      || self.kv_heads != 2
-      || self.head_dim != 256
-      || self.query_heads != 8
-      || self.rotary_dim != 64
+      || self.delta_heads != Qwen35::SMALL.value_heads
+      || self.key_dim != Qwen35::HEAD_WIDTH
+      || self.value_dim != Qwen35::HEAD_WIDTH
+      || self.convolution_width != Qwen35::TAPS
+      || self.kv_heads != Qwen35::SMALL.kv_heads
+      || self.head_dim != Qwen35::ATTENTION_WIDTH
+      || self.query_heads != Qwen35::SMALL.queries
+      || self.rotary_dim != QWEN35_ROTARY_WIDTH
       || self.rope_theta != 1e7
       || self.layer_types.len() != LAYERS
       || !(1..=512).contains(&self.capacity)
@@ -526,6 +530,7 @@ mod tests {
       dimensions.replacen("64", "-1", 1),
       dimensions.replacen("16 8", "16 513", 1),
       dimensions.replacen("4 2", "3 2", 1),
+      dimensions.replace("2 8 8 3", "2 2147483647 2 3"),
       format!("{dimensions} extra"),
     ] {
       assert!(parse(&invalid, "delta attention").is_err());
