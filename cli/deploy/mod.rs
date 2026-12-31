@@ -1,8 +1,13 @@
 //! Offline packaging only. Verification here does not admit a device run.
 mod graphs;
 mod manifest;
+pub(crate) mod np101;
+pub(crate) mod onnx;
+mod preparation;
+mod reference;
 pub(crate) mod rk1828;
 mod session;
+mod weights;
 pub(crate) use manifest::transfer_identity;
 
 use crate::common::Report;
@@ -16,12 +21,45 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Package {
+  /// Fetch the pinned OPT-350M checkpoint through the Hugging Face CLI.
+  Download(np101::download::Download),
+  /// Check generation outputs, state and release against an independent NP101 fixture.
+  Evaluate {
+    #[arg(long,value_parser=["qwen3_5","opt"])]
+    family: String,
+    #[arg(long,value_parser=["ep","soc"])]
+    target: String,
+    #[arg(long)]
+    request: PathBuf,
+    #[arg(long)]
+    actual: PathBuf,
+  },
+  /// Export and prepare NP101 OPT deployments and requests offline.
+  #[command(subcommand)]
+  Opt(np101::opt::OptAction),
+  /// Export, prepare and check Qwen3.5 assets for NP101.
+  #[command(subcommand)]
+  Qwen(np101::qwen::QwenAction),
   /// Export or transform RK1828 ONNX and plan offline reference checks from JSON on stdin.
   #[command(name = "rk1828")]
   Rk1828,
   /// Package the Qwen4 embeddings together with the supplied rotary tables.
   #[command(name = "pack-qwen4-inputs")]
   Qwen4Inputs(graphs::Qwen4Inputs),
+  /// Publish an offline NP101 SoC bundle with an explicit deployment and request.
+  Bundle(np101::bundle::Prepare),
+  /// Check NP101 SoC preparation options from a file or stdin, without accessing devices.
+  CheckPreparation {
+    /// Input JSON file. Omit to read stdin.
+    #[arg(long)]
+    config: Option<PathBuf>,
+  },
+  /// Verify an NP101 weight pack and its native index in one pass.
+  VerifyWeights {
+    /// Directory with weights, index and deployment manifest.
+    #[arg(long)]
+    directory: PathBuf,
+  },
   /// Package local RK1828 single-core Qwen3.5 or Gemma4 graphs for four-card M1.
   PackGraphs(graphs::PackGraphs),
   /// Package a Gemma4-E4B graph bank, optionally checking a paired M1/M128 plan.
@@ -36,14 +74,17 @@ pub enum Package {
   /// Write a compact Qwen4 context patch with the complete destination manifest.
   #[command(name = "patch-qwen4")]
   PatchQwen4(graphs::PatchQwen4),
-  /// Package a local C2048 M128 Gemma4-E4B or segmented Qwen3.5-9B Session.
+  /// Package a local C2048 M128 export or a vendor RK1828 Session.
   PackSession {
-    /// Directory containing the matching exported embedding tables.
+    /// Matching embedding tables, or the flat vendor directory with all original files.
     #[arg(long)]
     tables: PathBuf,
-    /// First or only compiled model, with .weight and .safetensors siblings.
-    #[arg(long)]
-    model: PathBuf,
+    /// Vendor package layout. The Firefly 12B package remains on hold for board use.
+    #[arg(long, value_enum, conflicts_with_all = ["model", "tail"])]
+    vendor: Option<session::Vendor>,
+    /// First or only local compiled model, with .weight and .safetensors siblings.
+    #[arg(long, required_unless_present = "vendor")]
+    model: Option<PathBuf>,
     #[arg(long)]
     output: PathBuf,
     /// Second compiled model for split Gemma4-E4B or Qwen3.5-9B.
@@ -93,11 +134,44 @@ pub fn stage(source: &Path, output: &Path) -> Result<Report> {
   Ok(report(output, count))
 }
 
+pub(crate) fn payload_report(value: serde_json::Value) -> Report {
+  let mut report = Report::new(&["result"]);
+  if value["passed"] == false {
+    report
+      .errors
+      .push("Validation failed; see the recorded checks".to_owned());
+  }
+  report.rows.push(json!({"result":value}));
+  report
+}
+
 impl Package {
   pub fn run(&self, root: &Path) -> Result<Report> {
     let (path, count) = match self {
+      Self::Download(input) => return Ok(payload_report(input.run(root)?)),
+      Self::Evaluate {
+        family,
+        target,
+        request,
+        actual,
+      } => {
+        let report = if family == "qwen3_5" {
+          np101::validate::evaluate_qwen(request, actual, target)?
+        } else {
+          if target == "soc" {
+            np101::opt::validate_soc_request(request)?;
+          }
+          np101::opt::evaluate(request, actual)?
+        };
+        return Ok(payload_report(report));
+      }
+      Self::Opt(action) => return Ok(payload_report(action.run()?)),
+      Self::Qwen(action) => return Ok(payload_report(action.run()?)),
       Self::Rk1828 => return rk1828::run(root),
       Self::Qwen4Inputs(args) => return args.run(),
+      Self::Bundle(b) => return Ok(payload_report(b.run()?)),
+      Self::CheckPreparation { config } => return preparation::check(config.as_deref()),
+      Self::VerifyWeights { directory } => return weights::verify(directory),
       Self::PackGraphs(args) => return args.run(),
       Self::PackE4bBank(args) => return args.run(),
       Self::PackUnifiedBank(args) => return args.run(),
@@ -105,12 +179,17 @@ impl Package {
       Self::PatchQwen4(args) => return args.run(),
       Self::PackSession {
         tables,
+        vendor,
         model,
         output,
         tail,
       } => {
         let count = publish(output, |dir| {
-          session::pack_local(tables, model, tail.as_deref(), dir)?;
+          match (vendor, model, tail) {
+            (Some(layout), None, None) => layout.pack(tables, dir)?,
+            (None, Some(model), tail) => session::pack_local(tables, model, tail.as_deref(), dir)?,
+            _ => return Err("Select a vendor layout or local Session models".into()),
+          }
           manifest::write(dir)
         })?;
         (output, count)
@@ -150,7 +229,7 @@ fn report(path: &Path, count: usize) -> Report {
 }
 
 // No check-then-rename race, even if another process publishes an empty directory.
-fn publish(output: &Path, stage: impl FnOnce(&Path) -> Result<usize>) -> Result<usize> {
+fn publish<T>(output: &Path, stage: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
   if output.try_exists()? || output.file_name().is_none() {
     return Err(format!("Expected a new package path: {}", output.display()).into());
   }

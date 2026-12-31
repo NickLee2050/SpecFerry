@@ -44,7 +44,7 @@ pub enum Analyze {
     /// Breakdown prefers measurements, then one released diagnostic trace (--tag to select).
     /// Compare two observed queues in baseline,candidate order with --in-queue.
     /// Timeline measures controller work and overlap on one monotonic clock.
-    #[arg(long, value_parser=["summary","breakdown","compare","timeline"],
+    #[arg(long, value_parser=["summary","breakdown","compare","timeline","sdk"],
       default_value="summary")]
     view: String,
     #[command(flatten)]
@@ -208,12 +208,17 @@ pub struct Output {
   /// Floating-point comparison kernel. Auto detects available CPU features.
   #[arg(long)]
   kernel: Option<validate::Kernel>,
-  /// Reference tensor or snapshots.
+  /// Reference tensor or snapshots. For NP101 Qwen use the request and reference directory.
   #[arg(long, requires = "actual")]
   reference: Option<PathBuf>,
   /// Compare flat directories of matching tensors. Infer each dtype from its file extension.
   #[arg(long,requires="reference",conflicts_with_all=["dtype","elements","row_elements"])]
   snapshots: bool,
+  /// Compare NP101 Qwen snapshots and visible K/V positions using the fixed tolerances.
+  #[arg(long, requires = "reference", conflicts_with_all = [
+    "batch", "snapshots", "dtype", "elements", "row_elements", "bitwise", "atol", "rtol",
+  ])]
+  np101_qwen: bool,
   /// Measured tensor or snapshot directory.
   #[arg(long, requires = "reference")]
   actual: Option<PathBuf>,
@@ -255,6 +260,9 @@ impl Output {
     }
     let reference = self.reference.as_ref().ok_or("Missing --reference")?;
     let actual = self.actual.as_ref().ok_or("Missing --actual")?;
+    if self.np101_qwen {
+      return comparator.np101_qwen(reference, actual).map_err(error);
+    }
     let atol = self.atol.unwrap_or_default();
     let rtol = self.rtol.unwrap_or_default();
     let mut report = if self.snapshots {
@@ -426,7 +434,7 @@ impl Analyze {
         recompute,
         reference,
       } => {
-        if view == "timeline" {
+        if matches!(view.as_str(), "timeline" | "sdk") {
           if m.backend.is_some()
             || m.precision.is_some()
             || m.input.is_some()
@@ -440,6 +448,12 @@ impl Analyze {
             return Err(
               "Select one controller with --location or --in-queue and optional --tag".into(),
             );
+          }
+          if view == "sdk" {
+            if !run.queue.is_empty() || m.tag.is_some() {
+              return Err("SDK summaries read a JSON file or stdin".into());
+            }
+            return crate::platform::np101::sdk_summary::report(root);
           }
           history::timeline::read_spans(&run.select(root)?, m.tag.as_deref())
         } else if *recompute {

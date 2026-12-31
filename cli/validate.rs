@@ -280,8 +280,8 @@ fn open_tensor(path: &Path) -> Result<(File, fs::Metadata)> {
 /// Read only the visible prefix of each fixed-size record in the observed file.
 #[derive(Clone, Copy)]
 pub struct Prefixes {
-  visible: u64,
-  stride: u64,
+  pub(crate) visible: u64,
+  pub(crate) stride: u64,
 }
 
 impl Prefixes {

@@ -1,9 +1,29 @@
-//! Static RK1828 decoder geometry and graph inputs. The adapter still checks the
-//! instantiated Transformers modules and owns tensor operations and SDK conversion.
+//! RK1828 text checkpoint geometry, offline ONNX and CPU replay.
+mod checkpoint;
+mod experts;
+mod export;
+mod network;
+mod replay;
+#[cfg(test)]
+mod tests;
+
+pub(super) use export::run as export_layers;
+pub(super) use replay::Job as Replay;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use specferry_inference::Result;
 use std::collections::BTreeMap;
+
+pub(super) fn portfolio(root: &std::path::Path, check_shapes: bool) -> Result<Value> {
+  let c = checkpoint::Architecture::read(root)?;
+  if check_shapes {
+    return Ok(json!({"expected":c.model_shapes()?, "tied":c.config["tie_word_embeddings"]}));
+  }
+  Ok(
+    json!({"model_type":c.config["model_type"],"vocabulary":c.vocabulary,
+    "positions":c.config["max_position_embeddings"],"eos_token_id":c.config["eos_token_id"]}),
+  )
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]

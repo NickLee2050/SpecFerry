@@ -3,6 +3,7 @@ pub(crate) mod decision;
 mod impact;
 mod merge;
 mod metrics;
+pub(crate) use metrics::summarize;
 mod plan;
 mod schedule;
 pub(crate) use schedule::experiment::legacy_trim;
@@ -17,6 +18,9 @@ use std::path::Path;
 
 #[derive(Subcommand)]
 pub enum Bench {
+  /// Run an NP101 workload under the device supervisor.
+  #[command(subcommand)]
+  Np101(crate::np101::Action),
   /// Benchmark a model, selection or registered artifact.
   Model(crate::workflow::Request),
   /// Benchmark a registered isolated operator.
@@ -30,6 +34,10 @@ pub enum Bench {
 impl Bench {
   pub fn run(&self, root: &Path) -> Query<Report> {
     match self {
+      Self::Np101(action) => action
+        .run(root)
+        .map(crate::deploy::payload_report)
+        .map_err(|e| e.to_string()),
       Self::Model(r) => r.run(root, "models", "bench"),
       Self::Operator(r) => r.run(root, "operators", "bench"),
       Self::Program(r) => r.run(root, "programs", "bench"),

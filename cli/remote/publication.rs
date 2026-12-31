@@ -18,7 +18,7 @@ if [[ ! -s "$dir/status" || -f "$job/reservations/${dir##*/}.claim" ]]; then
   echo unresolved
 elif [[ $(cat "$dir/status") != 0 ]]; then
   echo failed
-elif [[ -d "$pkg" && ! -L "$pkg" && -s "$pkg/SHA256SUMS" && -s "$dir/verified" ]] &&
+elif [[ -d "$pkg" && ! -L "$pkg" && -s "$pkg/payload.tsv" && -s "$dir/verified" ]] &&
      cmp -s "$dir/files" "$dir/manifest" && [[ ! -s "$dir/special" ]]; then
   echo published
 else

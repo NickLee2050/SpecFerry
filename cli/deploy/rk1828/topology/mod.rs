@@ -3,6 +3,7 @@ mod attention;
 mod delta;
 mod mixers;
 mod proto;
+pub(super) use proto::{context, current_rows, inspect};
 mod qwen35_rk;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

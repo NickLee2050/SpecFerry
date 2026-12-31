@@ -5,8 +5,8 @@ use std::process::Command;
 #[test]
 fn paired_policies_require_post_release_review_and_matching_inputs() {
   let d = Scratch::new("paired-policies");
-  d.write("CMakeLists.txt", "");
-  d.write("tools/benchmark/fixture", "");
+  d.write("Cargo.toml", "");
+  d.write("framework/inference/fixture", "");
   let root = ".cache/rk1828/policies";
   let put = |name: &str, data: &str| d.write(&format!("{root}/{name}"), data);
   for name in [
@@ -102,8 +102,8 @@ fn paired_policies_require_post_release_review_and_matching_inputs() {
 #[test]
 fn single_load_requires_matching_reset_order_and_post_release_records() {
   let d = Scratch::new("single-load");
-  d.write("CMakeLists.txt", "");
-  d.write("tools/benchmark/fixture", "");
+  d.write("Cargo.toml", "");
+  d.write("framework/inference/fixture", "");
   let root = ".cache/rk1828/single-load";
   let put = |name: &str, data: &str| d.write(&format!("{root}/{name}"), data);
   for name in [
@@ -196,7 +196,7 @@ fn target_identity_survives_summary_coverage_and_cross_target_comparison() {
   d.write("stats/platform.json", r#"{"target":"soc"}"#);
   d.write(
     "stats/result.json",
-    r#"{"performance":{"requests":1,"generated_tokens":1,"first_token_seconds":1,
+    r#"{"performance":{"measured_requests":1,"generated_tokens":1,"ttft_seconds":1,
                         "output_tokens_per_second":1}}"#,
   );
   let report = query(&d.0.join("stats"), &["analyze", "coverage"], 0);
@@ -402,8 +402,8 @@ fn validation_requires_independent_checks_for_exact_workloads() {
 #[test]
 fn duplicate_observers_repeated_setup_and_overlap() {
   let tree = Scratch::new("observed evidence");
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   let cli = |args: &[&str]| query(&tree.0, args, 0);
   for (name, second, start, end) in [
     (
@@ -757,8 +757,8 @@ fn actual_turns_are_separate_from_forced_history_and_profiling() {
 #[test]
 fn diagnostic_trace_selection_requires_a_unique_released_job() {
   let tree = Scratch::new("trace-selection");
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   let base = ".cache/rk1828/trace";
   let write = |file: &str, text: &str| tree.write(&format!("{base}/{file}"), text);
   let run = |args: &[&str], code| query(&tree.0, args, code);
@@ -894,8 +894,8 @@ fn experiment_writer_preserves_custom_data_and_rejects_bad_evidence() {
 #[test]
 fn experiment_queue_needs_independent_release_and_honors_failures() {
   let tree = Scratch::new("portable-queue");
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   let base = ".cache/rk1828/observed";
   let write = |path: &str| tree.write(&format!("{base}/{path}"), "0\n");
   tree.write(&format!("{base}/evidence/plan"), "trial\n");

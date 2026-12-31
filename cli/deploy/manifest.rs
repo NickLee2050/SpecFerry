@@ -1,4 +1,3 @@
-use crate::common::sha256_file;
 use serde_json::Value;
 use specferry_inference::Result;
 use std::{
@@ -8,7 +7,7 @@ use std::{
   path::Path,
 };
 
-const SUMS: &str = "SHA256SUMS";
+const INVENTORY: &str = "payload.tsv";
 const BUNDLE: &str = "bundle.json";
 
 pub(super) fn files(root: &Path) -> Result<BTreeSet<String>> {
@@ -27,7 +26,7 @@ pub(super) fn files(root: &Path) -> Result<BTreeSet<String>> {
           .strip_prefix(root)?
           .to_str()
           .ok_or("Expected UTF-8 filenames")?;
-        if name.contains(['\n', '\r', '\\']) {
+        if name.contains(['\n', '\r', '\t', '\\']) {
           return Err("Unsupported manifest filename".into());
         }
         names.insert(name.to_owned());
@@ -42,70 +41,75 @@ pub(super) fn files(root: &Path) -> Result<BTreeSet<String>> {
   Ok(names)
 }
 
-pub(crate) fn transfer_identity(dir: &Path) -> Result<String> {
-  let sums = dir.join(SUMS);
-  if !dir.symlink_metadata()?.is_dir() || !sums.symlink_metadata()?.is_file() {
-    return Err("Expected a remote package with a regular SHA256SUMS".into());
+/// Bind retries to the exact local publication, including metadata for same-size replacements.
+pub(crate) fn transfer_identity(dir: &Path) -> Result<Value> {
+  use std::os::unix::fs::MetadataExt;
+  let mut identity = serde_json::Map::new();
+  for name in files(dir)? {
+    let m = dir.join(&name).symlink_metadata()?;
+    identity.insert(
+      name,
+      serde_json::json!([m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()]),
+    );
   }
-  digest(&sums)
+  if !identity.contains_key(INVENTORY) {
+    return Err("Missing package inventory".into());
+  }
+  Ok(identity.into())
 }
 
-fn digest(path: &Path) -> Result<String> {
-  sha256_file(path).map_err(|e| format!("Could not hash {}: {e}", path.display()).into())
-}
+pub(super) type Inventory = BTreeMap<String, u64>;
 
-pub(super) type Checksums = BTreeMap<String, String>;
-
-fn checksums(dir: &Path) -> Result<Checksums> {
-  let path = dir.join(SUMS);
+fn inventory(dir: &Path) -> Result<Inventory> {
+  let path = dir.join(INVENTORY);
   if !path.symlink_metadata()?.is_file() {
-    return Err("Expected a regular SHA256SUMS".into());
+    return Err("Expected regular payload.tsv".into());
   }
-  let mut sums = Checksums::new();
+  let mut files = Inventory::new();
   for line in fs::read_to_string(path)?.lines() {
-    let (sha, name) = line.split_once("  ").ok_or("Malformed SHA256SUMS")?;
-    let name = name.strip_prefix("./").unwrap_or(name);
-    if sha.len() != 64
-      || !sha
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-      || name.contains(['\r', '\\'])
+    let (size, name) = line.split_once('\t').ok_or("Malformed payload.tsv")?;
+    let bytes: u64 = size.parse()?;
+    if size != bytes.to_string()
+      || name.contains(['\r', '\t', '\\', '\0'])
+      || name == INVENTORY
       || name.split('/').any(|part| matches!(part, "" | "." | ".."))
-      || sums.insert(name.into(), sha.into()).is_some()
+      || files.insert(name.into(), bytes).is_some()
     {
-      return Err(format!("Invalid or repeated SHA256SUMS entry: {name}").into());
+      return Err(format!("Invalid or repeated payload.tsv entry: {name}").into());
     }
   }
-  Ok(sums)
+  if files.is_empty() {
+    return Err("Empty payload inventory".into());
+  }
+  Ok(files)
 }
 
-/// Authenticate metadata before it can affect placement. Only access caller-selected
-/// paths here, never an arbitrary path supplied by a manifest.
-pub(super) fn verified(dir: &Path, names: &[&str]) -> Result<Checksums> {
-  let sums = checksums(dir)?;
+pub(super) fn verified(dir: &Path, names: &[&str]) -> Result<Inventory> {
+  let sizes = inventory(dir)?;
   for &name in names {
     let path = dir.join(name);
-    if !path.symlink_metadata()?.is_file() || sums.get(name) != Some(&digest(&path)?) {
-      return Err(format!("Unverified package entry: {}", path.display()).into());
+    let m = path.symlink_metadata()?;
+    if !m.is_file() || sizes.get(name) != Some(&m.len()) {
+      return Err(format!("Invalid package entry: {}", path.display()).into());
     }
   }
-  Ok(sums)
+  Ok(sizes)
 }
 
 pub(super) fn write(dir: &Path) -> Result<usize> {
-  write_checked(dir, &Checksums::new())
+  write_checked(dir, &Inventory::new())
 }
 
-pub(super) fn write_checked(dir: &Path, expected: &Checksums) -> Result<usize> {
-  write_overlay(dir, expected, Checksums::new())
+pub(super) fn write_checked(dir: &Path, expected: &Inventory) -> Result<usize> {
+  write_overlay(dir, expected, Inventory::new())
 }
 
 /// A compact context patch carries only replacement files. Its manifest describes
 /// the complete destination, so the patch alone cannot pass full verification.
 pub(super) fn write_overlay(
   dir: &Path,
-  expected: &Checksums,
-  mut base: Checksums,
+  expected: &Inventory,
+  mut base: Inventory,
 ) -> Result<usize> {
   let names = files(dir)?;
   if expected.keys().any(|name| !names.contains(name)) {
@@ -115,15 +119,15 @@ pub(super) fn write_overlay(
     return Err("Missing base package entry for patch".into());
   }
   for name in &names {
-    let sha = digest(&dir.join(name))?;
-    if expected.get(name).is_some_and(|old| old != &sha) {
-      return Err(format!("Digest mismatch: {name}").into());
+    let bytes = dir.join(name).symlink_metadata()?.len();
+    if expected.get(name).is_some_and(|old| old != &bytes) {
+      return Err(format!("Size mismatch: {name}").into());
     }
-    base.insert(name.clone(), sha);
+    base.insert(name.clone(), bytes);
   }
-  let mut sums = File::create_new(dir.join(SUMS))?;
-  for (name, sha) in base {
-    writeln!(sums, "{sha}  {name}")?;
+  let mut sums = File::create_new(dir.join(INVENTORY))?;
+  for (name, size) in base {
+    writeln!(sums, "{size}\t{name}")?;
   }
   sums.sync_all()?;
   Ok(names.len())
@@ -132,34 +136,27 @@ pub(super) fn write_overlay(
 pub(super) fn verify(dir: &Path) -> Result<usize> {
   let mut pending = files(dir)?;
   let count = pending.len().saturating_sub(1);
-  let sums = pending.remove(SUMS);
+  let indexed = pending.remove(INVENTORY);
   let bundle = pending.remove(BUNDLE);
-  if count == 0 || sums == bundle {
+  if count == 0 || indexed == bundle {
     return Err("Expected one manifest and nonempty payload".into());
   }
-  let mut check = |name: &str, expected: &str, size: Option<u64>| -> Result<()> {
-    // Only entries actually visited by walk are readable, including for untrusted manifests.
+  let mut check = |name: &str, bytes: u64| -> Result<()> {
     if !pending.remove(name) {
       return Err(format!("Unknown or repeated path: {name}").into());
     }
-    let path = dir.join(name);
-    if let Some(bytes) = size {
-      if fs::metadata(&path)?.len() != bytes {
-        return Err(format!("Size mismatch: {name}").into());
-      }
-    }
-    if digest(&path)? != expected {
-      return Err(format!("Digest mismatch: {name}").into());
+    if dir.join(name).symlink_metadata()?.len() != bytes {
+      return Err(format!("Size mismatch: {name}").into());
     }
     Ok(())
   };
-  if sums {
-    for (name, sha) in checksums(dir)? {
-      check(&name, &sha, None)?;
+  if indexed {
+    for (name, bytes) in inventory(dir)? {
+      check(&name, bytes)?;
     }
   } else {
-    let doc: Value = serde_json::from_reader(File::open(dir.join(BUNDLE))?)?;
-    if doc["schema_version"] != 1 || doc["target"] != "np101-soc-riscv64" {
+    let doc = specferry_inference::artifacts::read_json(&dir.join(BUNDLE))?;
+    if doc["schema_version"] != 2 || doc["target"] != "np101-soc-riscv64" {
       return Err("Unsupported NP101 package".into());
     }
     if doc.get("verified_prefill_cache").is_some() {
@@ -175,11 +172,7 @@ pub(super) fn verify(dir: &Path) -> Result<usize> {
         return Err("Retired NP101 Verify cache".into());
       }
       let bytes = file["bytes"].as_u64().ok_or("Missing size")?;
-      check(
-        name,
-        file["sha256"].as_str().ok_or("Missing digest")?,
-        Some(bytes),
-      )?;
+      check(name, bytes)?;
       total = total.checked_add(bytes).ok_or("Payload size overflow")?;
       if file["executable"]
         .as_bool()

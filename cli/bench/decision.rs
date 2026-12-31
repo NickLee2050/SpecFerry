@@ -35,7 +35,7 @@ fn live(root: &Path) -> Result<()> {
     }
   }
   let probe = File::open(root.join("control/dispatch.lock"))?;
-  match storage::exclusive(&probe, libc::LOCK_NB) {
+  match storage::exclusive(&probe, false) {
     Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
     Err(e) => Err(e),
     Ok(()) => Err(Error::other("Controller no longer owns this attempt")),

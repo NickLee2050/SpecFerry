@@ -95,7 +95,7 @@ fn ruff(root: &Path, path: &Path) -> Query<Command> {
 
 pub fn format(root: &Path, paths: &[PathBuf], check: bool, dry_run: bool) -> Query<Report> {
   let config = TargetArgs::new("host", vec![])?;
-  let mut plan = Plan::new(&config, root, true, false)?;
+  let mut plan = Plan::new(&config, root, true)?;
   plan.preview = dry_run;
   let all = paths.is_empty();
   if all && !check {
@@ -125,7 +125,7 @@ pub fn format(root: &Path, paths: &[PathBuf], check: bool, dry_run: bool) -> Que
     let start = plan.report.rows.len();
     let mut failed = false;
     let mut execute = |cmd: &mut Command| {
-      if let Err(err) = plan.step(cmd) {
+      if let Err(err) = plan.run(cmd) {
         plan.report.errors.push(err);
         failed = true;
         return false;
@@ -225,11 +225,11 @@ fn scoped_format_preview_limits_paths_and_stops_module_recursion() {
     .status()
     .unwrap()
     .success());
-  for dir in ["tools/benchmark", "cli/build", "build", ".cache"] {
+  for dir in ["framework/inference", "cli/build", "build", ".cache"] {
     fs::create_dir_all(root.join(dir)).unwrap();
   }
   for file in [
-    "CMakeLists.txt",
+    "Cargo.toml",
     "cli/build/mod.rs",
     "cli/build/child.rs",
     "build/tmp.rs",

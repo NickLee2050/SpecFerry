@@ -26,7 +26,7 @@ fn main() -> std::io::Result<()> {
     .join("build/intermediate/cargo/release");
   let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
   if output.ancestors().nth(3) == Some(release.as_path()) {
-    // The published symlink already points here. Reject overrides before Cargo links the CLI.
+    // Catch profile overrides before spending time linking an unpublishable Release CLI.
     if env::var("PROFILE").as_deref() != Ok("release")
       || env::var("OPT_LEVEL").as_deref() != Ok("3")
     {

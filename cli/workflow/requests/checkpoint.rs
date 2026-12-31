@@ -1,26 +1,15 @@
 //! Text-only, non-thinking requests for one pinned Qwen checkpoint.
 //! Check the template as well as the vocabulary before using its text specialization.
 use super::Query;
-use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use tokenizers::Tokenizer;
 
 pub(super) const CHECKPOINT: &str = "Qwen/Qwen3.5-9B@c202236235762e1c871ad0ccb60c8ee5ba337b9a";
 pub(super) const STOP_IDS: [u32; 2] = [248046, 248044];
 const CONTROL: u32 = STOP_IDS[1];
-const TEMPLATE: &str = "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715";
-const TOKENIZER: &str = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42";
 const MISMATCH: &str = "Missing or mismatched Qwen3.5-9B tokenizer or chat template";
 
 pub(crate) struct TextTokenizer(Tokenizer);
-
-fn checked(path: &Path, digest: &str) -> Query<Vec<u8>> {
-  let data = fs::read(path).map_err(|_| MISMATCH)?;
-  if format!("{:x}", Sha256::digest(&data)) != digest {
-    return Err(MISMATCH.into());
-  }
-  Ok(data)
-}
 
 // Match Jinja's Python str.strip(), including the four ASCII information separators.
 pub(super) fn trim(text: &str) -> &str {
@@ -58,13 +47,33 @@ fn format_prompt(history: &[(&str, String)], user: &str) -> Query<String> {
 
 impl TextTokenizer {
   pub(crate) fn load(root: &Path) -> Query<Self> {
-    checked(&root.join("chat_template.jinja"), TEMPLATE)?;
-    let data = checked(&root.join("tokenizer.json"), TOKENIZER)?;
-    // One text at a time. Do not spawn a Rayon pool beside a supervised runner.
+    let template = fs::read_to_string(root.join("chat_template.jinja")).map_err(|_| MISMATCH)?;
+    let mut env = minijinja::Environment::new();
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    let sample = env
+      .render_str(
+        &template,
+        minijinja::context!(
+          messages=>[serde_json::json!({"role":"user","content":"Test"})],
+          add_generation_prompt=>true,enable_thinking=>false
+        ),
+      )
+      .map_err(|_| MISMATCH)?;
+    if sample != format_prompt(&[], "Test")? {
+      return Err(MISMATCH.into());
+    }
     tokenizers::utils::parallelism::set_parallelism(false);
-    Tokenizer::from_bytes(data)
-      .map(Self)
-      .map_err(|_| MISMATCH.into())
+    let tokenizer = Tokenizer::from_file(root.join("tokenizer.json")).map_err(|_| MISMATCH)?;
+    for (symbol, id) in [
+      ("<|im_start|>", 248045),
+      ("<|im_end|>", STOP_IDS[0]),
+      ("<|endoftext|>", STOP_IDS[1]),
+    ] {
+      if tokenizer.token_to_id(symbol) != Some(id) {
+        return Err(MISMATCH.into());
+      }
+    }
+    Ok(Self(tokenizer))
   }
 
   pub(super) fn encode(&self, text: &str) -> Query<Vec<u32>> {

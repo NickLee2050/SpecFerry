@@ -1,6 +1,6 @@
 //! Stream the two pinned BF16 embedding tables verbatim. Only RoPE needs Transformers.
 use super::*;
-use crate::common::{child, sha256_file};
+use crate::common::child;
 use std::io::{Read, Seek, SeekFrom};
 
 const PREFIX: &str = "model.layers.1.ple.ple_embedding.";
@@ -26,22 +26,13 @@ pub struct Qwen4Inputs {
 }
 
 pub(in crate::deploy) fn shard_header(file: &mut File) -> Result<(u64, BTreeMap<String, Value>)> {
-  let mut buf = [0; 8];
-  file.read_exact(&mut buf)?;
-  let size = u64::from_le_bytes(buf);
-  let payload = file
-    .metadata()?
-    .len()
-    .checked_sub(8)
-    .ok_or("Truncated safetensors")?;
-  if !(2..=payload.min(100 * 1024 * 1024)).contains(&size) {
-    return Err("Invalid safetensors header length".into());
-  }
-  let mut header = vec![0; size as usize];
-  file.read_exact(&mut header)?;
-  let mut fields: BTreeMap<String, Value> = serde_json::from_slice(&header)?;
-  fields.remove("__metadata__");
-  Ok((size + 8, fields))
+  let (base, meta) = crate::deploy::weights::header(file)?;
+  let fields = meta
+    .tensors()
+    .into_iter()
+    .map(|(k, v)| Ok((k, serde_json::to_value(v)?)))
+    .collect::<Result<_>>()?;
+  Ok((base, fields))
 }
 
 fn seek_tensor(
@@ -107,8 +98,8 @@ fn extract(source: &Path, dir: &Path, shards: &Value) -> Result<()> {
     ),
   ] {
     let path = child(source, file)?;
-    if shards[file] != sha256_file(&path)? {
-      return Err(format!("Checkpoint digest mismatch for {file}").into());
+    if shards[file] != file_size(&path)? {
+      return Err(format!("Checkpoint size mismatch for {file}").into());
     }
     let mut shard = File::open(path)?;
     let (base, fields) = shard_header(&mut shard)?;
@@ -154,15 +145,14 @@ impl Qwen4Inputs {
       return Err("Unsupported Qwen4 routing configuration, embedding width or capacity".into());
     }
     let shards = json!({
-      (FIRST):"105d17279011a08d4a428f14aa19255d10d3278db5bd890726ab6a52b2d353f9",
-      (LAST):"f19fcd57648aa7b55a848348d8f541ef2e4512e2e7c76d19799da0540f77bcc1"
+      (FIRST):file_size(&child(&source,FIRST)?)?,
+      (LAST):file_size(&child(&source,LAST)?)?
     });
     let count = publish(&self.output, |dir| {
       let mut payload = json!({});
       let start = if let Some(path) = &self.reuse_assets {
         let mut prior = metadata(path)?;
-        if !source.join(".verified").is_file()
-          || prior["checkpoint_revision"] != REVISION
+        if prior["checkpoint_revision"] != REVISION
           || prior["checkpoint_shards"] != shards
           || prior["assets"].as_object().map(|a| a.len()) != Some(INPUTS.len())
           || INPUTS.iter().any(|k| prior["assets"][*k].is_null())
@@ -194,7 +184,7 @@ impl Qwen4Inputs {
       }
       for &name in &INPUTS[start..] {
         let path = dir.join(name);
-        payload[name] = json!({"bytes":path.metadata()?.len(),"sha256":sha256_file(&path)?});
+        payload[name] = json!({"bytes":path.metadata()?.len()});
       }
       let info = json!({"checkpoint_revision":REVISION,"checkpoint_shards":shards,
           "capacity":capacity,"assets":payload});

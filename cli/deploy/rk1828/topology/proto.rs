@@ -422,6 +422,12 @@ pub(super) fn execute(task: Request) -> Result<Value> {
       output,
     ),
   };
+  let io = signature(&model)?;
+  save(&output, &model)?;
+  Ok(io)
+}
+
+fn signature(model: &ModelProto) -> Result<Value> {
   let graph = model.graph.as_ref().ok_or("Missing graph")?;
   let signature = |ports: &[ValueInfoProto]| {
     ports
@@ -430,7 +436,53 @@ pub(super) fn execute(task: Request) -> Result<Value> {
       .map(|p| json!(p))
       .collect::<Vec<_>>()
   };
-  let io = json!({"inputs":signature(&graph.input),"outputs":signature(&graph.output)});
-  save(&output, &model)?;
-  Ok(io)
+  Ok(json!({"inputs":signature(&graph.input),"outputs":signature(&graph.output)}))
+}
+
+pub(in crate::deploy::rk1828) fn inspect(path: &Path) -> Result<Value> {
+  signature(&load(path)?)
+}
+
+pub(in crate::deploy::rk1828) fn context(path: &Path, capacity: usize) -> Result<usize> {
+  let model = load(path)?;
+  let graph = model.graph.as_ref().ok_or("Missing ONNX graph")?;
+  let axes = Graph {
+    inputs: graph.input.iter().map(port).collect(),
+    outputs: graph.output.iter().map(port).collect(),
+    ..Graph::default()
+  }
+  .context_axes(capacity)?;
+  Ok(axes.inputs.len() + axes.outputs.len())
+}
+
+/// Keep the original weights in place while editing the attention body.
+pub(in crate::deploy::rk1828) fn current_rows(
+  input: &Path,
+  output: &Path,
+  rows: usize,
+) -> Result<()> {
+  let mut model = load(input)?;
+  let graph = model.graph.as_mut().ok_or("Missing ONNX graph")?;
+  Graph::read(graph)
+    .attention(attention::Action::CurrentRows { rows })?
+    .apply(graph, BTreeMap::new())?;
+  graph.value_info.clear();
+  if rows == 4 {
+    Graph::read(graph)
+      .attention(attention::Action::SplitRotary)?
+      .apply(graph, BTreeMap::new())?;
+  }
+  save(output, &model)?;
+  Ok(())
+}
+
+#[test]
+fn projected_delta_checks_exact_size_and_finite_values() -> Result<()> {
+  let temp = tempfile::tempdir()?;
+  let p = temp.path().join("delta.f32");
+  fs::write(&p, [0; 4])?;
+  assert!(delta_weights(&p).is_err());
+  fs::write(&p, f32::INFINITY.to_le_bytes().repeat(32960))?;
+  assert!(delta_weights(&p).is_err());
+  Ok(())
 }

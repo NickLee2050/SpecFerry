@@ -1,5 +1,6 @@
 pub mod generation;
 pub mod health;
+pub(crate) mod sdk_summary;
 
 use crate::common::Query;
 use serde_json::Value;

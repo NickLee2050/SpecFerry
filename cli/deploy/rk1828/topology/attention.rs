@@ -239,3 +239,62 @@ fn reject_cache_append_on_the_head_axis() {
   let error = graph.current_rows(4).unwrap_err();
   assert!(error.to_string().contains("KV append"));
 }
+
+#[test]
+fn only_cache_and_mask_axes_change() -> Result<()> {
+  let full = || {
+    let mut graph = Graph::default();
+    graph.input("mask", HALF, &[1, 1, 512]);
+    graph.input("slot", HALF, &[1, 512, 1]);
+    graph.input("hidden", HALF, &[128, 128]);
+    for i in (3..24).step_by(4) {
+      for name in ["key", "value"] {
+        graph.input(&format!("L{i}_past_{name}"), HALF, &[2, 512, 256]);
+        graph.output(&format!("L{i}_present_{name}"), HALF, &[2, 512, 256]);
+      }
+    }
+    graph
+  };
+  let axes = full().context_axes(512)?;
+  assert_eq!(axes.inputs.len() + axes.outputs.len(), 26);
+  assert!(axes.inputs.iter().all(|p| p[0] != 2));
+  let mut missing = full();
+  missing.inputs.pop();
+  assert!(missing.context_axes(512).is_err());
+  let mut wrong = full();
+  wrong.outputs[0][1] = json!(FLOAT);
+  assert!(wrong.context_axes(512).is_err());
+  Ok(())
+}
+
+#[test]
+fn current_kv_outputs_keep_full_history_for_internal_consumers() -> Result<()> {
+  for rows in [1, 4] {
+    let mut graph = Graph::default();
+    for kind in ["k", "v"] {
+      let projected = format!("projected_{kind}");
+      let name = format!("present_{kind}");
+      graph.op("Identity", &[&format!("current_{kind}")], &projected);
+      graph.node(
+        "Concat",
+        &[&format!("past_{kind}"), &projected],
+        &name,
+        json!({"axis":2}),
+      );
+      graph.op("Identity", &[&name], &format!("internal_{kind}"));
+      graph.output(&name, FLOAT, &[1, 2, 512, 8]);
+    }
+    let edited = graph.attention(Action::CurrentRows { rows })?;
+    for (i, kind) in ["k", "v"].into_iter().enumerate() {
+      let name = format!("present_{kind}");
+      assert_eq!(edited.nodes[i * 3].outputs[0], name);
+      assert_eq!(
+        edited.nodes[i * 3 + 1].inputs,
+        [format!("past_{kind}"), name.clone()]
+      );
+      assert_eq!(edited.nodes[i * 3 + 2].inputs[0], format!("{name}_full"));
+      assert_eq!(edited.outputs[i][2][2], rows);
+    }
+  }
+  Ok(())
+}

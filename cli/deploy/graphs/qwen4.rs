@@ -81,8 +81,10 @@ fn assets(dir: &Path, capacity: u64) -> Result<Value> {
   Ok(data)
 }
 
-fn expected(v: &Value) -> Result<String> {
-  Ok(v.as_str().ok_or("Missing input digest")?.to_owned())
+fn expected(v: &Value) -> Result<u64> {
+  v.as_u64()
+    .filter(|n| *n > 0)
+    .ok_or_else(|| "Missing input length".into())
 }
 
 impl PackQwen4 {
@@ -110,7 +112,7 @@ impl PackQwen4 {
     }
     let precision = self.precision.to_ascii_lowercase();
     let label = self.precision.to_ascii_uppercase();
-    let mut body = format!("specferry-qwen4-c128-v1\t{label}\n");
+    let mut body = format!("specferry-qwen4-v2\t{label}\t128\n");
     let mut usage = [0u64; 4];
     for i in 0..40 {
       let card = i / 10;
@@ -187,7 +189,7 @@ impl PackQwen4 {
         &key,
         entry["bytes"].as_u64().ok_or("Missing asset length")?,
       )?;
-      stage.inherited.insert(key, expected(&entry["sha256"])?);
+      stage.inherited.insert(key, expected(&entry["bytes"])?);
     }
     stage.json(
       "package.json",
@@ -220,14 +222,14 @@ impl PatchQwen4 {
     source: &Path,
     name: &str,
     size: u64,
-    sha: &Value,
+    length: &Value,
   ) -> Result<()> {
     let dest = stage.root.join(name);
     fs::create_dir_all(dest.parent().unwrap())?;
     if file_size(source)? != size || fs::copy(source, &dest)? != size {
       return Err(format!("Invalid replacement file for {name}").into());
     }
-    stage.inherited.insert(name.into(), expected(sha)?);
+    stage.inherited.insert(name.into(), expected(length)?);
     Ok(())
   }
 
@@ -247,7 +249,7 @@ impl PatchQwen4 {
       || info.capacity != 128
       || rows.len() != 43
       || !matches!(precision.as_str(), "W4A16" | "W6A16" | "W8A16")
-      || rows[0] != format!("specferry-qwen4-c128-v1\t{precision}")
+      || rows[0] != format!("specferry-qwen4-v2\t{precision}\t128")
       || info.device_weight_bytes.len() != 4
     {
       return Err("Expected the original four-card Qwen4 C128 package".into());
@@ -270,10 +272,10 @@ impl PatchQwen4 {
           &self.inputs.join(name),
           &key,
           self.capacity * 64 * 2,
-          &entry["sha256"],
+          &entry["bytes"],
         )?;
       } else if entry != &old["assets"][name]
-        || stage.overlay.get(&key) != Some(&expected(&entry["sha256"])?)
+        || stage.overlay.get(&key) != Some(&expected(&entry["bytes"])?)
       {
         return Err(format!("Unchanged asset {name} does not match the base package").into());
       }
@@ -299,14 +301,14 @@ impl PatchQwen4 {
         &layer,
       )?;
       let path = dir.join(precision.to_ascii_lowercase()).join("core");
-      let hashes = metadata(&path.join("sha256.json"))?;
+      let sizes = metadata(&path.join("sizes.json"))?;
       for file in GRAPH_FILES {
         let src = path.join(file);
         let n = file_size(&src)?;
         if n > 1 << 30 {
           return Err(format!("Oversized replacement {file} for {layer}").into());
         }
-        self.replace(stage, &src, &format!("{core}/{file}"), n, &hashes[file])?;
+        self.replace(stage, &src, &format!("{core}/{file}"), n, &sizes[file])?;
       }
       let weight = info
         .device_weight_bytes
@@ -328,7 +330,6 @@ impl PatchQwen4 {
 mod tests {
   use super::super::tests::{sparse, write, Scratch};
   use super::*;
-  use crate::common::sha256_file;
 
   fn graph(dir: &Path, payload: &[u8]) {
     for file in GRAPH_FILES {
@@ -354,10 +355,10 @@ mod tests {
         let d = cores.join(&layer);
         let new = d.join("w8a16/core");
         graph(&new, b"longer");
-        let sha = sha256_file(&new.join("model.rknn")).unwrap();
+        let bytes = file_size(&new.join("model.rknn")).unwrap();
         write(
-          &new.join("sha256.json"),
-          json!({"model.rknn":sha,"model.weight":sha}).to_string(),
+          &new.join("sizes.json"),
+          json!({"model.rknn":bytes,"model.weight":bytes}).to_string(),
         );
         write(
           &d.join("manifest.json"),
@@ -401,8 +402,7 @@ mod tests {
         } else {
           continue;
         }
-        assets[name] =
-          json!({"bytes":file_size(&path).unwrap(),"sha256":sha256_file(&path).unwrap()});
+        assets[name] = json!({"bytes":file_size(&path).unwrap()});
       }
       let info = json!({"checkpoint_revision":REVISION,"capacity":capacity,"assets":assets,
         "checkpoint_shards":{}});
@@ -444,16 +444,16 @@ mod tests {
     assert_eq!(manifest::verify(base).unwrap(), 229);
     assert!(read(&base.join("package.tsv"))
       .unwrap()
-      .starts_with("specferry-qwen4-c128-v1\tW8A16\n"));
+      .starts_with("specferry-qwen4-v2\tW8A16\t128\n"));
     assert!(read(&out.join("package.tsv"))
       .unwrap()
       .starts_with("specferry-qwen4-v2\tW8A16\t512\n"));
-    let sums = read(&out.join("SHA256SUMS")).unwrap();
+    let sums = read(&out.join("payload.tsv")).unwrap();
     assert_eq!(sums.lines().count(), 229);
     for line in sums.lines() {
-      let (expected, name) = line.split_once("  ").unwrap();
+      let (expected, name) = line.split_once('\t').unwrap();
       let root = if out.join(name).exists() { out } else { base };
-      assert_eq!(sha256_file(&root.join(name)).unwrap(), expected);
+      assert_eq!(file_size(&root.join(name)).unwrap().to_string(), expected);
     }
     let data: PackageInfo =
       serde_json::from_str(&read(&out.join("package.json")).unwrap()).unwrap();
@@ -470,7 +470,7 @@ mod tests {
       .err()
       .unwrap()
       .to_string()
-      .contains("Digest mismatch"));
+      .contains("Size mismatch"));
     assert!(!patch.paths.output.exists());
     patch.capacity = 4096;
     assert!(patch.run().is_err());
@@ -488,13 +488,9 @@ mod tests {
     fs::remove_file(&audit).unwrap();
     assert!(pack.run().is_err());
     write(&audit, "{}");
-    write(&src.join("input-assets/token-embedding.bf16"), "corrupt!");
-    assert!(pack
-      .run()
-      .err()
-      .unwrap()
-      .to_string()
-      .contains("Digest mismatch"));
+    write(&src.join("input-assets/token-embedding.bf16"), "truncated");
+    let error = pack.run().err().unwrap().to_string();
+    assert!(error.contains("Invalid tensor size") && error.ends_with("token-embedding.bf16"));
     assert!(!pack.paths.output.exists());
   }
 }

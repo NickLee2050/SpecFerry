@@ -9,24 +9,18 @@ fn affected(change: &str, row: &Value) -> bool {
   match change {
     p if p.starts_with("framework/devices/rk1828/graph") => !session,
     p if p.starts_with("framework/devices/rk1828/session")
-      || p.starts_with("framework/devices/rk1828/rust/session/")
       || p.ends_with("_session.rs")
       || p.ends_with("/rk1828/session.rs") =>
     {
       session
     }
-    "framework/cli/rk1828_gemma_session.cpp" | "framework/models/gemma4/rk1828/session.cpp" => {
-      session && model.starts_with("Gemma")
-    }
     // The DeltaNet implementation has callers in more than one model family.
     p if p.starts_with("framework/models/qwen4/rk1828/delta_m1")
-      || p.starts_with("framework/models/qwen4/rk1828/ops/delta")
-      || p.starts_with("framework/devices/rk1828/rust/models/qwen4/ops/delta") =>
+      || p.starts_with("framework/models/qwen4/rk1828/ops/delta") =>
     {
       !session && (model.starts_with("Qwen4-") || model == "Qwen3.5-9B")
     }
-    p if p.starts_with("framework/devices/rk1828/rust/models/qwen4/")
-      || p.starts_with("framework/models/qwen4/rk1828/")
+    p if p.starts_with("framework/models/qwen4/rk1828/")
       || p == "framework/cli/rk1828_qwen4_generate.rs" =>
     {
       !session && model.starts_with("Qwen4-")
@@ -116,8 +110,6 @@ mod tests {
   fn reviewed_changes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     for (change, n) in [
-      ("framework/devices/rk1828/graph.cpp", 122),
-      ("framework/devices/rk1828/graph/graph.cpp", 122),
       ("framework/devices/rk1828/graph/native.rs", 122),
       ("framework/models/text/rk1828/model/pipeline.rs", 21),
       ("framework/models/text/rk1828/mod.rs", 80),
@@ -125,7 +117,6 @@ mod tests {
       ("framework/models/gemma4/rk1828/unified.rs", 19),
       ("framework/inference/requests.rs", 150),
       ("framework/models/qwen4/rk1828/requests.rs", 21),
-      ("framework/devices/rk1828/rust/models/qwen4/requests.rs", 21),
       ("deployment:Gemma4-E4B:SpecFerry:W8A16", 7),
       ("unknown", 150),
     ] {

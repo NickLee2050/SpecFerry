@@ -11,14 +11,14 @@ dest=${3:?expected a new staging directory}
 # Separate clones and worktrees, even when the branch or the checkout name changes.
 key=$(printf '%s\n' "$(hostname)" "$PWD" | cksum | cut -d' ' -f1)
 files=$dest/sources
-git ls-files -co --exclude-standard -z -- Cargo.toml Cargo.lock CMakeLists.txt cmake \
-  cli framework tools/build tools/reference/rk1828_dense.rs \
+git ls-files -co --exclude-standard -z -- Cargo.toml Cargo.lock \
+  cli framework tools/build \
   tools/validate/rk1828 tools/validate/qwen3_5/tolerances.json \
   tools/deploy/export/rk1828/check_toolchain.sh config/catalog.toml |
   while IFS= read -r -d '' path; do
     case $path in
-      *.rs|*.h|*.hpp|*.c|*.cpp|*.cmake|*.sh|*/Cargo.toml|*/CMakeLists.txt|Cargo.*|CMakeLists.txt|\
-      cmake/devices/rk1828/runners.txt|cli/platform/np101/host/faults.txt|config/catalog.toml|\
+      *.rs|*.sh|*/Cargo.toml|Cargo.*|\
+      tools/build/rk1828/runners.txt|cli/platform/np101/host/faults.txt|config/catalog.toml|\
       tools/validate/qwen3_5/tolerances.json)
         if [[ -f $path && ! -L $path ]]; then printf '%s\0' "$path"; fi ;;
     esac

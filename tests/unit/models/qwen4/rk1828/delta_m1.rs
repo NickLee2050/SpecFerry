@@ -151,7 +151,11 @@ fn archived_projection() -> crate::runtime::Result<()> {
   ] {
     let words = read_words(&split.join(format!("weights/{name}.bf16")))?;
     assert_eq!(words.len(), n);
-    weights.extend(words.into_iter().map(|word| f32::from_bits(u32::from(word) << 16)));
+    weights.extend(
+      words
+        .into_iter()
+        .map(|word| f32::from_bits(u32::from(word) << 16)),
+    );
   }
   let mut model = DeltaM1::new(&weights)?;
   let taps: Vec<_> = read_words(&past.join("past_convolution.f16"))?
@@ -161,7 +165,10 @@ fn archived_projection() -> crate::runtime::Result<()> {
   assert!(taps.iter().all(|x| x.is_finite()));
   model.restore(&taps, &read_f32(&past.join("past_recurrent.f32"))?)?;
   let mut out = vec![0.; V];
-  model.advance(&read_f32(&split.join("w8a16-board/projection.f32"))?, &mut out)?;
+  model.advance(
+    &read_f32(&split.join("w8a16-board/projection.f32"))?,
+    &mut out,
+  )?;
   let (taps, state) = model.snapshot()?;
   for (name, actual) in [
     ("pre_output_projection", out),

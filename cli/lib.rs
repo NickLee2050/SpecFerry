@@ -7,6 +7,7 @@ mod deploy;
 pub mod discovery;
 pub mod experiments;
 pub mod logs;
+pub mod np101;
 pub mod platform;
 pub mod remote;
 mod scheduler;

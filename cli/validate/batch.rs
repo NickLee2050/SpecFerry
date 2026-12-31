@@ -1,5 +1,7 @@
 //! One JSON object per line, with paths relative to the manifest. Tensor pairs
 //! are independent. A snapshot keeps its own ordered checks and report layout.
+mod np101_qwen;
+
 use super::{pool::WINDOW, Comparator, Dtype, Prefixes, Report, Result, Validate};
 use crate::common::Query;
 use serde::Deserialize;
@@ -122,6 +124,10 @@ fn manifest(path: &Path) -> Result<Vec<Pair>> {
 impl Comparator {
   pub fn batch(&mut self, path: &Path, check: bool) -> Result<Report> {
     self.compare_pairs(&manifest(path)?, check)
+  }
+
+  pub fn np101_qwen(&mut self, reference: &Path, actual: &Path) -> Result<Report> {
+    self.compare_pairs(&np101_qwen::pairs(reference, actual)?, true)
   }
 
   fn compare_pairs(&mut self, pairs: &[Pair], check: bool) -> Result<Report> {

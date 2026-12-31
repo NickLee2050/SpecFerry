@@ -126,8 +126,7 @@ impl PackGraphs {
       json!({"model":model,"precision":self.precision,"cores":1}),
       path,
     )?;
-    let legacy_head = self.name == Model::Qwen && path.starts_with("head");
-    if info["fixture"] != false && !(legacy_head && info.get("fixture").is_none()) {
+    if info["fixture"] != false {
       return Err(format!("Expected a full checkpoint in {path}").into());
     }
     Ok(info)
@@ -322,7 +321,6 @@ impl PackGraphs {
 mod tests {
   use super::super::tests::{graph, sparse, stage, write, Scratch};
   use super::*;
-  use crate::common::sha256_file;
   use std::os::unix::fs::MetadataExt;
 
   fn args(root: &Path, model: Model, capacity: u64, prec: &str) -> PackGraphs {
@@ -420,7 +418,7 @@ mod tests {
         let path = src.join(format!("head{i}"));
         graph(&path, HEAD, MIB);
         let info = json!({"start":62080*i,"stop":62080*(i+1),"precision":"w4a16",
-            "cores":1,"model":"qwen3_5_text"});
+            "cores":1,"fixture":false,"model":"qwen3_5_text"});
         write(&path.join("part.json"), info.to_string());
       }
       sparse(&src.join("tables/embed_tokens.bf16"), 248320 * 4096 * 2);
@@ -438,18 +436,7 @@ mod tests {
     qwen_fixture(&small);
     let base = &small.paths.output;
     small.build(&mut stage(base)).unwrap();
-    // The embedding is a sparse zero table. Use its independently measured SHA-256
-    // so regular unit tests need not read two GiB from the test filesystem.
-    let mut sums = String::new();
-    for name in manifest::files(base).unwrap() {
-      let sha = if name == "tables/embed_tokens.bf16" {
-        "235ea135c4122a71ed951a184e68c6f9a6aff72473a744f9844c8783ad8ec377".into()
-      } else {
-        sha256_file(&base.join(&name)).unwrap()
-      };
-      writeln!(sums, "{sha}  {name}").unwrap();
-    }
-    write(&base.join("SHA256SUMS"), sums);
+    manifest::write(base).unwrap();
     let mut wide = args(&temp.0, Model::Qwen, 512, "w4a16");
     wide.base = Some(base.clone());
     qwen_fixture(&wide);
@@ -500,6 +487,10 @@ mod tests {
       .err()
       .unwrap()
       .to_string()
-      .contains("Unverified"));
+      .contains("matching precision"));
+    // A same-length edit above reaches the semantic check. Truncation must fail earlier.
+    write(&base.join("placement.tsv"), "truncated");
+    let error = wide.base().err().unwrap().to_string();
+    assert!(error.contains("Invalid package entry") && error.ends_with("placement.tsv"));
   }
 }

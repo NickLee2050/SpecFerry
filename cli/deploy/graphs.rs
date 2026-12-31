@@ -13,7 +13,7 @@ use crate::common::Report;
 use crate::platform::rk1828::compiler::{graph_cost, Layout};
 use crate::workflow::placement::{grouped, Bindings, Usage, MIB};
 use clap::Args;
-use manifest::Checksums;
+use manifest::Inventory;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use specferry_inference::Result;
@@ -75,8 +75,8 @@ fn weight_size(dir: &Path) -> Result<u64> {
 
 struct Stage<'a> {
   root: &'a Path,
-  inherited: Checksums,
-  overlay: Checksums,
+  inherited: Inventory,
+  overlay: Inventory,
   peaks: Option<[u64; 4]>,
 }
 
@@ -101,8 +101,8 @@ impl Paths {
     let count = publish(&self.output, |root| {
       let mut stage = Stage {
         root,
-        inherited: Checksums::new(),
-        overlay: Checksums::new(),
+        inherited: Inventory::new(),
+        overlay: Inventory::new(),
         peaks: None,
       };
       build(&mut stage)?;
@@ -148,11 +148,11 @@ impl Stage<'_> {
     Ok(())
   }
 
-  fn inherit(&mut self, checksums: &Checksums, name: &str) -> Result<()> {
-    let sha = checksums
+  fn inherit(&mut self, inventory: &Inventory, name: &str) -> Result<()> {
+    let bytes = inventory
       .get(name)
-      .ok_or_else(|| format!("Missing base checksum for {name}"))?;
-    self.inherited.insert(name.into(), sha.clone());
+      .ok_or_else(|| format!("Missing base entry for {name}"))?;
+    self.inherited.insert(name.into(), *bytes);
     Ok(())
   }
 
@@ -201,7 +201,7 @@ fn e4b_ports(packed: bool, reader: bool) -> Ports {
 }
 
 // Serialize maps in export order. Sorting by name changes both equal-cost placement
-// and the historical plan.json digest.
+// and the corresponding plan.json entry.
 #[derive(Default)]
 struct Costs([Vec<(String, u64)>; 4]);
 
@@ -268,7 +268,7 @@ struct Base<'a> {
   root: &'a Path,
   placements: Bindings,
   costs: [BTreeMap<String, u64>; 4],
-  sums: Checksums,
+  sums: Inventory,
 }
 
 impl<'a> Base<'a> {

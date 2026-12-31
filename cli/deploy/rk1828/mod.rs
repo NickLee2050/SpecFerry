@@ -4,6 +4,7 @@ mod export;
 mod graph;
 mod layers;
 mod oracle;
+mod packed;
 mod qwen;
 mod reference;
 mod topology;
@@ -114,7 +115,7 @@ pub(crate) fn remote_request(path: &Path, model: &str) -> Result<Value> {
       || !Path::new(output)
         .components()
         .all(|c| matches!(c, Component::Normal(_)))
-      || Path::new(output).starts_with("SHA256SUMS")
+      || Path::new(output).starts_with("payload.tsv")
       || outputs
         .iter()
         .any(|p| p.starts_with(output) || Path::new(output).starts_with(p))
@@ -131,7 +132,7 @@ pub(crate) fn remote_request(path: &Path, model: &str) -> Result<Value> {
     }
     match serde_json::from_value::<Task>(item.clone())? {
       Task::Layers(l) => {
-        l.adapter()?;
+        l.plan()?;
       }
       Task::Qwen(qwen::Request::Context { check: true, .. }) => {
         return Err("Expected a file export".into())

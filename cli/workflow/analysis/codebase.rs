@@ -53,7 +53,7 @@ struct Count {
 }
 
 fn platform(name: &str) -> &'static str {
-  if name.contains("rk1828") || name.ends_with("/test_qwen_delta_chunk.py") {
+  if name.contains("rk1828") {
     "rk1828"
   } else if name.contains("np101") {
     "np101"

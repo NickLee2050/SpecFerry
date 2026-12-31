@@ -1,7 +1,7 @@
 //! Offline layer exports. Model-specific geometry is checked by dense::Graph.
 use super::Worker;
 use crate::common::storage::atomic;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use specferry_inference::Result;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ fn default_size<const SIZE: usize>() -> usize {
   SIZE
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Request {
   Dense {
@@ -65,9 +65,9 @@ pub(super) enum Request {
 }
 
 impl Request {
-  pub(super) fn adapter(&self) -> Result<(&'static str, &Path, &'static str)> {
+  pub(super) fn plan(&self) -> Result<(&Path, &'static str)> {
     use Request::*;
-    let (module, output, manifest, capacity, cores, precision) = match self {
+    let (output, manifest, capacity, cores, precision) = match self {
       Dense {
         output,
         capacity,
@@ -75,7 +75,6 @@ impl Request {
         precision,
         ..
       } => (
-        "dense",
         output,
         "layer.json",
         Some(*capacity),
@@ -107,14 +106,7 @@ impl Request {
         } else {
           "part.json"
         };
-        (
-          "dense_io",
-          output,
-          file,
-          Some(*capacity),
-          *cores,
-          precision.as_deref(),
-        )
+        (output, file, Some(*capacity), *cores, precision.as_deref())
       }
       RowProbe {
         output,
@@ -127,7 +119,6 @@ impl Request {
           return Err("Invalid probe rows or capacity".into());
         }
         (
-          "row_probe",
           output,
           "profile.json",
           Some(*capacity),
@@ -168,29 +159,22 @@ impl Request {
           }
           "layer.json"
         };
-        (
-          "gemma4.rows",
-          output,
-          file,
-          *capacity,
-          1,
-          precision.as_deref(),
-        )
+        (output, file, *capacity, 1, precision.as_deref())
       }
     };
     if !matches!(capacity, None | Some(128 | 512 | 1024 | 2048)) {
       return Err("Unsupported context capacity".into());
     }
     super::export::run(json!({"action":"config","cores":cores,"precision":precision}))?;
-    Ok((module, output, manifest))
+    Ok((output, manifest))
   }
 
   pub(super) fn run(self, worker: &mut Worker) -> Result<Value> {
-    let (module, output, manifest) = self.adapter()?;
+    let (output, manifest) = self.plan()?;
     if output.try_exists()? {
       return Err(format!("Expected a new export directory: {}", output.display()).into());
     }
-    let result = worker.call(module, serde_json::to_value(&self)?)?;
+    let result = super::dense::export_layers(worker, &self)?;
     if !result.is_object() {
       return Err("Layer export returned no metadata".into());
     }
@@ -203,40 +187,34 @@ impl Request {
 
 #[test]
 fn layer_export_options() -> Result<()> {
-  let adapter = |mut request: Value| -> Result<_> {
+  let plan = |mut request: Value| -> Result<_> {
     request["checkpoint"] = json!("model");
     request["output"] = json!("new");
     let request: Request = serde_json::from_value(request)?;
-    let (module, _, manifest) = request.adapter()?;
-    Ok((module, manifest))
+    let (_, manifest) = request.plan()?;
+    Ok(manifest)
   };
-  for (request, module, file) in [
-    (json!({"action":"dense","layer":0}), "dense", "layer.json"),
-    (
-      json!({"action":"dense-io","part":"tables"}),
-      "dense_io",
-      "tables.json",
-    ),
+  for (request, file) in [
+    (json!({"action":"dense","layer":0}), "layer.json"),
+    (json!({"action":"dense-io","part":"tables"}), "tables.json"),
     (
       json!({"action":"row-probe","layer":0,"rows":8,"precision":"w6a16"}),
-      "row_probe",
       "profile.json",
     ),
     (
       json!({"action":"gemma-rows","layer":0,"rows":128,"shape_pair":true,
             "precision":"w4a16","capacity":512}),
-      "gemma4.rows",
       "pair.json",
     ),
   ] {
-    assert_eq!(adapter(request)?, (module, file));
+    assert_eq!(plan(request)?, file);
   }
   for invalid in [
     json!({"action":"dense-io","part":"head4"}),
     json!({"action":"gemma-rows","layer":0,"rows":128,"shape_pair":true,
            "precision":"w4a16","capacity":512,"packed":true}),
   ] {
-    assert!(adapter(invalid).is_err());
+    assert!(plan(invalid).is_err());
   }
   Ok(())
 }

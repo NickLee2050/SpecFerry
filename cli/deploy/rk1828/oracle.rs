@@ -34,7 +34,8 @@ pub(super) enum Request {
     layers: Vec<usize>,
     ids: PathBuf,
     fixtures: Option<PathBuf>,
-    runner: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+    capture: Option<PathBuf>,
     capacity: Option<usize>,
   },
 }
@@ -84,9 +85,9 @@ impl Request {
         let module = "tools.reference.rk1828_portfolio";
         let checkpoint = absolute(checkpoint)?;
         let maximum = max_new.map_or(16, NonZeroUsize::get);
-        let params = json!({"checkpoint":checkpoint,"check_shapes":check_shapes,
-          "maximum":maximum,"threads":threads.map_or(8,NonZeroUsize::get)});
-        let mut config = worker.call(module, params.clone())?;
+        let params = json!({"checkpoint":checkpoint,"maximum":maximum,
+          "threads":threads.map_or(std::thread::available_parallelism()?.get(),NonZeroUsize::get)});
+        let mut config = super::dense::portfolio(&checkpoint, check_shapes)?;
         config["checkpoint"] = json!(checkpoint);
         let Some(ids) = greedy_ids else {
           config["action"] = json!("shapes");
@@ -164,7 +165,8 @@ impl Request {
         layers,
         ids,
         fixtures,
-        runner,
+        baseline,
+        capture,
         capacity,
       } => {
         let capacity = capacity.unwrap_or(128);
@@ -174,21 +176,16 @@ impl Request {
         {
           return Err("Expected increasing dense layers and capacity 128 or 512".into());
         }
-        let reports = worker.call(
-          "tools.reference.rk1828_dense",
-          json!({
-            "checkpoint":absolute(checkpoint)?,"layers":layers,"ids":absolute(ids)?,
-            "fixtures":fixtures.map(absolute).transpose()?,
-            "runner":runner.map(absolute).transpose()?,"capacity":capacity
-          }),
-        )?;
-        let rows = reports
-          .as_array()
-          .ok_or("Missing dense reference reports")?;
-        if rows.len() != layers.len() || rows.iter().zip(layers).any(|(r, i)| r["layer"] != i) {
-          return Err("Mismatched dense reference layers".into());
+        super::dense::Replay {
+          checkpoint,
+          layers,
+          ids,
+          fixtures,
+          baseline,
+          capture,
+          capacity,
         }
-        Ok(reports)
+        .run(worker)
       }
     }
   }

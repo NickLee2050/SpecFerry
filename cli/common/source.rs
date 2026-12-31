@@ -46,10 +46,8 @@ pub(crate) fn language(path: &Path) -> Option<&'static str> {
   if path.starts_with(".cache") || path.starts_with("build") {
     return None;
   }
-  match path.file_name()?.to_str()? {
-    "Makefile" | "GNUmakefile" => return Some("makefile"),
-    "CMakeLists.txt" => return Some("cmake"),
-    _ => {}
+  if path.file_name()? == "CMakeLists.txt" {
+    return Some("cmake");
   }
   match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
     "cmake" => Some("cmake"),

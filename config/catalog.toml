@@ -80,6 +80,7 @@ description = "Select tensor slices by index"
 [operators.topk]
 description = "Select the highest scoring values and their indices"
 [programs.runtime]
+[programs.device-checks]
 [programs.cli]
 [programs.compiler-smoke]
 

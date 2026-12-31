@@ -4,8 +4,8 @@ use std::fs;
 
 fn workspace(name: &str) -> Scratch {
   let tree = Scratch::new(name);
-  tree.write("CMakeLists.txt", "");
-  tree.write("tools/benchmark/fixture", "");
+  tree.write("Cargo.toml", "");
+  tree.write("framework/inference/fixture", "");
   tree
 }
 
@@ -634,7 +634,7 @@ fn queue_paths_and_controller_logs_are_scoped_and_read_only() {
   assert_eq!(before, run(&[], 0));
   let controller = dir.join("evidence/controller.log");
   fs::remove_file(&controller).unwrap();
-  std::os::unix::fs::symlink(tree.0.join("CMakeLists.txt"), controller).unwrap();
+  std::os::unix::fs::symlink(tree.0.join("Cargo.toml"), controller).unwrap();
   run(&["--log"], 1);
   assert!(run(&["--paths"], 0)["rows"][0]["log"].is_null());
 }
@@ -1020,15 +1020,12 @@ fn workspace_filters_and_format_preview_are_read_only() {
   run(&["--debug"], 2);
   run(&["--test", "--publish-cli"], 2);
   let soc = run(&["--test", "--target", "np101-soc", "--debug"], 0);
-  assert_eq!(soc["total"], 2);
-  assert!(soc["rows"][0]["command"]
-    .as_str()
-    .unwrap()
-    .contains("np101-soc/default/debug"));
-  assert!(soc["rows"][0]["command"]
-    .as_str()
-    .unwrap()
-    .contains("-DCMAKE_BUILD_TYPE=Debug"));
+  assert_eq!(soc["total"], 1);
+  assert_eq!(soc["summary"]["build_mode"], "Debug");
+  assert_eq!(soc["summary"]["compile_only"], true);
+  let command = soc["rows"][0]["command"].as_str().unwrap();
+  assert!(command.contains("-p specferry-np101 --lib --target riscv64gc-unknown-linux-gnu"));
+  assert!(command.ends_with(" --no-run") && !command.contains(" --release"));
   assert!(tests["rows"][0]["command"]
     .as_str()
     .unwrap()

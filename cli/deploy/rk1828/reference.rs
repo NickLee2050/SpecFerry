@@ -1,5 +1,5 @@
-//! Plan offline RK1828 text references. Tensor evaluation and tokenizer calls
-//! stay in the independent model library. Each request covers the full input set.
+//! Validate RK1828 text reference inputs and results. Only the independent model
+//! evaluation and tokenizer need the external libraries.
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use specferry_inference::Result;
@@ -76,20 +76,43 @@ fn shapes(root: &Path, expected: Shapes, tied: bool) -> Result<Value> {
     shape: Vec<u64>,
   }
   let mut actual = Shapes::new();
-  for file in fs::read_dir(root)? {
-    let file = file?;
-    if !file
-      .file_name()
-      .to_string_lossy()
-      .ends_with(".safetensors.header.json")
-    {
-      continue;
+  let mut record = |name: &str, shape| -> Result<()> {
+    let key = name.replacen("model.language_model.", "model.", 1);
+    if actual.insert(key.clone(), shape).is_some() {
+      return Err(format!("Duplicate tensor {key}").into());
     }
-    let shard: BTreeMap<String, Tensor> = read(&file.path())?;
-    for (name, tensor) in shard {
-      let key = name.replace("model.language_model.", "model.");
-      if actual.insert(key.clone(), tensor.shape).is_some() {
-        return Err(format!("Duplicate tensor {key}").into());
+    Ok(())
+  };
+  // A complete checkpoint is authoritative. Standalone header copies support early
+  // model selection on hosts where the full weight shards have not been staged.
+  let mut headers = Vec::new();
+  let mut weights = false;
+  for entry in fs::read_dir(root)? {
+    let file = entry?;
+    let name = file.file_name();
+    let name = name.to_string_lossy();
+    if name.ends_with(".safetensors.header.json") {
+      headers.push(file.path());
+    }
+    weights |= name.ends_with(".safetensors");
+  }
+  if weights {
+    for entry in crate::deploy::weights::inventory(root)? {
+      record(
+        &entry.source_name,
+        entry.shape.into_iter().map(u64::from).collect(),
+      )?;
+    }
+  } else {
+    for file in headers {
+      let mut data = specferry_inference::artifacts::read_json(&file)?;
+      data
+        .as_object_mut()
+        .ok_or("Invalid tensor header")?
+        .remove("__metadata__");
+      let shard: BTreeMap<String, Tensor> = serde_json::from_value(data)?;
+      for (name, tensor) in shard {
+        record(&name, tensor.shape)?;
       }
     }
   }
@@ -417,6 +440,30 @@ pub(super) fn run(request: Value) -> Result<Value> {
       requested,
     } => Ok(json!(limit(input_count, capacity, requested)?)),
   }
+}
+
+#[test]
+fn portfolio_checks_local_weights_before_standalone_headers() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let root = tmp.path();
+  let expected = Shapes::from([("lm_head.weight".to_owned(), vec![2, 2])]);
+  let metadata = json!({"__metadata__":{"format":"pt"},"model.language_model.embed_tokens.weight":{
+      "shape":[2,2],"dtype":"BF16","data_offsets":[0,8]}})
+  .to_string();
+  let header = root.join("model.safetensors.header.json");
+  fs::write(&header, &metadata)?;
+  assert!(shapes(root, expected.clone(), false).is_err());
+  assert_eq!(shapes(root, expected.clone(), true)?["matched"], 1);
+  let file = root.join("model.safetensors");
+  let mut raw = (metadata.len() as u64).to_le_bytes().to_vec();
+  raw.extend(metadata.as_bytes());
+  fs::write(&file, &raw)?;
+  assert!(shapes(root, expected.clone(), true).is_err());
+  raw.extend([0; 8]);
+  fs::write(&file, raw)?;
+  fs::write(&header, "{}")?;
+  assert_eq!(shapes(root, expected, true)?["matched"], 1);
+  Ok(())
 }
 
 #[test]

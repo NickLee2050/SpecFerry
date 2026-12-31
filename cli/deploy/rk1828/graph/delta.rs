@@ -1,6 +1,5 @@
 //! Validate DeltaNet source layers and record graph identities after export.
 use super::*;
-use crate::common::sha256_file;
 use crate::deploy::graphs::GRAPH_FILES;
 use std::{fs::File, io::Write};
 
@@ -40,15 +39,18 @@ pub(super) fn record(source: &Path, output: &Path, record: Record) -> Result<Val
       inputs,
       outputs,
     } => {
-      let mut digests = BTreeMap::new();
+      let mut lengths = BTreeMap::new();
       for path in pair(source, layer)? {
-        digests.insert(path.strip_prefix(source)?.to_owned(), sha256_file(&path)?);
+        lengths.insert(
+          path.strip_prefix(source)?.to_owned(),
+          path.metadata()?.len(),
+        );
       }
       (
         "manifest.json",
         json!({
           "layers":[layer,layer+1],"rows":1,"inputs":inputs,"outputs":outputs,
-          "source_sha256":digests,"onnx_sha256":sha256_file(&output.join("model.onnx"))?
+          "source_bytes":lengths,"onnx_bytes":output.join("model.onnx").metadata()?.len()
         }),
       )
     }
@@ -61,12 +63,12 @@ pub(super) fn record(source: &Path, output: &Path, record: Record) -> Result<Val
       for stage in stages {
         for file in GRAPH_FILES {
           let name = format!("{stage}/{file}");
-          artifacts.insert(name.clone(), sha256_file(&output.join(name))?);
+          artifacts.insert(name.clone(), output.join(name).metadata()?.len());
         }
       }
       (
         "provenance.json",
-        json!({"source_sha256":sha256_file(source)?,"artifacts":artifacts}),
+        json!({"source_bytes":source.metadata()?.len(),"artifacts":artifacts}),
       )
     }
   };

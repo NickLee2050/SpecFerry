@@ -13,8 +13,6 @@ channel = os.fdopen(os.dup(1), "w", encoding="utf-8")
 os.dup2(2, 1)
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
-from tools.deploy.export.rk1828.common import planner  # noqa: E402
-
 
 def send(**message):
     data = dict(version=1, id=request["id"], **message)
@@ -31,7 +29,6 @@ def callback(task, **fields):
     return reply["result"]
 
 
-planner.callback = callback
 initialized = False
 for line in sys.stdin:
     request = json.loads(line)
@@ -65,6 +62,8 @@ for line in sys.stdin:
             torch.set_num_threads(args.threads)
             torch.set_num_interop_threads(2 if name.endswith(".qwen4.reference") else 1)
         initialized = True
+        if name.endswith(".qwen4.attention"):
+            args.resolve = callback
         send(result=adapter.execute(args))
     except Exception as exc:
         traceback.print_exc()
