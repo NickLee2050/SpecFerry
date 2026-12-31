@@ -20,11 +20,7 @@ pub struct Tensor {
 pub enum Op {
   Add,
   Multiply,
-  Subtract,
-  Maximum,
-  Minimum,
   Sigmoid,
-  Relu,
   Swish,
   Rsqrt,
   DataConvert,
@@ -205,7 +201,6 @@ impl GraphBuilder {
     let code = match op {
       Op::Sigmoid => VSI_NN_OP_SIGMOID,
       Op::Swish => VSI_NN_OP_SWISH,
-      Op::Relu => VSI_NN_OP_RELU,
       Op::Rsqrt => VSI_NN_OP_RSQRT,
       Op::DataConvert => VSI_NN_OP_DATACONVERT,
       _ => return Err("expected a unary operator".into()),
@@ -227,9 +222,6 @@ impl GraphBuilder {
     let code = match op {
       Op::Add => VSI_NN_OP_ADD,
       Op::Multiply => VSI_NN_OP_MULTIPLY,
-      Op::Subtract => VSI_NN_OP_SUBTRACT,
-      Op::Maximum => VSI_NN_OP_MAXIMUM,
-      Op::Minimum => VSI_NN_OP_MINIMUM,
       _ => return Err("expected a binary operator".into()),
     };
     if right.spec.shape.len() > left.spec.shape.len()

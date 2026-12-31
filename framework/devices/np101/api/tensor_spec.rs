@@ -19,15 +19,6 @@ pub fn parse_dtype(name: &str) -> Result<DataType> {
   }
 }
 
-pub fn dtype_name(dtype: DataType) -> &'static str {
-  match dtype {
-    DataType::Float16 => "F16",
-    DataType::Float32 => "F32",
-    DataType::Int32 => "I32",
-    DataType::Bool8 => "BOOL",
-  }
-}
-
 pub fn dtype_bytes(dtype: DataType) -> usize {
   match dtype {
     DataType::Float16 => 2,

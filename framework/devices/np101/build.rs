@@ -11,7 +11,7 @@ const WRAPPER: &str = r#"
 #include <stddef.h>
 #include <vsi_nn_pub.h>
 _Static_assert(sizeof(vsi_size_t) == 4, "unsupported VSI shape type");
-_Static_assert(VX_VA40_EXT_SUPPORT == 0, "unsupported reshape signature");
+_Static_assert(VX_VA40_EXT_SUPPORT == 0, "unsupported OpenVX tensor ABI");
 _Static_assert(VSI_NN_MAX_DIM_NUM == 8, "unsupported SDK tensor rank");
 _Static_assert(VSI_SUCCESS == 0 && VX_SUCCESS == 0, "unexpected success code");
 enum sf_layout {
@@ -76,8 +76,8 @@ fn main() {
         "vsi_nn_(CreateContext|ReleaseContext|GetVersion(Major|Minor|Patch)|CreateGraph|",
         "ReleaseGraph|SetGraphVersion|SetGraphInputs|SetGraphOutputs|SetupGraph|VerifyGraph|",
         "RunGraph|AddTensor|GetTensor|AddNode|CopyDataToTensor|ConvertTensorToData|Free|",
-        "CreateViewTensor|Float32ToDtype|DtypeToFloat32)|vx(GetStatus|IsGraphVerified|",
-        "RetainReference|ReleaseTensor|ReshapeTensor|TensorCopyNode|ReleaseNode|",
+        "CreateViewTensor|Float32ToDtype)|vx(GetStatus|IsGraphVerified|",
+        "RetainReference|ReleaseTensor|TensorCopyNode|ReleaseNode|",
         "GetParameterByIndex|AddParameterToGraph|ReleaseParameter|SetGraphParameterByIndex|",
         "VerifyGraph|ProcessGraph|MapTensorPatch|UnmapTensorPatch)"
       ),

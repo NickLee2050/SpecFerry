@@ -41,45 +41,6 @@ impl GraphBuilder {
   }
 }
 
-/// Selection avoids FP16 addition, which can flush subnormal embedding values.
-pub fn lookup_blocks(g: &GraphBuilder, blocks: &[Tensor], tokens: Tensor) -> Result<Tensor> {
-  if tokens.spec.dtype != Int32 || tokens.spec.shape.len() != 1 || blocks.is_empty() {
-    return Err("blocked lookup requires FP16 blocks and an INT32 token vector".into());
-  }
-  let count = tokens.spec.shape[0];
-  let mut result = None;
-  let mut offset = 0i32;
-  for &block in blocks {
-    let dims = block.spec.shape;
-    if block.spec.dtype != Float16 || dims.len() != 2 || dims[0] != blocks[0].spec.shape[0] {
-      return Err("vocabulary block widths/dtypes differ".into());
-    }
-    let rows = i32::try_from(dims[1])?;
-    let local = g.binary(Op::Subtract, tokens, g.integer(offset)?)?;
-    let positive = g.binary(Op::Maximum, local, g.integer(0)?)?;
-    let bounded = g.binary(Op::Minimum, positive, g.integer(rows - 1)?)?;
-    let embedding = g.gather(block, bounded, 1)?;
-    let mask = TensorSpec::new(Bool8, [count]);
-    let lower = g.compare(
-      local,
-      g.integer(0)?,
-      mask,
-      VSI_NN_RELATIONAL_OPS_GREAT_EQUAL,
-    )?;
-    let upper = g.compare(local, g.integer(rows)?, mask, VSI_NN_RELATIONAL_OPS_LESS)?;
-    let previous = match result {
-      None => g.scalar(0.0, Float16)?,
-      Some(tensor) => tensor,
-    };
-    let selected = g.select(g.reshape(lower, [1, count])?, embedding, previous)?;
-    result = Some(g.select(g.reshape(upper, [1, count])?, selected, previous)?);
-    offset = offset
-      .checked_add(rows)
-      .ok_or("vocabulary row count overflow")?;
-  }
-  result.ok_or_else(|| "empty vocabulary".into())
-}
-
 fn concatenate(g: &GraphBuilder, blocks: &[Tensor]) -> Result<Tensor> {
   let (&first, rest) = blocks.split_first().ok_or("empty logit blocks")?;
   rest

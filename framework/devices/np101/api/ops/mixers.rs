@@ -1,7 +1,6 @@
 use super::super::sdk::*;
 use super::super::{
-  tensor::reshape_backing, validate_cache_append, DataType, Result, TensorSpec, WeightRecord,
-  WeightStore,
+  validate_cache_append, DataType, Result, TensorSpec, WeightRecord, WeightStore,
 };
 use super::{GraphBuilder, LinearBackend, Op, Tensor};
 use DataType::{Bool8, Float16, Float32, Int32};
@@ -19,19 +18,6 @@ pub fn indexed_append(
     .tensorstackconcat
     .axis = 1;
   Ok(storage)
-}
-
-pub fn storage_reshape(
-  g: &GraphBuilder,
-  source: Tensor,
-  shape: impl AsRef<[usize]>,
-) -> Result<Tensor> {
-  g.native(source)?;
-  let spec = TensorSpec::new(source.spec.dtype, shape);
-  Ok(Tensor {
-    id: reshape_backing(&g.graph, source.id, spec)?,
-    spec,
-  })
 }
 
 impl GraphBuilder {

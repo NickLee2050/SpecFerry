@@ -228,39 +228,6 @@ pub fn bind_tensor(
   retain_tensor(&binding.owner, binding.id, receiver)
 }
 
-pub(super) fn reshape_backing(graph: &Graph, id: TensorId, spec: TensorSpec) -> Result<TensorId> {
-  let source = NativeTensor::get(graph, id)?;
-  let actual = source.spec()?;
-  if actual.dtype != spec.dtype || actual.elements()? != spec.elements()? {
-    return Err("storage reshape must preserve dtype and size".into());
-  }
-  let input = source.ordinary(true)?;
-  let lease = graph.lease(id)?;
-  let mut dims = spec
-    .shape
-    .iter()
-    .map(|&d| i32::try_from(d))
-    .collect::<std::result::Result<Vec<_>, _>>()?;
-  let output = add_tensor(graph, spec, false, &[])?;
-  let wrapper = NativeTensor::get(graph, output)?;
-  let mut alias = unsafe { sdk::vxReshapeTensor(input, dims.as_mut_ptr(), dims.len() as u32) };
-  if alias.is_null() {
-    return Err("cache alias creation returned null".into());
-  }
-  let status = unsafe { sdk::vxGetStatus(alias.cast()) };
-  if status != 0 {
-    if unsafe { sdk::vxReleaseTensor(&mut alias) } != 0 {
-      graph
-        .context()
-        .release_failed("cannot release invalid reshaped tensor");
-    }
-    return Err(format!("reshape cache storage failed: SDK status={status}").into());
-  }
-  wrapper.replace(alias)?;
-  graph.record(output, lease);
-  Ok(output)
-}
-
 pub fn upload_tensor(graph: &Graph, id: TensorId, data: &[u8]) -> Result<()> {
   let tensor = NativeTensor::get(graph, id)?;
   if tensor.attr().is_const != 0 || data.len() != tensor.spec()?.bytes()? {
