@@ -1,6 +1,7 @@
 //! Qwen4 package adapter and runner selection.
 mod assets;
 mod block;
+mod conversation;
 mod diagnostics;
 mod early;
 mod layers;
@@ -20,12 +21,14 @@ use requests::run_requests;
 use specferry_rk1828::runtime::Result;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::Instant;
 
 pub(super) const USAGE: &str = "Usage: specferry_rk1828_qwen4_generate PACKAGE.tsv \
   INPUT_IDS.txt MAX_NEW_TOKENS [REPEATS] [--conversation replay|retain|compare | \
-  --independent-prompts] [--check-inputs] [--prefill-m8 DIRECTORY [--prefill-post-m8 \
+  --independent-prompts] [--verify-conversation NEW_DIR] [--check-inputs]
+  [--prefill-m8 DIRECTORY [--prefill-post-m8 \
   DIRECTORY]] [--attention-kv full|ranged]
   [--prefill-pipeline ROWS [--workers-per-card 1|2|4|5] [--core-groups 1|2|4|5] \
     [--compare-pipeline] [--prefix-only]] [--device-rows] [--adjacent-rows | --paired-rows]
@@ -45,10 +48,12 @@ PLE options exclude tracing, block diagnostics and pipeline comparison.
 --adjacent-rows passes compatible DeltaNet outputs directly to attention in the same worker.
 --paired-rows places both layers on one core for each of the 19 workers after the input stage.
 It links adjacent DeltaNet layers and requires five workers per card with M1 device rows.
-For a C512 W8A16 single-row paired pipeline with ranged KV and hidden transfers,
+For a C512 or C2048 single-row paired pipeline with ranged KV and hidden transfers,
 --compact-kv-graphs DIR uses layer-NN graphs returning only the new KV at layers 3,7,...,39.
 --delta-pair-graphs DIR joins the residual and following projection at layers 4,8,...,36.
-Each replacement directory must contain the matching verified model.rknn and model.weight.
+A C2048 replacement needs a matching replacement.tsv in addition to the verified graphs.
+At C2048, W6 and W8 use separate cores for the final attention layers and join eight DeltaNet
+pairs. W4 keeps all nine pairs.
 --replay-window checks all 96 prompt and 15 continuation rows on two consecutive C512 pairs.
 --joined-graphs substitutes post4-pre5 and current-kv in that diagnostic only.
 --delta-threads splits DeltaNet heads during Decode. The count includes the caller (default 1).
@@ -56,7 +61,7 @@ Pipeline uses M1 graphs and ranged KV. ROWS is the number of ordered positions p
 Device rows borrow same-core decoder inputs and outputs. Standard W4A16 and W6A16 ranged KV \
   use a single
 prompt, one row per message, device rows and four workers per card on four core groups.
---quantized-pairs opts into W4A16 or W6A16 at C512 and above with the original graphs.
+--quantized-pairs opts into W4A16 or W6A16 at C512 and above.
 --experimental-w4-pairs keeps the legacy C128 W4A16 path. Both require --paired-rows, \
   --workers-per-card 5,
 --attention-kv ranged --prefill-pipeline 1 --device-rows --ranged-hidden --prepare-attention
@@ -70,7 +75,10 @@ Block diagnostics capture or replay layers 4–7 of one 96/16 request with four 
 one row per message, ranged KV and device rows. Replay checks 15 forced inputs against capture.
 --replay-decode adds a separate reset replay after each request, consuming MAX_NEW_TOKENS-1
 fixed IDs. Replay timings and predictions are diagnostics, excluded from output throughput.
+--verify-restore replaces generation with a serial W8 C128 state check using 2 to 4 replay IDs.
 In conversation mode each nonempty input line provides the token IDs to append for one turn.
+--verify-conversation NEW_DIR checks both turn boundaries outside generation timing.
+It requires one native W8A16 C128 two-turn compare with the five-worker M1 schedule.
 --independent-prompts resets between nonempty input lines. Each line is a separate request.
 Append --request-caps N,N,... for independent prompts within the global limit.\nAppend \
   --skip-duplicates to skip identical ID and cap pairs within this batch only.\n\
@@ -175,6 +183,10 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
       package.precision
     );
     return Ok(());
+  }
+  if let Some(dir) = options.verify_conversation {
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    println!("conversation_check=on");
   }
   if options.device_rows {
     println!("decoder_rows=device");

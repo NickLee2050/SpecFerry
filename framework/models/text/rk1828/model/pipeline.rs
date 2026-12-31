@@ -2,7 +2,7 @@
 //! Only prompt rows overlap. The coordinator waits for the final row and all
 //! its state updates before invoking the head or sending the next Decode row.
 
-use super::{greedy, Decoder, Layer, Table, TextModel, QWEN_WIDTH};
+use super::{greedy, Decoder, Layer, Table, TextModel};
 use crate::graph::Graph;
 use crate::qwen4_delta::DeltaTeam;
 use crate::runtime::generation::{Generation, Mode, Phase};
@@ -158,6 +158,60 @@ fn worker(
   Ok(())
 }
 
+/// Each stage opens its own contexts, signals readiness, then consumes all
+/// messages in order. Closing the first sender drains the chain on any exit.
+pub(super) fn with_chain<M: Send, T>(
+  stages: usize,
+  worker: impl Fn(usize, Receiver<M>, SyncSender<M>, SyncSender<()>) -> Result<()> + Sync,
+  run: impl FnOnce(SyncSender<M>, Receiver<M>) -> Result<T>,
+) -> Result<T> {
+  thread::scope(|scope| {
+    let (input, mut output) = sync_channel(1);
+    let mut handles = Vec::new();
+    let worker = &worker;
+    let mut startup_error = None;
+    for card in 0..stages {
+      let (ready, started) = sync_channel(0);
+      let (sender, receiver) = sync_channel(1);
+      let handle =
+        scope.spawn(move || worker(card, output, sender, ready).map_err(|e| e.to_string()));
+      output = receiver;
+      if started.recv().is_err() {
+        startup_error = Some(match handle.join() {
+          Ok(Err(error)) => error,
+          Ok(Ok(())) => "Pipeline stage failed before startup".into(),
+          Err(_) => "Pipeline setup panicked".into(),
+        });
+        break;
+      }
+      handles.push(handle);
+    }
+    let result = if let Some(error) = startup_error {
+      drop((input, output));
+      Err(error.into())
+    } else {
+      run(input, output)
+    };
+    // A disconnected upstream sender can finish before the failing owner.
+    // Collect every execution and release error, including on partial startup.
+    let mut errors = Vec::new();
+    for (index, handle) in handles.into_iter().enumerate() {
+      match handle.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => errors.push(format!("stage {index}: {error}")),
+        Err(_) => errors.push(format!("stage {index} panicked")),
+      }
+    }
+    if !errors.is_empty() {
+      if let Err(error) = result {
+        errors.push(error.to_string());
+      }
+      return Err(errors.join("; ").into());
+    }
+    result
+  })
+}
+
 impl<'a> QwenPipeline<'a> {
   /// Open stages in order. SDK handles must be created, used and released
   /// on their owner thread, including when a downstream worker fails.
@@ -172,69 +226,47 @@ impl<'a> QwenPipeline<'a> {
     if !supported_capacity(capacity) {
       return Err("Expected C128, C512, C1024 or C2048 for Qwen3.5-9B".into());
     }
-    let embeddings = Table::open(
-      &root.join("tables/embed_tokens.bf16"),
-      QWEN_WIDTH,
-      QWEN35_9B.vocabulary,
-      1.,
-    )?;
-    thread::scope(|scope| {
-      let (input, mut output) = sync_channel(1);
-      let mut handles = Vec::new();
-      let open = &open;
-      for card in 0..CARDS {
-        let (ready, started) = sync_channel(0);
-        let (sender, receiver) = sync_channel(1);
-        let run_stage = move || -> Result<()> {
-          let graphs = open(card)?;
-          let mut decoder = Decoder::load(
-            root,
-            TextModel::Qwen35,
-            capacity,
-            card * LAYERS_PER_CARD..(card + 1) * LAYERS_PER_CARD,
-            |name| {
-              graphs
-                .get(name)
-                .ok_or_else(|| format!("Missing stage graph {name}").into())
-            },
-          )?;
-          ready.send(()).map_err(|_| "Coordinator stopped")?;
-          let result = worker(
-            &mut decoder,
-            capacity,
-            output,
-            sender,
-            card + 1 == CARDS,
-            team,
-          );
-          drop(decoder);
-          for graph in graphs.into_values() {
-            graph.close()?;
-          }
-          result
-        };
-        let handle = scope.spawn(move || run_stage().map_err(|e| e.to_string()));
-        output = receiver;
-        if started.recv().is_err() {
-          handle.join().map_err(|_| "Pipeline setup panicked")??;
-          return Err("Pipeline stage failed before startup".into());
+    let embeddings = Table::embeddings(root, TextModel::Qwen35)?;
+    with_chain(
+      CARDS,
+      |card, input, output, ready| {
+        let graphs = open(card)?;
+        let mut decoder = Decoder::load(
+          root,
+          TextModel::Qwen35,
+          capacity,
+          card * LAYERS_PER_CARD..(card + 1) * LAYERS_PER_CARD,
+          |name| {
+            graphs
+              .get(name)
+              .ok_or_else(|| format!("Missing stage graph {name}").into())
+          },
+        )?;
+        ready.send(()).map_err(|_| "Coordinator stopped")?;
+        let result = worker(
+          &mut decoder,
+          capacity,
+          input,
+          output,
+          card + 1 == CARDS,
+          team,
+        );
+        drop(decoder);
+        for graph in graphs.into_values() {
+          graph.close()?;
         }
-        handles.push(handle);
-      }
-      let mut pipeline = Self {
-        capacity,
-        embeddings,
-        heads,
-        input,
-        output,
-      };
-      let result = run(&mut pipeline);
-      drop(pipeline);
-      for handle in handles {
-        handle.join().map_err(|_| "Pipeline worker panicked")??;
-      }
-      result
-    })
+        result
+      },
+      |input, output| {
+        run(&mut Self {
+          capacity,
+          embeddings,
+          heads,
+          input,
+          output,
+        })
+      },
+    )
   }
 
   /// A comparison can keep graphs open across different prompts. Replace the
@@ -306,5 +338,70 @@ impl<'a> QwenPipeline<'a> {
         &final_hidden.ok_or("Missing final row")?,
       )?))
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn bounded_stages_forward_in_order_and_drain_on_disconnect() {
+    let result: Result<Vec<usize>> = with_chain(
+      4,
+      |card, requests, replies, ready| {
+        ready.send(())?;
+        for row in requests {
+          replies.send(row * 10 + card)?;
+        }
+        Ok(())
+      },
+      |tx, rx| {
+        tx.send(5)?;
+        tx.send(6)?;
+        drop(tx);
+        Ok(rx.into_iter().collect())
+      },
+    );
+    assert_eq!(result.unwrap(), [50123, 60123]);
+  }
+
+  #[test]
+  fn a_failed_stage_during_startup_does_not_launch_a_request() {
+    let result: Result<()> = with_chain(
+      3,
+      |card, requests: Receiver<usize>, _, ready| {
+        if card == 1 {
+          return Err("stage unavailable".into());
+        }
+        ready.send(())?;
+        assert!(requests.recv().is_err());
+        Ok(())
+      },
+      |_, _| panic!("incomplete chain"),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "stage unavailable");
+  }
+
+  #[test]
+  fn all_owner_failures_survive_a_disconnection() {
+    let result: Result<()> = with_chain(
+      2,
+      |index, input: Receiver<()>, _, ready| {
+        ready.send(())?;
+        let _ = input.recv();
+        let error = if index == 0 {
+          "upstream release"
+        } else {
+          "downstream run"
+        };
+        Err(error.into())
+      },
+      |_, _| Err("coordinator failed".into()),
+    );
+    let error = result.unwrap_err().to_string();
+    for cause in ["upstream release", "downstream run", "coordinator failed"] {
+      assert!(error.contains(cause));
+    }
   }
 }

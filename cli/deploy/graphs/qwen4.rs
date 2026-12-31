@@ -1,5 +1,6 @@
 //! Qwen4-9B-A3B C128 deployment and compact attention/rotary upgrades.
 use super::*;
+use specferry_inference::text::qwen_delta_layer;
 mod inputs;
 pub(in crate::deploy) use inputs::{copy_table, shard_header, Qwen4Inputs};
 use std::collections::BTreeSet;
@@ -120,7 +121,7 @@ impl PackQwen4 {
       let layer = format!("layer-{i:02}");
       let pre = format!("{layer}/pre");
       let post = format!("{layer}/post");
-      if i % 4 == 3 {
+      if !qwen_delta_layer(i) {
         let source = root.join("attention-composition/compiled").join(&layer);
         if !source.join("artifacts.json").is_file()
           || !source.join("completed-weight-audit.json").is_file()

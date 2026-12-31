@@ -110,13 +110,15 @@ impl HeadGraphs {
 
 enum StageLayers {
   Separate(Vec<LayerGraphs>),
-  // One owner for the graph shared between two adjacent DeltaNet calls.
-  Joined {
-    pre: Graph,
-    middle: Graph,
-    post: Graph,
-    weights: [Vec<f32>; 2],
-  },
+  Joined(Box<JoinedGraphs>),
+}
+
+// One owner for the graph shared between two adjacent DeltaNet calls.
+struct JoinedGraphs {
+  pre: Graph,
+  middle: Graph,
+  post: Graph,
+  weights: [Vec<f32>; 2],
 }
 
 impl StageLayers {
@@ -147,7 +149,7 @@ impl StageLayers {
         return Err("Incompatible placement for joined DeltaNet graphs".into());
       }
       let core = plan.cores.ok_or("Missing paired core placement")?[first];
-      return Ok(Self::Joined {
+      return Ok(Self::Joined(Box::new(JoinedGraphs {
         pre: open(root, pre, card, 1, 2, core)?,
         middle: open_with_capacity(
           dir,
@@ -160,7 +162,7 @@ impl StageLayers {
         )?,
         post: open(root, post, card, 3, 1, core)?,
         weights: [read_f32(&asset(root, a)?)?, read_f32(&asset(root, b)?)?],
-      });
+      })));
     }
     let mut layers = Vec::with_capacity(range.len());
     for index in range.clone() {
@@ -194,9 +196,10 @@ impl StageLayers {
         }
         Ok(())
       }
-      Self::Joined {
-        pre, middle, post, ..
-      } => {
+      Self::Joined(graphs) => {
+        let JoinedGraphs {
+          pre, middle, post, ..
+        } = *graphs;
         post.close()?;
         middle.close()?;
         pre.close()?;
@@ -261,15 +264,19 @@ impl Resident {
     plan: &StagePlan,
   ) -> Result<()> {
     let mut layers = match &self.layers {
-      StageLayers::Joined {
-        pre,
-        middle,
-        post,
-        weights,
-      } => DeltaLayer::joined_pair(pre, middle, post, [&weights[0], &weights[1]])?
-        .into_iter()
-        .map(Decoder::Delta)
-        .collect(),
+      StageLayers::Joined(graphs) => {
+        let JoinedGraphs {
+          pre,
+          middle,
+          post,
+          weights,
+        } = graphs.as_ref();
+        DeltaLayer::joined_pair(pre, middle, post, [&weights[0], &weights[1]])?
+          .into_iter()
+          .map(Box::new)
+          .map(Decoder::Delta)
+          .collect()
+      }
       StageLayers::Separate(graphs) => graphs
         .iter()
         .enumerate()

@@ -3,7 +3,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use specferry_inference::text::{
   qwen_delta_layer,
   rk1828::{Precision, TextModel, TextProfile, M1_HEADS},
-  E4B_PLE_WIDTH,
+  Qwen35 as QwenGeometry, E4B_PLE_WIDTH,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 fn model_names() -> impl TypedValueParser<Value = TextModel> {
   let label = |model: TextModel| match model {
     TextModel::Qwen35 => "qwen3.5-9b",
+    TextModel::Qwen35Small => "qwen3.5-0.8b",
     _ => model.name(),
   };
   PossibleValuesParser::new(TextModel::ALL.map(label)).map(move |name| {
@@ -23,7 +24,7 @@ fn model_names() -> impl TypedValueParser<Value = TextModel> {
 
 fn limits(profile: TextProfile, fixed: bool) -> Result<(u64, u64)> {
   use Precision::{W4A16, W6A16, W8A16};
-  use TextModel::{Gemma4Moe, Qwen35};
+  use TextModel::Gemma4Moe;
   let TextProfile {
     model,
     precision,
@@ -36,7 +37,7 @@ fn limits(profile: TextProfile, fixed: bool) -> Result<(u64, u64)> {
     return Ok((592, 5000));
   }
   Ok(match (model, precision, capacity) {
-    (Qwen35, _, _) => DEFAULT_LIMITS,
+    (m, _, _) if m.family().qwen() => DEFAULT_LIMITS,
     (_, W8A16, _) | (Gemma4Moe, W4A16, 2048) => EXTENDED_LIMITS,
     (Gemma4Moe, W6A16, 1024) => (512, 4800),
     _ => DEFAULT_LIMITS,
@@ -93,7 +94,7 @@ impl PackGraphs {
     let count = layers
       + M1_HEADS
       + match self.name {
-        TextModel::Qwen35 => (0..layers).filter(|&i| qwen_delta_layer(i)).count(),
+        m if m.family().qwen() => (0..layers).filter(|&i| qwen_delta_layer(i)).count(),
         TextModel::Gemma4 => 1,
         _ => 0,
       };
@@ -106,7 +107,7 @@ impl PackGraphs {
   fn info(&self, path: &str) -> Result<Value> {
     let info = metadata(&self.paths.converted.join(path))?;
     let model = match self.name {
-      TextModel::Qwen35 => "qwen3_5_text",
+      m if m.family().qwen() => "qwen3_5_text",
       TextModel::Gemma4Unified => "gemma4_unified_text",
       _ => "gemma4_text",
     };
@@ -144,7 +145,7 @@ impl PackGraphs {
       json!({"cache_owner":owner,"cache_shape":[1,heads,slots,width]}),
       &path,
     )?;
-    if model != TextModel::Qwen35 || info.get("kind").is_some() {
+    if !model.family().qwen() || info.get("kind").is_some() {
       require(&info, json!({"kind":layer.kind}), &path)?;
     }
     let moe = model == TextModel::Gemma4Moe;
@@ -188,8 +189,9 @@ impl PackGraphs {
     for i in 0..layers {
       let card = i * 4 / layers;
       let name = format!("layer-{i:02}");
-      let delta = model == TextModel::Qwen35 && qwen_delta_layer(i);
+      let delta = model.family().qwen() && qwen_delta_layer(i);
       if delta {
+        let bytes = QwenGeometry::from_hidden(width)?.delta_table_bytes();
         let projection = format!("{name}/projection");
         let output = format!("{name}/output");
         let table = format!("{name}/delta.f32");
@@ -197,7 +199,7 @@ impl PackGraphs {
           for part in [&projection, &output] {
             costs.add(card, part, base.graph(stage, card, part)?);
           }
-          base.link(stage, &table, 131840)?;
+          base.link(stage, &table, bytes)?;
         } else {
           let (ports, layout) = self.layer(i, &mut layouts)?;
           costs.add(
@@ -211,7 +213,7 @@ impl PackGraphs {
             &output,
             stage.compiled(&src.join(&output), &output, ports, Layout::Static)?,
           );
-          stage.link(&src.join(&table), &table, 131840)?;
+          stage.link(&src.join(&table), &table, bytes)?;
         }
       } else {
         let (ports, layout) = self.layer(i, &mut layouts)?;
@@ -278,15 +280,11 @@ impl PackGraphs {
         stage.link(&src.join(&path), &path, n)?;
       }
     }
-    stage.rotary(
-      &src.join("tables"),
-      self.capacity,
-      model == TextModel::Qwen35,
-    )?;
-    // Widening Qwen replaces only eight attention graphs, without moving any graph.
+    stage.rotary(&src.join("tables"), self.capacity, model.family().qwen())?;
+    // Widening Qwen replaces only attention graphs, without moving any graph.
     let pins = base
       .as_ref()
-      .filter(|_| model == TextModel::Qwen35)
+      .filter(|_| model.family().qwen())
       .map(|s| &s.placements);
     let (bindings, plan) = costs.place(pins, limits, self.fixed_kv_budget)?;
     let mut text = profile.m1_header();
@@ -368,7 +366,13 @@ mod tests {
 
   fn qwen_fixture(request: &PackGraphs) {
     let src = &request.paths.converted;
-    for i in 0..32 {
+    let small = request.name == TextModel::Qwen35Small;
+    let (layers, hidden, heads, table) = if small {
+      (24, 1024, 2, 98_944)
+    } else {
+      (32, 4096, 4, 131_840)
+    };
+    for i in 0..layers {
       let path = src.join(format!("layer-{i:02}"));
       if i % 4 == 3 {
         graph(
@@ -387,14 +391,13 @@ mod tests {
           (&["hidden", "mixed"], &["result"]),
           MIB,
         );
-        sparse(&path.join("delta.f32"), 131840);
+        sparse(&path.join("delta.f32"), table);
       } else {
         continue;
       }
-      write(
-        &path.join("layer.json"),
-        attention(i, request.capacity, "w4a16").to_string(),
-      );
+      let mut meta = attention(i, request.capacity, "w4a16");
+      meta["cache_shape"][1] = json!(heads);
+      write(&path.join("layer.json"), meta.to_string());
     }
     if request.base.is_none() {
       for i in 0..4 {
@@ -404,12 +407,26 @@ mod tests {
             "cores":1,"fixture":false,"model":"qwen3_5_text"});
         write(&path.join("part.json"), info.to_string());
       }
-      sparse(&src.join("tables/embed_tokens.bf16"), 248320 * 4096 * 2);
+      sparse(&src.join("tables/embed_tokens.bf16"), 248320 * hidden * 2);
     }
     sparse(
       &src.join("tables/full_attention.f16"),
       request.capacity * 64 * 4,
     );
+  }
+
+  #[test]
+  fn qwen_small_has_its_own_projection_table_and_head_shape() {
+    let temp = Scratch::new("small-m1");
+    let request = args(&temp.0, TextModel::Qwen35Small, 128, "w4a16");
+    qwen_fixture(&request);
+    request.build(&mut stage(&request.paths.output)).unwrap();
+    let text = read(&request.paths.output.join("placement.tsv")).unwrap();
+    assert_eq!(
+      text.lines().next(),
+      Some("specferry-qwen35-0.8b-c128-w4a16-v1")
+    );
+    assert_eq!(text.lines().count(), 1 + 24 + 18 + 4);
   }
 
   #[test]

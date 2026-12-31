@@ -1,9 +1,11 @@
 //! Greedy Session runners. The SDK owns execution and KV storage. Every independent
-//! request after the first clears both stages before starting the generation clock.
+//! request after the first clears all stages before starting the generation clock.
 mod callbacks;
+mod config;
 mod engine;
 #[path = "../../../models/gemma4/rk1828/session.rs"]
 pub mod gemma;
+mod inputs;
 #[path = "../../../models/qwen3_5/rk1828/session.rs"]
 pub mod qwen;
 #[path = "../../../models/qwen3_5/rk1828/segmented_session.rs"]
@@ -12,7 +14,7 @@ pub mod qwen_segmented;
 use crate::runtime::{package::requests, Result};
 use callbacks::{Embedding, Observation};
 use engine::Stage;
-use specferry_inference::metrics::decode_rate;
+use specferry_inference::requests::RequestOptions;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
@@ -23,7 +25,7 @@ struct Package<'a> {
   device: &'a OsStr,
   model: PathBuf,
   weights: Weights,
-  external: Option<gemma::Tables>,
+  external: Option<inputs::Tables>,
 }
 
 enum Weights {
@@ -32,6 +34,7 @@ enum Weights {
 }
 
 struct Model {
+  bos: Option<i32>,
   vocabulary: u32,
   width: u32,
   capacity: usize,
@@ -49,6 +52,34 @@ fn positive(value: &OsStr) -> Result<usize> {
 }
 
 impl Model {
+  fn validate_packages(&self, packages: &[Package]) -> Result<()> {
+    if packages.is_empty()
+      || packages
+        .iter()
+        .enumerate()
+        .any(|(i, p)| packages[..i].iter().any(|q| p.device == q.device))
+    {
+      return Err("Distinct Session devices required".into());
+    }
+    for package in packages {
+      self.validate(&package.weights)?;
+    }
+    Ok(())
+  }
+
+  fn inspect(&self, packages: &[Package]) -> Result<()> {
+    self.validate_packages(packages)?;
+    let table = Embedding::open(&self.embedding, self.vocabulary, self.width as usize * 2)?;
+    for (index, package) in packages.iter().enumerate() {
+      // Query each initialized model separately. No Session, callbacks or generation are needed.
+      let mut stage = Stage::load(package, &table)?;
+      let result = config::inspect(&stage, index, self);
+      stage.close()?;
+      result?;
+    }
+    Ok(())
+  }
+
   fn requests(&self, path: &OsStr) -> Result<Vec<Vec<u32>>> {
     let ids = requests(Path::new(path))?;
     if ids.len() > 64
@@ -91,20 +122,21 @@ impl Model {
     &self,
     packages: &[Package],
     prompts: &mut [Vec<u32>],
-    limit: usize,
+    maximum: usize,
+    options: RequestOptions,
     index: usize,
     host: Option<(Option<&OsStr>, Instant)>,
   ) -> Result<()> {
-    let segmented = packages.len() == 2;
-    let gemma = packages[0].external.is_some();
-    if segmented && packages[0].device == packages[1].device {
-      return Err("Two distinct Session devices required".into());
-    }
-    for package in packages {
-      self.validate(&package.weights)?;
-    }
-    for prompt in prompts.iter() {
-      if limit > self.capacity - prompt.len() || gemma && prompt.first() != Some(&2) {
+    let segmented = packages.len() > 1;
+    let gemma = self.bos.is_some();
+    self.validate_packages(packages)?;
+    let limits = options.plan(prompts, true, maximum)?;
+    for (_, prompt, limit) in limits.scheduled(prompts, maximum) {
+      if limit > self.capacity - prompt.len()
+        || self
+          .bos
+          .is_some_and(|bos| prompt.first() != Some(&(bos as u32)))
+      {
         return Err("Invalid generation limit or missing Gemma BOS".into());
       }
     }
@@ -124,12 +156,18 @@ impl Model {
         package,
         &table,
         segmented,
-        i == 0 && segmented,
+        i + 1 < packages.len(),
       )?);
+    }
+    if segmented && stages[..stages.len() - 1].iter().any(|s| s.bucket() != 128) {
+      return Err("Expected M128 intermediate stage".into());
     }
     let setup = start.elapsed().as_secs_f64();
     let mut records = String::new();
     for (i, prompt) in prompts.iter_mut().enumerate() {
+      let Some(limit) = limits.limit(i, maximum) else {
+        continue;
+      };
       let tail = stages.last().unwrap();
       tail.prepare(limit);
       let reset = if i > 0 {
@@ -142,7 +180,7 @@ impl Model {
         0.
       };
       let (result, start, wall) = if segmented {
-        tail.segmented(&stages[0], self, prompt, limit)?
+        tail.segmented(&stages[..stages.len() - 1], self, prompt, limit, None)?
       } else {
         tail.independent(self, prompt, limit)?
       };
@@ -167,42 +205,24 @@ impl Model {
           (result.last - start).as_secs_f64()
         )?;
       }
-      let first = (result.first - start).as_secs_f64();
-      let count = result.ids.len();
-      if count == 0 || first <= 0. || wall < first || (count > 1 && wall == first) {
-        return Err("Invalid completed generation".into());
-      }
+      let (_, timing, reason) = result.completion(start, wall, self.stops, limit)?;
       writeln!(
         record,
         "\nrequest={} input_tokens={}",
         index + i,
         prompt.len()
       )?;
-      writeln!(
-        record,
-        "repeat=1 output_tokens={count} ttft_s={first:.9} wall_s={wall:.9} output_tok_s={:.9}",
-        count as f64 / wall
-      )?;
-      if let Some(rate) = decode_rate(count, first, wall) {
-        writeln!(record, "post_first_tok_s={:.9}", rate)?;
-      }
+      record.push_str(&timing);
       write!(record, "reset_s={reset:.9}\nids")?;
       for id in &result.ids {
         write!(record, " {id}")?;
       }
-      let reason = if self.stops.contains(result.ids.last().unwrap()) {
-        "eos"
-      } else if count == limit {
-        "max_new_tokens"
-      } else {
-        "unreported"
-      };
       writeln!(record, "\nstop_reason={reason}")?;
       if let Some(output) = &mut file {
         if i == 0 {
           writeln!(
             output,
-            "host_setup_s={} session_setup_s={setup} max_new_tokens={limit}",
+            "host_setup_s={} session_setup_s={setup} max_new_tokens={maximum}",
             host_setup
           )?;
         }
@@ -227,9 +247,7 @@ impl Model {
     if gemma {
       print!("host_setup_s={host_setup} ");
     }
-    if gemma || segmented {
-      println!("session_setup_s={setup}");
-    }
+    println!("session_setup_s={setup}");
     print!("{records}");
     Ok(())
   }

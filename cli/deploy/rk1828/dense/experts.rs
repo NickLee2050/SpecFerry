@@ -1,5 +1,8 @@
 //! Gemma4 MoE. A producer probe uses eight-expert groups to bound command-buffer size.
-use super::network::{Network, Parameters};
+use super::{
+  checkpoint::Architecture,
+  network::{Network, Parameters},
+};
 use crate::deploy::{
   onnx::{int, F32},
   reference::{project, project_rows},
@@ -7,9 +10,39 @@ use crate::deploy::{
 use rayon::prelude::*;
 use specferry_inference::Result;
 
-const EXPERTS: usize = 64;
+pub(super) const EXPERTS: usize = 64;
 const TOP: usize = 8;
 const INNER: usize = 704;
+
+/// Static first-block probes have an empty KV prefix. The projected current
+/// keys occupy the last `rows` slots, with the future part masked on each row.
+pub(super) fn probe_input(
+  c: &Architecture,
+  index: usize,
+  rows: usize,
+  capacity: usize,
+  hidden: &[f32],
+) -> Result<Vec<u16>> {
+  if rows == 0 || rows > capacity || hidden.len() != rows * c.width {
+    return Err("Invalid probe input dimensions".into());
+  }
+  let rope = c.rotary(&c.family.layer(index)?)?;
+  let mut bundle = Vec::with_capacity(rows * (c.width + 2 * rope.width() + capacity));
+  for (position, row) in hidden.chunks_exact(c.width).enumerate() {
+    for value in row.iter().copied().chain(rope.row(position)) {
+      let half = half::f16::from_f32(value);
+      if !half.is_finite() {
+        return Err("Nonfinite FP16 probe input".into());
+      }
+      bundle.push(half.to_bits());
+    }
+    let mask = bundle.len();
+    bundle.resize(mask + capacity, half::f16::from_f32(-10000.).to_bits());
+    let start = mask + capacity - rows;
+    bundle[start..=start + position].fill(0);
+  }
+  Ok(bundle)
+}
 
 pub(super) fn gelu(x: f32) -> f32 {
   0.5 * x * (1. + ((2. / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
@@ -183,19 +216,34 @@ impl Network<'_> {
       .g
       .node("ReduceSum", &[x, &axes], name, &[int("keepdims", keep)])
   }
-  pub(super) fn experts(&mut self, residual: &str) -> Result<String> {
+  pub(super) fn router_scores(&mut self, x: &str, channel_softmax: bool) -> String {
     let (h, m) = (self.c.width, self.rows);
-    let x = self.g.reshape(residual, "router_input", &[m, h]);
-    let normalized = self.rms(&x, None, "router_norm");
+    let normalized = self.rms(x, None, "router_norm");
     let scale = self.tensor("router_scale", &[h], &self.weights["router.scale"]);
     let scaled = self
       .g
       .node("Mul", &[&normalized, &scale], "router_scaled", &[]);
     let scaled = self.scale(&scaled, (h as f32).sqrt().recip(), "router_prepared");
     let scores = self.linear(&scaled, h, "router.proj", "router_scores");
+    if !channel_softmax {
+      return self
+        .g
+        .node("Softmax", &[&scores], "router_probs", &[int("axis", -1)]);
+    }
+    // The two compiled widths must normalize per row over the explicit expert axis.
+    let channels = self
+      .g
+      .reshape(&scores, "router_channels", &[m, EXPERTS, 1, 1]);
     let p = self
       .g
-      .node("Softmax", &[&scores], "router_probs", &[int("axis", -1)]);
+      .node("Softmax", &[&channels], "router_softmax", &[int("axis", 1)]);
+    self.g.reshape(&p, "router_probs", &[m, EXPERTS])
+  }
+
+  pub(super) fn experts(&mut self, residual: &str) -> Result<String> {
+    let (h, m) = (self.c.width, self.rows);
+    let x = self.g.reshape(residual, "router_input", &[m, h]);
+    let p = self.router_scores(&x, false);
     let count = self.g.integers("expert_count", &[TOP as i64]);
     self.g.branch(
       "TopK",
@@ -233,7 +281,13 @@ impl Network<'_> {
     let mask = self.g.node("Relu", &[&selected], "expert_mask", &[]);
     let scaled = self.g.node("Mul", &[&mask, &weights], "masked_gains", &[]);
     let scales = self.sum(&scaled, 1, 0, "routed_scales");
-    let input = self.rms(&x, Some("pre_feedforward_layernorm_2"), "expert_norm");
+    let mixture = self.weighted_experts(&x, &scales)?;
+    Ok(self.g.reshape(&mixture, "mixture_rows", &[1, m, h]))
+  }
+
+  pub(super) fn weighted_experts(&mut self, x: &str, scales: &str) -> Result<String> {
+    let (h, m) = (self.c.width, self.rows);
+    let input = self.rms(x, Some("pre_feedforward_layernorm_2"), "expert_norm");
     let size = if m == 1 { EXPERTS } else { 8 };
     let mut y = None::<String>;
     for start in (0..EXPERTS).step_by(size) {
@@ -244,9 +298,9 @@ impl Network<'_> {
       let act = self.activate(&gate, &key("activated"));
       let product = self.g.node("Mul", &[&act, &up], &key("product"), &[]);
       let rows = self.g.reshape(&product, &key("rows"), &[m, size, INNER]);
-      let group = self.slice(&scales, 1, start, size, &key("scale"));
-      let scales = self.g.reshape(&group, &key("scale_rows"), &[m, size, 1]);
-      let weighted = self.g.node("Mul", &[&rows, &scales], &key("weighted"), &[]);
+      let group = self.slice(scales, 1, start, size, &key("scale"));
+      let gains = self.g.reshape(&group, &key("scale_rows"), &[m, size, 1]);
+      let weighted = self.g.node("Mul", &[&rows, &gains], &key("weighted"), &[]);
       let features = self
         .g
         .reshape(&weighted, &key("features"), &[m, size * INNER]);
@@ -256,10 +310,88 @@ impl Network<'_> {
         Some(prev) => self.g.node("Add", &[&prev, &projected], &key("sum"), &[]),
       });
     }
-    Ok(
-      self
-        .g
-        .reshape(&y.ok_or("Missing experts")?, "mixture_rows", &[1, m, h]),
-    )
+    y.ok_or_else(|| "Missing experts".into())
   }
+}
+
+#[test]
+fn routed_pairs_keep_token_axes_and_cpu_selection() -> Result<()> {
+  use super::Family;
+  use crate::deploy::rk1828::packed;
+  use serde_json::json;
+  // Real KV and expert geometry, reduced projections to avoid loading a checkpoint.
+  let c = Architecture {
+    family: Family::Moe,
+    width: 4,
+    mlp: 8,
+    queries: 8,
+    eps: 1e-6,
+    vocabulary: 32,
+    config: json!({"attention_k_eq_v":true}),
+    profile: json!({}),
+  };
+  for (index, channel) in [(0, false), (5, true)] {
+    let spec = c.family.layer(index)?;
+    let input = probe_input(&c, index, 16, 512, &[0.5; 64])?;
+    for (row, data) in input
+      .chunks_exact(c.width + 2 * spec.width + 512)
+      .enumerate()
+    {
+      let mask = &data[data.len() - 512..];
+      assert!(mask
+        .iter()
+        .enumerate()
+        .all(|(i, &v)| (v == 0) == (496..=496 + row).contains(&i)));
+    }
+    let w = c
+      .layer_shapes(index)?
+      .into_iter()
+      .map(|(name, dims)| (name, vec![0.5; dims.iter().product()]))
+      .collect();
+    let mut a = Network::new(&c, &w, 128).routed_attention(index, 512, channel)?;
+    assert!(a
+      .graph
+      .output
+      .iter()
+      .map(|p| p.name.as_str())
+      .eq(["residual", "scores", "kv"]));
+    let router = a
+      .graph
+      .node
+      .iter()
+      .rfind(|n| n.op_type == "Softmax")
+      .unwrap();
+    assert_eq!(router.attribute[0].i, if channel { 1 } else { -1 });
+    let profiles = [1, 128].map(|rows| {
+      json!([
+        [1, rows, c.width + 2 * spec.width + 512],
+        [1, 2 * spec.heads, 512 - rows, spec.width],
+      ])
+    });
+    packed::history(&mut a, &json!(profiles))?;
+    for (p, axis) in a.graph.output.iter().zip([0, 0, 1]) {
+      assert_eq!(p.type_.tensor_type().shape.dim[axis].dim_param(), "rows");
+    }
+    assert!(!a.graph.node.iter().any(|n| n.op_type == "TopK"));
+    if index == 0 {
+      let mut f = Network::new(&c, &w, 128).routed_ffn()?;
+      assert!(f
+        .graph
+        .input
+        .iter()
+        .map(|p| p.name.as_str())
+        .eq(["residual", "scales"]));
+      assert!(!f
+        .graph
+        .node
+        .iter()
+        .any(|n| matches!(n.op_type.as_str(), "TopK" | "Gather")));
+      packed::history(&mut f, &json!([[[1, 4], [1, 64]], [[128, 4], [128, 64]]]))?;
+      assert_eq!(
+        f.graph.output[0].type_.tensor_type().shape.dim[0].dim_param(),
+        "rows"
+      );
+    }
+  }
+  Ok(())
 }

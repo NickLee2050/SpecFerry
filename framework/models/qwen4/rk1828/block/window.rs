@@ -7,7 +7,7 @@ use super::{
   finite_fp16, placement, Decoder, Fixture, KvCommit, Options, Package, Result, RotaryTables,
   State, END, HIDDEN_BYTES, LAST, PROMPT, START, STEPS,
 };
-use specferry_rk1828::qwen4_attention_graph::AttentionLayer;
+use specferry_rk1828::qwen4_attention_graph::{AttentionLayer, KvUpdate};
 use specferry_rk1828::qwen4_delta_layer::DeltaLayer;
 use specferry_rk1828::runtime::package::{asset, open_with_capacity};
 use specferry_rk1828::runtime::tensor::read_f32;
@@ -122,7 +122,11 @@ impl Window {
             } else {
               KvCommit::Inline
             };
-            d.run_after_delta(c, team, position, row, (cos, sin), commit, false)?;
+            let update = KvUpdate {
+              commit,
+              capture: false,
+            };
+            d.run_after_delta(c, team, position, row, (cos, sin), update)?;
             if decode {
               d.commit_position(position, false)?;
             }
@@ -322,7 +326,7 @@ pub(super) fn replay(
     let ([layer4, layer5], attention7) = match first {
       [pre4, middle, post5] => (
         DeltaLayer::joined_pair(pre4, middle, post5, [&weights[0], &weights[1]])?,
-        AttentionLayer::with_current_row(pre7, core7, post7)?,
+        AttentionLayer::with_current_row(pre7, core7, post7, CAPACITY)?,
       ),
       [pre4, post4, pre5, post5] => {
         let mut layer4 = DeltaLayer::new(pre4, post4, &weights[0])?.with_device_rows(true);
@@ -340,10 +344,10 @@ pub(super) fn replay(
     let mut layer6 = DeltaLayer::new(pre6, post6, &weights[2])?.with_device_rows(true);
     layer6.enable_ranged_hidden()?;
     let mut decoders = [
-      Decoder::Delta(layer4),
-      Decoder::Delta(layer5),
-      Decoder::Delta(layer6),
-      Decoder::Attention(attention7.with_device_rows(true)),
+      Decoder::Delta(Box::new(layer4)),
+      Decoder::Delta(Box::new(layer5)),
+      Decoder::Delta(Box::new(layer6)),
+      Decoder::Attention(Box::new(attention7.with_device_rows(true))),
     ];
     window.run(&mut decoders, rotary, options)
   })();

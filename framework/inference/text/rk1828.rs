@@ -29,14 +29,16 @@ pub fn e4b_layout(capacity: usize, rows: usize, packed: bool, producers: bool) -
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextModel {
   Qwen35,
+  Qwen35Small,
   Gemma4,
   Gemma4Unified,
   Gemma4Moe,
 }
 
 impl TextModel {
-  pub const ALL: [Self; 4] = [
+  pub const ALL: [Self; 5] = [
     Self::Qwen35,
+    Self::Qwen35Small,
     Self::Gemma4,
     Self::Gemma4Unified,
     Self::Gemma4Moe,
@@ -45,6 +47,7 @@ impl TextModel {
   pub const fn family(self) -> Family {
     match self {
       Self::Qwen35 => Family::Qwen,
+      Self::Qwen35Small => Family::QwenSmall,
       Self::Gemma4 => Family::E4b,
       Self::Gemma4Unified => Family::Unified,
       Self::Gemma4Moe => Family::Moe,
@@ -54,6 +57,7 @@ impl TextModel {
   pub fn name(self) -> &'static str {
     match self {
       Self::Qwen35 => "qwen35-9b",
+      Self::Qwen35Small => "qwen35-0.8b",
       Self::Gemma4 => "gemma4-e4b",
       Self::Gemma4Unified => "gemma4-12b",
       Self::Gemma4Moe => "gemma4-14b-a4b",
@@ -62,7 +66,7 @@ impl TextModel {
 
   pub fn stop_ids(self) -> &'static [u32] {
     match self {
-      Self::Qwen35 => &[248046, 248044],
+      Self::Qwen35 | Self::Qwen35Small => &[248046, 248044],
       Self::Gemma4 | Self::Gemma4Moe | Self::Gemma4Unified => &[1, 106, 50],
     }
   }
@@ -87,7 +91,7 @@ impl TextModel {
   pub fn suppressed_tokens(self) -> &'static [u32] {
     match self {
       Self::Gemma4Unified => &[258882, 258883],
-      Self::Gemma4 | Self::Gemma4Moe | Self::Qwen35 => &[],
+      Self::Gemma4 | Self::Gemma4Moe | Self::Qwen35 | Self::Qwen35Small => &[],
     }
   }
 }
@@ -217,6 +221,7 @@ mod tests {
   fn m1_headers_round_trip_only_for_deployable_profiles() {
     for (model, label, layers, width, vocab) in [
       (TextModel::Qwen35, "qwen35-9b", 32, 4096, 248320),
+      (TextModel::Qwen35Small, "qwen35-0.8b", 24, 1024, 248320),
       (TextModel::Gemma4, "gemma4-e4b", 42, 2560, 262144),
       (TextModel::Gemma4Unified, "gemma4-12b", 48, 3840, 262144),
       (TextModel::Gemma4Moe, "gemma4-14b-a4b", 30, 2816, 262144),
@@ -248,7 +253,7 @@ mod tests {
       }
     }
     for header in [
-      "specferry-qwen35-0.8b-c128-w4a16-v1",
+      "specferry-qwen35-0.8b-c128-w6a16-v1",
       "specferry-qwen35-9b-c0128-w4a16-v1",
       "specferry-gemma4-e4b-c512-w8a16-v1",
       "specferry-gemma4-12b-c512-w8a16-v1 packed-m1",
@@ -275,6 +280,10 @@ mod tests {
     assert!(!readers.supports_unified(128, true));
     let qwen = TextProfile::parse("specferry-qwen35-9b-c512-w6a16-v1").unwrap();
     assert!(qwen.supports_pipeline());
+    let small = TextProfile::parse_m1("specferry-qwen35-0.8b-c2048-w6a16-v1").unwrap();
+    assert!(!small.supports_pipeline());
+    assert_eq!(small.model.head_width(1024, 4).unwrap(), 62080);
+    assert!(small.model.head_width(4096, 4).is_err());
     assert!(!qwen.supports_unified(128, false));
     assert!(TextProfile::parse("specferry-qwen35-9b-c128-w6a16-v1").is_err());
   }

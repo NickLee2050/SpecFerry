@@ -15,7 +15,7 @@ use specferry_inference::text::{
   rk1828::{
     e4b_layout, supported_capacity, Precision, LONG_CAPACITIES, M1_HEADS, UNIFIED_SPLIT_HEADS,
   },
-  Family, Layer, E4B_PLE_WIDTH, E4B_PRODUCERS, E4B_SHARED_LAYERS, GEMMA4_E4B, QWEN35_08B,
+  Family, Layer, Qwen35, E4B_PLE_WIDTH, E4B_PRODUCERS, E4B_SHARED_LAYERS, GEMMA4_E4B,
 };
 use specferry_inference::Result;
 use std::collections::BTreeMap;
@@ -45,6 +45,7 @@ enum Mode {
   Rows,
   Pair,
   Probe,
+  Routed,
 }
 
 #[derive(Deserialize)]
@@ -61,21 +62,30 @@ struct Graph {
   packed: bool,
   #[serde(default)]
   packed_producers: bool,
+  #[serde(default)]
+  history_shapes: bool,
+  #[serde(default)]
+  joint_shapes: bool,
+  #[serde(default)]
+  match_attention: bool,
+  #[serde(default)]
+  repeat_current_kv: bool,
+  grouping: Option<String>,
+  partner: Option<usize>,
 }
 
 fn identify(config: &Value) -> Result<Family> {
   let (family, fields) = match config["model_type"].as_str() {
-    Some("qwen3_5_text") => (
-      if config["hidden_size"] == QWEN35_08B.hidden {
-        Family::QwenSmall
-      } else {
-        Family::Qwen
-      },
-      json!({"linear_num_key_heads":16,
-        "linear_num_value_heads":if config["hidden_size"] == QWEN35_08B.hidden {16} else {32},
-        "linear_key_head_dim":128,"linear_value_head_dim":128,
-        "linear_conv_kernel_dim":4,"rms_norm_eps":1e-6}),
-    ),
+    Some("qwen3_5_text") => {
+      let qwen = Qwen35::from_hidden(checkpoint::positive(config, "hidden_size")?)?;
+      (
+        qwen.family,
+        json!({"linear_num_key_heads":Qwen35::KEY_HEADS,
+        "linear_num_value_heads":qwen.value_heads,
+        "linear_key_head_dim":Qwen35::HEAD_WIDTH,"linear_value_head_dim":Qwen35::HEAD_WIDTH,
+        "linear_conv_kernel_dim":Qwen35::TAPS,"rms_norm_eps":1e-6}),
+      )
+    }
     Some("gemma4_unified_text") => (
       Family::Unified,
       json!({"hidden_size_per_layer_input":0,
@@ -176,6 +186,12 @@ impl Graph {
       window,
       packed,
       packed_producers,
+      history_shapes,
+      joint_shapes,
+      match_attention,
+      repeat_current_kv,
+      grouping,
+      partner,
     } = self;
     let count = family.dimensions().layers;
     let mut packing = vec![packed; count];
@@ -186,7 +202,34 @@ impl Graph {
       _ => return Err("Missing RK1828 graph capacity".into()),
     };
     let high = LONG_CAPACITIES.contains(&capacity);
+    let variable = history_shapes || joint_shapes;
     let precision = precision.as_deref().map(Precision::parse).transpose()?;
+    let grouping = grouping.as_deref().unwrap_or("separate");
+    if !matches!(grouping, "separate" | "gates" | "all")
+      || (partner.is_some() && mode != Mode::Routed)
+      || (mode != Mode::Probe && (repeat_current_kv || grouping != "separate"))
+      || (repeat_current_kv && (rows == 1 || !family.qwen() || grouping != "separate"))
+      || (grouping != "separate" && !family.qwen())
+    {
+      return Err("Invalid projection grouping or repeated KV probe".into());
+    }
+    if (history_shapes && joint_shapes)
+      || (variable || match_attention)
+        && (family != Family::E4b
+          || mode != Mode::Rows
+          || capacity != 2048
+          || if variable {
+            rows != 128
+              || !packed_producers
+              || precision != Some(Precision::W4A16)
+              || match_attention
+          } else {
+            precision != Some(Precision::W6A16)
+          })
+    {
+      return Err("Invalid E4B matched or dynamic attention configuration".into());
+    }
+
     match mode {
       Mode::Step => {
         if rows != 1 || !supported_capacity(capacity) || packed || packed_producers {
@@ -202,6 +245,17 @@ impl Graph {
           || packed_producers
         {
           return Err("Expected a C512 Qwen or Gemma MoE producer probe".into());
+        }
+        packing.fill(true);
+      }
+      Mode::Routed => {
+        if family != Family::Moe
+          || capacity != 512
+          || precision != Some(Precision::W6A16)
+          || !matches!(rows, 16 | 128)
+          || partner.is_some_and(|n| rows != 128 || !matches!(n, 1 | 4 | 8 | 16 | 32 | 64))
+        {
+          return Err("Expected a W6 C512 Gemma4 MoE layer or supported M128 pair".into());
         }
         packing.fill(true);
       }
@@ -244,11 +298,26 @@ impl Graph {
         kind,
       } = family.layer(index)?;
       if kind == "linear_attention" {
-        plans.push(json!({"projection":["projection"],"outputs":["result"]}));
+        plans.push(if repeat_current_kv {
+          Value::Null
+        } else {
+          json!({"projection":["projection"],"outputs":["result"],"grouping":grouping})
+        });
+        continue;
+      }
+      if grouping != "separate" {
+        plans.push(Value::Null);
         continue;
       }
       let shared = owner != index;
-      let slots = if shared { capacity } else { capacity - rows };
+      let repeat = repeat_current_kv || ((match_attention || variable) && rows > 1 && !shared);
+      let slots = if shared {
+        capacity
+      } else if repeat {
+        capacity - 2 * rows
+      } else {
+        capacity - rows
+      };
       let mask_window = if mode == Mode::Rows && kind == "sliding_attention" {
         window
       } else {
@@ -260,13 +329,49 @@ impl Graph {
         vec!["result", "new_key", "new_value"]
       };
       let mut plan = json!({"capacity":capacity,"packed":packed,"window":mask_window,
-        "outputs":outputs,"owner":owner,"cache":[1,heads,slots,width]});
+        "outputs":outputs,"owner":owner,"cache":[1,heads,slots,width],
+        "repeat":repeat,"separate":match_attention && rows == 1});
+      if variable {
+        let capacities = [512, 1024, 2048];
+        let queries: &[usize] = if joint_shapes { &[32, 64, 128] } else { &[128] };
+        let mut shapes = Vec::new();
+        for &r in queries {
+          for c in capacities {
+            shapes.push(if packed {
+              json!([
+                [1, r, hidden + 2 * width + E4B_PLE_WIDTH + c],
+                [1, 2 * heads, c - 2 * r, width]
+              ])
+            } else {
+              json!([
+                [1, r, hidden],
+                [1, r, width],
+                [1, r, width],
+                [1, heads, c, width],
+                [1, heads, c, width],
+                [1, 1, r, c],
+                [1, r, E4B_PLE_WIDTH]
+              ])
+            });
+          }
+        }
+        plan["shapes"] = json!(shapes);
+        plan["history_capacities"] = json!(capacities);
+        if joint_shapes {
+          plan["query_rows"] = json!(queries);
+        }
+      }
       if mode == Mode::Rows {
         plan["rotary_width"] = json!(width);
       }
-      if mode == Mode::Pair {
+      if mode == Mode::Routed {
+        plan["outputs"] = json!(["residual", "scores", "kv"]);
+        plan["ffn_outputs"] = json!(["result"]);
+        plan["ffn_shapes"] = json!([[[1, hidden], [1, 64]], [[128, hidden], [128, 64]]]);
+      }
+      if mode == Mode::Pair || partner.is_some() {
         // The traced example uses the wider of the two shapes.
-        let shapes = [1, 128].map(|r| {
+        let shapes = [partner.unwrap_or(1), 128].map(|r| {
           json!([
             [1, r, hidden + 2 * width + capacity],
             [1, 2 * heads, capacity - r, width]
@@ -288,7 +393,7 @@ pub(super) fn run(request: Value) -> Result<Value> {
 }
 
 #[test]
-fn e4b_layout_packs_only_requested_producers() -> Result<()> {
+fn e4b_layout_and_joint_shapes() -> Result<()> {
   assert!(e4b_packing(512, 1, true, false)?.into_iter().all(|v| v));
   for (i, packed) in e4b_packing(512, 128, false, true)?.into_iter().enumerate() {
     assert_eq!(packed, i < 24);
@@ -296,5 +401,16 @@ fn e4b_layout_packs_only_requested_producers() -> Result<()> {
   for (c, m) in [(128, 128), (512, 128), (512, 48)] {
     assert!(e4b_packing(c, m, true, false).is_err());
   }
+  let plan = run(
+    json!({"operation":"graph","family":"e4b","mode":"rows","joint_shapes":true,
+    "precision":"w4a16","rows":128,"capacity":2048,"fixture":false,
+    "window":512,"packed_producers":true}),
+  )?;
+  assert_eq!(
+    plan[0]["shapes"][0],
+    json!([[1, 32, 3840], [1, 4, 448, 256]])
+  );
+  assert_eq!(plan[23]["shapes"][8][1], json!([1, 4, 1792, 512]));
+  assert_eq!(plan[24]["shapes"][8][3], json!([1, 2, 2048, 256]));
   Ok(())
 }

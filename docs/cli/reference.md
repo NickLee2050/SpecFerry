@@ -905,7 +905,7 @@
 选项
       --converted <CONVERTED>  已编译的图、编译报告和导出元数据目录
       --output <OUTPUT>  新包目录，图文件须与目标目录位于同一文件系统
-      --name <NAME>  与导出图和词表匹配的模型名  [可选 qwen3.5-9b, gemma4-e4b, gemma4-12b, gemma4-14b-a4b]
+      --name <NAME>  与导出图和词表匹配的模型名  [可选 qwen3.5-9b, qwen3.5-0.8b, gemma4-e4b, gemma4-12b, gemma4-14b-a4b]
       --capacity <CAPACITY>  编译时的上下文容量  [默认 128]
       --precision <PRECISION>  解码器编译精度  [默认 w4a16]  [可选 w4a16, w6a16, w8a16]
       --base <BASE>  已验证、同精度且容量更小的 M1 包

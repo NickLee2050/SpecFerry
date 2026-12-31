@@ -2,7 +2,7 @@
 
 本指南涵盖两平台的离线测试与 NP101 工具。代码分工见[架构](../docs/development.md)，
 SDK 要求见 [NP101 准备](../docs/getting-started.md)。按
-[RK1828 测试选择](../docs/rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)
+[RK1828 测试选择](../docs/rk1828/performance/benchmark-turnaround.md#选择测试层级)
 选最小有效硬件测试。
 
 ## 目录

@@ -1,11 +1,12 @@
 //! Offline Qwen recipes. Only ONNX checks, Torch and RKNN need a Python process.
 mod conversion;
 use super::{topology, Worker, QWEN4_REVISION};
-use crate::deploy::graphs::Qwen4Inputs;
+use crate::deploy::graphs::{Qwen4Inputs, GRAPH_FILES};
 use conversion::{check, publish, Conversion};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use specferry_inference::artifacts::write_json;
+use specferry_inference::text::qwen_delta_layer;
 use specferry_inference::Result;
 use std::{
   fs,
@@ -81,6 +82,15 @@ pub(super) enum Request {
     #[serde(default)]
     post: bool,
   },
+  SharedExpert {
+    checkpoint: PathBuf,
+    part: String,
+    samples: Option<PathBuf>,
+    batch: Option<usize>,
+    rows: Option<usize>,
+    cores: Option<usize>,
+    output: Option<PathBuf>,
+  },
   Inputs {
     checkpoint: PathBuf,
     output: PathBuf,
@@ -96,7 +106,7 @@ fn capacity_check(capacity: u64) -> Result<()> {
   Ok(())
 }
 fn attention_layer(layer: usize) -> Result<String> {
-  if layer >= 40 || layer % 4 != 3 {
+  if layer >= 40 || qwen_delta_layer(layer) {
     return Err("Expected a Qwen4 attention layer".into());
   }
   Ok(format!("layer-{layer:02}"))
@@ -409,6 +419,52 @@ impl Request {
         output,
         post,
       } => conversion::block(worker, &source, &output, post),
+      Self::SharedExpert {
+        checkpoint,
+        part,
+        samples,
+        batch,
+        rows,
+        cores,
+        output,
+      } => {
+        let reference = part == "reference";
+        if reference && samples.is_none() {
+          return Err("Reference requires samples".into());
+        }
+        let directory = output.unwrap_or_else(|| PathBuf::from("."));
+        if !directory.try_exists()? {
+          fs::create_dir(&directory)?;
+        }
+        let path = directory.join(if reference {
+          "expected.f32"
+        } else {
+          "step.onnx"
+        });
+        let cores = cores.unwrap_or(1);
+        let edit = json!({"action":"shared-expert","checkpoint":checkpoint,"part":part,
+          "samples":samples,"batch":batch.unwrap_or(1),"rows":rows.unwrap_or(128),
+          "cores":cores,"output":path});
+        if reference {
+          topology::run(edit)?;
+        } else {
+          for name in GRAPH_FILES.into_iter().chain(["sizes.json"]) {
+            if directory.join(name).try_exists()? {
+              return Err(format!("Shared expert output {name} already exists").into());
+            }
+          }
+          let ports = publish(worker, &path, edit)?;
+          Conversion {
+            cores,
+            precision: Some("w8a16"),
+            fp16: true,
+            moe: None,
+            verbose: false,
+          }
+          .run(worker, &path, &directory, &ports)?;
+        }
+        Ok(json!({"output":path}))
+      }
       Self::Inputs {
         checkpoint,
         output,
@@ -455,6 +511,7 @@ fn rk1828_qwen_recipes() {
     json!({"action":"causal-attention","checkpoint":"c","output":"o","layer":7,"compile":true}),
     json!({"action":"delta-pair","source":"s","output":"o","layer":1}),
     json!({"action":"delta-prefill","source":"s","output":"o"}),
+    json!({"action":"shared-expert","part":"expand","checkpoint":"c"}),
     json!({"action":"inputs","checkpoint":"c","output":"o"}),
   ] {
     serde_json::from_value::<Request>(request).unwrap();

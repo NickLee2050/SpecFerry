@@ -45,9 +45,12 @@ SSH 只同步构建输入，排除权重、报告、机器配置及 Git 历史�
 `messages.jsonl`。传输中断时先查远端 `result/`，重启前保存所需资料。
 只有本地校验和发布均成功后才自动清理两端暂存目录。
 
-**环境维护**　本机优先使用系统安装。下述是RK远端为匹配目标系统保留的独立交叉环境。fpga03 用户目录 `~/.local/share/specferry/rk1828/` 下的 `active/`
-安装同版 Rust 1.97.1（x86_64 编译器、Cargo、x86_64 和 aarch64 Linux GNU 标准库），
-`tools/bin/` 存放 bindgen 0.66.1。主机使用 Clang、LLD、LLVM ar、CMake、Ninja 与 rsync。
+**环境维护**　fpga03 优先使用系统 Rust、Cargo、Clang、LLD、LLVM ar、bindgen 和 ccache。
+Rust 需匹配 x86_64 编译器和 AArch64 标准库。远端环境位于 `~/.local/share/specferry/rk1828/`。
+仅在缺少 Cargo 或目标标准库时回到 `active/`，系统缺 bindgen 时可用
+`tools/bin/bindgen`。主机另需 CMake、Ninja 和 rsync，SDK、sysroot 和依赖缓存按用户隔离。
+ccache 仅缓存通过其入口编译的 C/C++ 文件。用 `ccache -s` 查看命中，
+设置 `CCACHE_DISABLE=1` 可临时禁用。Rust 复用 Cargo 构建目录。
 在 RK 确认 SDK 路径和 Cargo 依赖缓存有效后，首次部署或系统、SDK、依赖升级时，
 等相关构建结束再运行下列命令同步板端头文件、链接库、RKNN3 SDK 与公开依赖缓存。
 
@@ -146,7 +149,7 @@ specferry analyze performance --target np101-ep --location tests/fixtures/specfe
 
 实测旁的 `result.json` 指向底层请求，仅有计数与速率的文件只作摘要。健康记录用 `manage jobs --status`，缺元数据保留未知。已处理位置可含历史。现行速率见[测量约定][measure]，部分 NP101 旧值用间隔之和。
 
-[measure]: rk1828/deployment/inference-roadmap.md#measurement-contract
+[measure]: rk1828/deployment/inference-roadmap.md#测量规则
 
 ## 对照
 
@@ -165,7 +168,7 @@ specferry analyze performance --view compare --location FILE --candidate OTHER
 
 `ttft_x` 为基线 TTFT/候选 TTFT。`decode_x`、`output_x` 为候选速率/基线速率。大于 1 表示候选更快。
 
-[ledger]: rk1828/performance/context-scaling.md#release-coverage
+[ledger]: rk1828/performance/context-scaling.md#发布覆盖范围
 
 ## 状态与日志
 
@@ -224,7 +227,7 @@ specferry analyze grouping --location RUN --prefix sess-u4-expanded- --max-group
 
 ## 调度有限的 RK1828 请求组
 
-按[测试层次](rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)选任务，用 `specferry help profiles` 找精确匹配。组内独立请求共用进程与部署，每条先重置，换组重载。队列缩时不能证明 Prefill 或 Decode 提速。
+按[测试层次](rk1828/performance/benchmark-turnaround.md#选择测试层级)选任务，用 `specferry help profiles` 找精确匹配。组内独立请求共用进程与部署，每条先重置，换组重载。队列缩时不能证明 Prefill 或 Decode 提速。
 
 **执行器适用范围。** 当前仓库内置的 RK 执行器未提供 `--inspect-config`、`--request-channel`、`--verify-conversation` 等研究功能。三段或四段 Session、`qwen4-w8-dialogue`、`qwen35-9b-w4-c2048` 及其 `-m64` 配置需另备匹配的执行器、监护程序和模型包。打包或离线预览成功只说明相应检查通过，上板前须确认实际程序支持所需参数。
 
@@ -254,7 +257,7 @@ specferry manage jobs --status --location "$new_run"
 - `grouped` 按序合组，默认至多连续三行、预留 900 s。仅 `bench requests` 提供 `--max-group`、`--budget`。Gemma4-12B W4 Session 换上限也拆组。
 - `independent` 每行单独启动，`compare` 先独立再按标签核对合组。短测种子仅独立跑一次。
 - `request` 保留重复。仅 `grouped` 中连续 `screen` 的同 ID 同上限项可复用首项，遇 request 或种子终止。预览在 `skipped` 列别名，执行写 `control/skipped.json`，不增加计时样本。
-- 上限超过 8 时先放上限 2–8 的种子。[Decode 预算](rk1828/models/whole-model-coverage.md#decode-admission)仅采信本轮之前已释放且生成更短输出的完整运行。任一行不合格或缺对照会延后全组，队列耗尽仍可能含延后或无效项。
+- 上限超过 8 时先放上限 2–8 的种子。[Decode 预算](rk1828/models/whole-model-coverage.md#decode-准入)仅采信本轮之前已释放且生成更短输出的完整运行。任一行不合格或缺对照会延后全组，队列耗尽仍可能含延后或无效项。
 
 ### 板端监护接口
 
@@ -278,8 +281,8 @@ specferry manage jobs --status --location "$new_run"
 
 仅在监护下检查配置时，Rust 的 Gemma、Qwen 及分段 Qwen Session 可用 `--inspect-config` 代替输入、上限、索引，省略 `--progress`。逐段加载并报告编译时 Attention 配置、KV 长度组及页类型。数字枚举查已安装头文件，不能据此推断内核耗时或实际 KV 使用。
 
-[board]: rk1828/deployment/inference-roadmap.md#before-any-future-board-work
-[groups]: rk1828/performance/benchmark-turnaround.md#first-implementation-after-baseline-publication
+[board]: rk1828/deployment/inference-roadmap.md#再次上板前
+[groups]: rk1828/performance/benchmark-turnaround.md#发布基线后的首版实现
 [monitor]: ../cli/platform/rk1828/release.rs
 
 ## 构建环境及离线测试
@@ -315,7 +318,7 @@ specferry compile program --name runtime --target rk1828 --dry-run
 本地 `compile program` 和 `manage workspace --test` 默认 Release，Rust 使用 `opt-level = 3`。
 显式 `--debug` 只改变本次构建或测试。
 模型量化、图编译配置、SDK 和监护程序选择维持原设置。
-RK1828 执行器位于 `build/runtime/rk1828/rust/release/`。见[板端构建](rk1828/deployment/qwen4.md#board-build)。
+RK1828 执行器位于 `build/runtime/rk1828/rust/release/`。见[板端构建](rk1828/deployment/qwen4.md#板端构建)。
 `specferry manage workspace --test` 运行主机测试，加`--target np101-soc`时只编译交叉测试程序，不在主机执行。
 
 ## 远端模型包
@@ -343,7 +346,7 @@ specferry manage queues --location RUN --next grouped-0004
 ## RK1828 离线导出与参考
 
 在导出主机（通常为 fpga03）用 `COMPILE_HOST=local cmake --build --preset cli` 构建本机可执行的 `build/specferry`。
-RK 板用的 aarch64 程序不能替代 x86 导出工具。按[板端构建说明](rk1828/deployment/qwen4.md#board-build)
+RK 板用的 aarch64 程序不能替代 x86 导出工具。按[板端构建说明](rk1828/deployment/qwen4.md#板端构建)
 准备稠密模型参考工具。按需使用下列命令。
 
 ```sh
@@ -364,14 +367,45 @@ Python 仅作库适配及独立数值参考。旧 Python 命令行入口已移�
 
 | task | request.action | 参数定义 |
 |---|---|---|
-| qwen | compile-graph、context、history、delta-chunk、projected-delta、embedding、head、attention、causal-attention、delta-pair、delta-prefill、inputs | [Qwen 及通用图](../cli/deploy/rk1828/qwen.rs) |
-| layers | dense、dense-io、row-probe、gemma-rows | [分层导出](../cli/deploy/rk1828/layers.rs) |
+| qwen | compile-graph、context、history、delta-chunk、projected-delta、embedding、head、attention、causal-attention、delta-pair、delta-prefill、shared-expert、inputs | [Qwen 及通用图](../cli/deploy/rk1828/qwen.rs) |
+| layers | dense、dense-io、row-probe、gemma-rows、gemma-routed、gemma-session | [分层及分段导出](../cli/deploy/rk1828/layers.rs) |
 | oracle | portfolio、qwen4、dense | [参考程序](../cli/deploy/rk1828/oracle.rs) |
 
 字段名用下划线。attention 的 compile 是精度列表，缺省只导出。
 causal-attention、delta-pair 的 compile 是布尔值，开启时编译单核 W8。
 compile-graph 要显式指定 precision，非量化转换填 unquantized。
+shared-expert 的 BF16 权重须在检查点内。reference 用 16 行 FP16 输入按 FP32 点积计算，
+累加顺序可能与原 NumPy 参考不同。joined、expand 和 down 统一经 SDK 转为 W8A16。
+gemma-session 按 index（0 至 3）导出 Gemma4-14B-A4B 分段，router_layout 可选 baseline
+或 split-k。Rust 完成路由图改写与检查。本操作只生成 ONNX，未编译或运行 Session。
 参考生成按样本复用权重，每条独立初始化状态。Qwen4 仍要求 greedy 为 true。
+
+`layers/gemma-routed` 为 Gemma4-14B-A4B 导出 CPU 选专家的 W6A16 C512 计算图。
+必填 `checkpoint`、`output`、`layer` 和 `rows`（16 或 128）。
+`channel_softmax` 默认 `true`。非配对导出可用 `hidden` 提供 `rows × 隐藏维度` 个 FP32 值，生成 `bundle.f16` 输入文件。
+原 `routed_layer.py` 的离线参考样例须另备，不能将导出成功当作精度通过。
+
+| 选择 | 输出布局 |
+|---|---|
+| 不设 `partner` 和 `ffn_pair` | 同一层的 `attention/` 和 `ffn/` 两张图 |
+| `rows=128`，指定 `partner` | 仅导出 M`partner` 和 M128 共用的注意力图，`output` 直接指定为 `aN` |
+| `rows=128`，`ffn_pair=true` | 仅导出 M1/M128 前馈图，`output` 直接指定为 `fN` |
+
+`partner` 可选 1、4、8、16、32、64，与 `ffn_pair=true` 互斥。
+导出前馈图对时保持默认 `channel_softmax=true`。N 是层号。以下请求为第 5 层准备两张双形状图。
+
+```sh
+specferry manage artifacts rk1828 --json <<'JSON'
+[
+  {"task":"layers","request":{"action":"gemma-routed","checkpoint":"CHECKPOINT",
+   "output":"a5","layer":5,"rows":128,"partner":1}},
+  {"task":"layers","request":{"action":"gemma-routed","checkpoint":"CHECKPOINT",
+   "output":"f5","layer":5,"rows":128,"ffn_pair":true}}
+]
+JSON
+```
+
+只做离线检查时，可分别检查已有图的输入输出和检查点形状。
 
 ```sh
 specferry manage artifacts rk1828 --json <<'JSON'
@@ -384,7 +418,7 @@ JSON
 
 Python 适配器以隔离模式运行。默认用 python3，可通过 SPECFERRY_EXPORT_PYTHON 指定解释器。
 SPECFERRY_QWEN4_SOURCE 指向指定版本 Transformers 的 src。转换前按
-[工具链要求](rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)检查实际环境。
+[工具链要求](rk1828/deployment/inference-roadmap.md#在-fpga03-离线编译)检查实际环境。
 SPECFERRY_EXPORT_TOOLKIT 与 SPECFERRY_EXPORT_DEPS 仅在 SDK 子进程导入，
 按工具包、配套依赖、解释器自身依赖的顺序查找，避免误用系统 Protobuf。
 

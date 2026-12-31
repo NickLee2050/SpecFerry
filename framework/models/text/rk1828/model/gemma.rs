@@ -1,4 +1,4 @@
-//! Dense Gemma4 generation with a fixed-width Prefill bank and single-row Decode.
+//! Dense Gemma4 generation with a Prefill bank and single-row Decode.
 //! Both banks use the same logical KV history. Each physical graph must receive
 //! a complete initial image before incremental updates become valid.
 use super::{Layer, Rotary, Table, TextDecoder, TextModel};
@@ -65,25 +65,16 @@ impl<'a> Bank<'a> {
     table: Option<&Table>,
     ids: &[u32],
   ) -> Result<(Vec<u16>, Option<Vec<u16>>)> {
+    let hidden = words.rows(ids, self.rows)?;
     if self.ple.is_none() && table.is_none() {
-      let mut hidden = vec![0; self.rows * words.width];
-      for (id, row) in ids.iter().zip(hidden.chunks_exact_mut(words.width)) {
-        row.copy_from_slice(&words.lookup(*id)?);
-      }
       return Ok((hidden, None));
     }
     let table = table.ok_or("Missing Gemma per-layer table")?;
     let ple = self.ple.ok_or("Missing Gemma per-layer projection")?;
-    let mut hidden = vec![0; self.rows * GEMMA_WIDTH];
-    let mut features = vec![0; self.rows * TABLE_WIDTH];
-    for ((&id, h), p) in ids
-      .iter()
-      .zip(hidden.chunks_exact_mut(GEMMA_WIDTH))
-      .zip(features.chunks_exact_mut(TABLE_WIDTH))
-    {
-      h.copy_from_slice(&words.lookup(id)?);
-      p.copy_from_slice(&table.lookup(id)?);
+    if words.width != GEMMA_WIDTH || table.width != TABLE_WIDTH {
+      return Err("Invalid Gemma embedding dimensions".into());
     }
+    let features = table.rows(ids, self.rows)?;
     let projected = if self.rows == 1 {
       gemma_inputs(ple, &hidden, &features)?
     } else {
@@ -158,6 +149,7 @@ fn per_layer(projected: &[u16], layer: usize) -> Vec<u16> {
 
 /// Only collected on untimed, teacher-forced requests. KV contains all live
 /// keys then values in layer order. Hidden rows include the first Decode step.
+#[derive(PartialEq, Eq)]
 pub struct Snapshot {
   hidden: Vec<Vec<u16>>,
   kv: Vec<u16>,
@@ -191,12 +183,44 @@ impl Default for Snapshot {
   }
 }
 
+/// Executed prompt blocks and incremental history calls, kept out of per-operator traces.
+#[derive(Default)]
+pub struct BankUsage {
+  pub capacity_blocks: [usize; 3],
+  pub query_blocks: [usize; 3],
+  pub wide_blocks: usize,
+  pub wide_rows: usize,
+  pub single_rows: usize,
+  pub decode_rows: usize,
+  pub incremental_calls: usize,
+  pub history_bytes: usize,
+}
+
+struct PairedHistory {
+  active: bool,
+  wide_capacity: usize,
+  policy: Option<rows::E4bHistory>,
+  prefixes: [[rows::E4bPrefix; GEMMA_LAYERS]; 2],
+}
+
 pub struct Gemma<'a> {
   shape_pair: bool,
+  repeat_kv: bool,
   model: TextDecoder<'a>,
   single: Option<Bank<'a>>,
   wide: Option<Bank<'a>>,
   max_m1_tail: usize,
+  paired: Option<PairedHistory>,
+  usage: BankUsage,
+}
+
+pub struct UnifiedLayout {
+  pub capacity: usize,
+  pub rows: usize,
+  pub packed: bool,
+  pub prefill_only: bool,
+  pub head_count: usize,
+  pub shape_pair: bool,
 }
 
 impl<'a> Gemma<'a> {
@@ -211,10 +235,13 @@ impl<'a> Gemma<'a> {
     let single = Bank::bind(1, ports, graph)?;
     Ok(Self {
       shape_pair: false,
+      repeat_kv: rows::repeat_layout(root)?,
       model,
       single: Some(single),
       wide,
       max_m1_tail: 0,
+      paired: None,
+      usage: BankUsage::default(),
     })
   }
 
@@ -222,14 +249,17 @@ impl<'a> Gemma<'a> {
   /// keeps every M1 graph and can resume ordinary autoregressive Decode.
   pub fn unified(
     root: &Path,
-    capacity: usize,
-    rows: usize,
-    packed: bool,
-    prefill_only: bool,
-    head_count: usize,
-    shape_pair: bool,
+    layout: UnifiedLayout,
     graph: impl Fn(&str) -> Option<&'a Graph>,
   ) -> Result<Self> {
+    let UnifiedLayout {
+      capacity,
+      rows,
+      packed,
+      prefill_only,
+      head_count,
+      shape_pair,
+    } = layout;
     if shape_pair && (rows != 128 || !packed || prefill_only) {
       return Err("The shape pair requires packed M128 and M1".into());
     }
@@ -269,6 +299,7 @@ impl<'a> Gemma<'a> {
     }
     Ok(Self {
       shape_pair,
+      repeat_kv: false,
       model,
       single: (!prefill_only).then_some(Bank {
         rows: 1,
@@ -291,7 +322,48 @@ impl<'a> Gemma<'a> {
         layers: wide,
       }),
       max_m1_tail: 0,
+      paired: None,
+      usage: BankUsage::default(),
     })
+  }
+
+  pub fn usage(&self) -> &BankUsage {
+    &self.usage
+  }
+
+  /// Retain independent physical prefixes across resets and baseline runs.
+  pub fn set_paired_history(&mut self, wide_capacity: usize, active: bool) -> Result<()> {
+    if !self.repeat_kv
+      || self.model.capacity != 2048
+      || !matches!(wide_capacity, 512 | 2048)
+      || !self
+        .single
+        .as_ref()
+        .is_some_and(|b| b.ports == Ports::Packed)
+      || !self
+        .wide
+        .as_ref()
+        .is_some_and(|b| b.rows == 128 && b.ports == Ports::ProducersOnly)
+    {
+      return Err("Paired history requires E4B C2048 packed M1 and repeated M128".into());
+    }
+    let paired = self.paired.get_or_insert_with(|| PairedHistory {
+      active,
+      wide_capacity,
+      policy: None,
+      prefixes: [[rows::E4bPrefix::default(); GEMMA_LAYERS]; 2],
+    });
+    if paired.wide_capacity != wide_capacity {
+      return Err("Cannot change the physical E4B bank".into());
+    }
+    paired.active = active;
+    Ok(())
+  }
+
+  pub fn set_history_policy(&mut self, policy: rows::E4bHistory) -> Result<()> {
+    self.set_paired_history(2048, true)?;
+    self.paired.as_mut().unwrap().policy = Some(policy);
+    Ok(())
   }
 
   /// Run a short final Prefill block on the existing Decode bank. Zero
@@ -328,7 +400,26 @@ impl<'a> Gemma<'a> {
     } else {
       self.single.as_ref().ok_or("Missing single-row bank")?
     };
-    let plan = PromptPlan::new(prompt.len(), prefill.rows, self.max_m1_tail, capacity)?;
+    let mut plan = PromptPlan::new(prompt.len(), prefill.rows, self.max_m1_tail, capacity)?;
+    if prefill.rows == 128
+      && self.single.is_some()
+      && self.max_m1_tail >= 1
+      && self
+        .paired
+        .as_ref()
+        .and_then(|p| p.policy)
+        .is_some_and(|p| p.split_tail(prompt.len()))
+    {
+      plan = plan.reserve_tail(prompt.len() - 1);
+    }
+    if self.paired.as_ref().is_some_and(|p| p.wide_capacity == 512) && prompt.len() > 384 {
+      return Err("E4B C512 Prefill supports at most three M128 blocks".into());
+    }
+    if self.repeat_kv && prefill.rows > 1 {
+      // Only producers have two copies inside the graph. The M1 bank takes
+      // over before either producer or reader consumes an invalid position.
+      plan = plan.limit_wide_rows(capacity - prefill.rows);
+    }
     self.model.reset();
     let decoder = &mut self.model.decoder;
     let table = self.model.ple.as_ref().map(|(table, _)| table);
@@ -337,6 +428,7 @@ impl<'a> Gemma<'a> {
       snapshot.kv.clear();
     }
     let mut first_decode = None;
+    self.usage = BankUsage::default();
     let output = policy.run(prompt, mode, 0, |tokens, start, phase| {
       let timer = (phase == Phase::Decode && start == prompt.len()).then(Instant::now);
       let mut last = Vec::new();
@@ -346,16 +438,46 @@ impl<'a> Gemma<'a> {
         } else {
           self.single.as_ref().ok_or("Missing single-row bank")?
         };
-        let (mut hidden, projected) = bank.inputs(&self.model.embeddings, table, ids)?;
+        if phase == Phase::Decode {
+          self.usage.decode_rows += ids.len();
+        } else if bank.rows == 1 {
+          self.usage.single_rows += ids.len();
+        } else {
+          self.usage.wide_blocks += 1;
+          self.usage.wide_rows += ids.len();
+        }
+        let policy = self
+          .paired
+          .as_ref()
+          .filter(|_| bank.rows > 1)
+          .and_then(|p| p.policy);
+        let (query_rows, physical) = if let Some(policy) = policy {
+          let (rows, index) = policy.select(position, ids.len())?;
+          self.usage.capacity_blocks[index] += 1;
+          self.usage.query_blocks[rows::E4bHistory::WIDTHS.partition_point(|&m| m < rows)] += 1;
+          (rows, Some(rows::E4bHistory::CAPACITIES[index]))
+        } else {
+          (bank.rows, None)
+        };
+        // Reuse the verified PLE graph. Its rows are independent, so trim both inputs
+        // to the selected width before executing any of the 42 attention layers.
+        let (mut hidden, mut projected) = bank.inputs(&self.model.embeddings, table, ids)?;
+        if query_rows < bank.rows {
+          hidden.truncate(query_rows * width);
+          projected
+            .as_mut()
+            .ok_or("Missing E4B projection")?
+            .truncate(query_rows * TABLE_WIDTH);
+        }
         let local = angles(
           decoder
             .local
             .as_ref()
             .ok_or("Missing sliding rotary table")?,
           position,
-          bank.rows,
+          query_rows,
         );
-        let global = angles(&decoder.global, position, bank.rows);
+        let global = angles(&decoder.global, position, query_rows);
 
         for (i, graph) in bank.layers.iter().enumerate() {
           let Layer::Attention {
@@ -387,10 +509,31 @@ impl<'a> Gemma<'a> {
               .select_shape(u32::from(bank.rows == 1))?;
           }
           let ranged = plan.incremental(position, prefill.layers[i].is_some());
+          self.usage.incremental_calls +=
+            usize::from(ranged && graph.is_some() && policy != Some(rows::E4bHistory::JointFull));
           hidden = match graph {
             None => single_rows(history, primary, token, ids.len())?,
+            Some(graph) if self.paired.is_some() => {
+              let paired = self.paired.as_mut().unwrap();
+              let wide = bank.rows > 1;
+              let sync = rows::E4bSync {
+                audit_layer: (audit.is_some() && policy.is_some()).then_some(i),
+                capacity: physical.unwrap_or(if wide { paired.wide_capacity } else { capacity }),
+                policy,
+                ranged,
+                active: paired.active,
+                previous: &mut paired.prefixes[usize::from(wide)][i],
+              };
+              let (data, bytes) =
+                rows::paired_e4b(history, graph, token, query_rows, ids.len(), sync)?;
+              self.usage.history_bytes += bytes;
+              data
+            }
             Some(graph) if bank.rows == 1 && !packed => {
               history.step_with_sync(graph, token, ranged)?
+            }
+            Some(graph) if self.repeat_kv && bank.rows > 1 && i == owner => {
+              rows::repeat_current(history, graph, token, bank.rows, ids.len(), ranged)?
             }
             Some(graph) => {
               rows::step_with_sync(history, graph, token, bank.rows, ids.len(), packed, ranged)?

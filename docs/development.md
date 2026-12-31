@@ -31,9 +31,9 @@
 加载和执行放 `framework/models/<family>/rk1828/`。
 [主机模块](../cli/deploy/rk1828/)负责图导出、拓扑和参考检查，
 [Python 工作进程](../tools/deploy/export/rk1828/worker.py)通过独立通道调用所需模型库和厂商工具。
-使用 fpga03 时先核对[编译条件](rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)。
+使用 fpga03 时先核对[编译条件](rk1828/deployment/inference-roadmap.md#在-fpga03-离线编译)。
 
-按[测量约定](rk1828/deployment/inference-roadmap.md#measurement-contract)区分
+按[测量约定](rk1828/deployment/inference-roadmap.md#测量规则)区分
 纯 SpecFerry、纯 RKNN3 LLM Session 和混合路径。混合编译或执行的整条请求只作诊断，
 不得计算性能收益或计入任一后端的完整覆盖。保留原始输出及状态，分开记录回放和真实生成。
 

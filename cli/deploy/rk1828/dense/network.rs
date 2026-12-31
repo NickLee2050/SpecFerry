@@ -1,5 +1,6 @@
 //! Static FP32 source graphs. RKNN3 owns all requested quantization and port conversion.
 use super::checkpoint::{Architecture, Checkpoint};
+use super::experts::EXPERTS;
 use super::{Family, Layer};
 use crate::deploy::onnx::{int, ints, Graph, F32};
 use onnx_protobuf::ModelProto;
@@ -16,12 +17,25 @@ pub(super) const FILTER: [&str; 4] = [
 ];
 
 pub(super) fn parameters(ck: &Checkpoint, c: &Architecture, layer: usize) -> Result<Parameters> {
+  filtered_parameters(ck, c, layer, |_| true)
+}
+
+pub(super) fn filtered_parameters(
+  ck: &Checkpoint,
+  c: &Architecture,
+  layer: usize,
+  include: impl Fn(&str) -> bool,
+) -> Result<Parameters> {
   let shapes = c.layer_shapes(layer)?;
   let load = |(name, shape): (String, Vec<usize>)| -> Result<(String, Vec<f32>)> {
     let data = ck.tensor(&format!("layers.{layer}.{name}"), &shape)?;
     Ok((name, data))
   };
-  shapes.into_iter().map(load).collect()
+  shapes
+    .into_iter()
+    .filter(|(name, _)| include(name))
+    .map(load)
+    .collect()
 }
 
 pub(super) struct Network<'a> {
@@ -29,6 +43,9 @@ pub(super) struct Network<'a> {
   pub weights: &'a Parameters,
   pub rows: usize,
   pub g: Graph,
+  pub repeat: bool,
+  pub separate: bool,
+  pub dynamic_capacity: bool,
 }
 
 impl<'a> Network<'a> {
@@ -38,6 +55,9 @@ impl<'a> Network<'a> {
       weights,
       rows,
       g: Graph::default(),
+      repeat: false,
+      separate: false,
+      dynamic_capacity: false,
     }
   }
   pub fn finish(
@@ -202,15 +222,43 @@ impl<'a> Network<'a> {
     )
   }
 
-  pub fn delta(mut self, input: bool) -> Result<ModelProto> {
+  pub fn delta(mut self, input: bool, grouping: &str) -> Result<ModelProto> {
     let (m, h) = (self.rows, self.c.width);
     let n = self.weights["linear_attn.dt_bias"].len();
     self.g.input("hidden", F32, &[1, m, h]);
     if input {
       let normalized = self.rms("hidden", Some("input_layernorm"), "input_norm");
-      let [qkv, z, a, b] = ["qkv", "z", "a", "b"]
-        .map(|name| self.linear(&normalized, h, &format!("linear_attn.in_proj_{name}"), name));
-      let out = self.concat(&[&qkv, &z, &a, &b], 2, "projection");
+      let parts = ["qkv", "z", "a", "b"];
+      let separate = match grouping {
+        "separate" => 4,
+        "gates" => 2,
+        "all" => 0,
+        _ => return Err("Invalid projection grouping".into()),
+      };
+      let mut outputs = Vec::new();
+      for name in &parts[..separate] {
+        outputs.push(self.linear(&normalized, h, &format!("linear_attn.in_proj_{name}"), name));
+      }
+      if separate < 4 {
+        let weights = parts[separate..]
+          .iter()
+          .flat_map(|name| {
+            self.weights[&format!("linear_attn.in_proj_{name}.weight")]
+              .iter()
+              .copied()
+          })
+          .collect::<Vec<_>>();
+        outputs.push(self.matmul(&normalized, h, &weights, "grouped"));
+      }
+      let out = if outputs.len() == 1 {
+        outputs.remove(0)
+      } else {
+        self.concat(
+          &outputs.iter().map(String::as_str).collect::<Vec<_>>(),
+          2,
+          "projection",
+        )
+      };
       self.finish(
         "dense_delta_in",
         vec![("projection", out, vec![1, m, 4096 + 258 * n])],
@@ -221,12 +269,32 @@ impl<'a> Network<'a> {
       let residual = self
         .g
         .node("Add", &["hidden", &projected], "after_attention", &[]);
-      let y = self.ffn(&residual, None)?;
+      let y = self.ffn(&residual, None, None)?;
       self.finish("dense_delta_out", vec![("result", y, vec![1, m, h])])
     }
   }
 
-  fn ffn(&mut self, residual: &str, ple: Option<&str>) -> Result<String> {
+  fn residual(&mut self, x: &str, y: &str, out: &str) -> String {
+    if self.separate {
+      let negative = self.g.node("Neg", &[y], &format!("{out}_negative"), &[]);
+      self.g.node("Sub", &[x, &negative], out, &[])
+    } else {
+      self.g.node("Add", &[x, y], out, &[])
+    }
+  }
+
+  pub fn routed_ffn(mut self) -> Result<ModelProto> {
+    if self.c.family != Family::Moe {
+      return Err("External expert scales require a MoE layer".into());
+    }
+    let shape = [self.rows, self.c.width];
+    self.g.input("residual", F32, &shape);
+    self.g.input("scales", F32, &[self.rows, EXPERTS]);
+    let result = self.ffn("residual", None, Some("scales"))?;
+    self.finish("routed_ffn", vec![("result", result, shape.to_vec())])
+  }
+
+  fn ffn(&mut self, residual: &str, ple: Option<&str>, scales: Option<&str>) -> Result<String> {
     let h = self.c.width;
     let qwen = self.c.family.qwen();
     let pre = if qwen {
@@ -243,14 +311,17 @@ impl<'a> Network<'a> {
     let mut y = self.linear(&gated, k, "mlp.down_proj", "down");
     if self.c.family == Family::Moe {
       let dense = self.rms(&y, Some("post_feedforward_layernorm_1"), "dense_norm");
-      let routed = self.experts(residual)?;
+      let routed = match scales {
+        Some(weights) => self.weighted_experts(residual, weights)?,
+        None => self.experts(residual)?,
+      };
       let routed = self.rms(&routed, Some("post_feedforward_layernorm_2"), "routed_norm");
       y = self.g.node("Add", &[&dense, &routed], "mixture", &[]);
     }
     if !qwen {
       y = self.rms(&y, Some("post_feedforward_layernorm"), "after_ffn");
     }
-    let mut x = self.g.node("Add", &[residual, &y], "ffn_residual", &[]);
+    let mut x = self.residual(residual, &y, "ffn_residual");
     if let Some(ple) = ple {
       let gate = self.linear(&x, h, "per_layer_input_gate", "ple_gate");
       let act = self.activate(&gate, "ple_activation");
@@ -262,7 +333,7 @@ impl<'a> Network<'a> {
         "ple_projection",
       );
       let y = self.rms(&projected, Some("post_per_layer_input_norm"), "after_ple");
-      x = self.g.node("Add", &[&x, &y], "ple_residual", &[]);
+      x = self.residual(&x, &y, "ple_residual");
     }
     if !qwen {
       x = self.scale(&x, self.weights["layer_scalar"][0], "layer_output");
@@ -306,7 +377,11 @@ impl<'a> Network<'a> {
       spec.width,
       spec.heads,
     );
-    let past = if shared { capacity } else { capacity - m };
+    let past = if shared {
+      capacity
+    } else {
+      capacity - if self.repeat { 2 * m } else { m }
+    };
     if packed {
       let total = h + 2 * r + w + capacity;
       self.g.input("bundle", F32, &[1, m, total]);
@@ -324,7 +399,12 @@ impl<'a> Network<'a> {
           start += width;
         }
       }
-      self.g.reshape("bias", "mask", &[1, 1, m, capacity]);
+      if self.dynamic_capacity {
+        let axis = self.g.integers("mask_axis", &[1]);
+        self.g.node("Unsqueeze", &["bias", &axis], "mask", &[]);
+      } else {
+        self.g.reshape("bias", "mask", &[1, 1, m, capacity]);
+      }
       self.slice("history", 1, 0, k, "key");
       self.slice("history", 1, k, k, "value");
     } else {
@@ -343,7 +423,29 @@ impl<'a> Network<'a> {
     Ok(())
   }
 
-  pub fn attention(mut self, index: usize, capacity: usize, packed: bool) -> Result<ModelProto> {
+  pub fn attention(self, index: usize, capacity: usize, packed: bool) -> Result<ModelProto> {
+    self.attention_graph(index, capacity, packed, None)
+  }
+
+  pub fn routed_attention(
+    self,
+    index: usize,
+    capacity: usize,
+    channel_softmax: bool,
+  ) -> Result<ModelProto> {
+    if self.c.family != Family::Moe {
+      return Err("External routing requires a MoE layer".into());
+    }
+    self.attention_graph(index, capacity, true, Some(channel_softmax))
+  }
+
+  fn attention_graph(
+    mut self,
+    index: usize,
+    capacity: usize,
+    packed: bool,
+    router: Option<bool>,
+  ) -> Result<ModelProto> {
     let spec = self.c.family.layer(index)?;
     let (d, k, h, m, q) = (
       spec.width,
@@ -390,9 +492,10 @@ impl<'a> Network<'a> {
       };
       self.swap_heads(&key, "new_key");
       self.swap_heads(&value, "new_value");
+      let n = if self.repeat { 3 } else { 2 };
       (
-        self.concat(&["key", "new_key"], 2, "keys"),
-        self.concat(&["value", "new_value"], 2, "values"),
+        self.concat(&["key", "new_key", "new_key"][..n], 2, "keys"),
+        self.concat(&["value", "new_value", "new_value"][..n], 2, "values"),
       )
     };
     let groups = (0..q).map(|i| (i / (q / k)) as i64).collect::<Vec<_>>();
@@ -415,7 +518,9 @@ impl<'a> Network<'a> {
       "key_columns",
       &[ints("perm", &[0, 1, 3, 2])],
     );
-    let mut scores = self.g.node("MatMul", &[&query, &transposed], "scores", &[]);
+    let mut scores = self
+      .g
+      .node("MatMul", &[&query, &transposed], "attention_scores", &[]);
     if qwen {
       scores = self.scale(&scores, (d as f32).sqrt().recip(), "scaled_scores");
     }
@@ -434,18 +539,32 @@ impl<'a> Network<'a> {
     if !qwen {
       mixer = self.rms(&mixer, Some("post_attention_layernorm"), "mixer_norm");
     }
-    let residual = self
-      .g
-      .node("Add", &["hidden", &mixer], "after_attention", &[]);
-    let output = self.ffn(&residual, (self.c.ple() != 0).then_some("ple"))?;
-    let mut ports = vec![("result", output, vec![1, m, h])];
-    if !shared && packed {
-      let [key, value] = ["new_key", "new_value"].map(|name| {
+    let residual = self.residual("hidden", &mixer, "after_attention");
+    let kv = (!shared && packed).then(|| {
+      ["new_key", "new_value"].map(|name| {
         let rows = self.swap_heads(name, &format!("{name}_rows"));
         self
           .g
           .reshape(&rows, &format!("{name}_flat"), &[1, m, k * d])
-      });
+      })
+    });
+    if let Some(channel_softmax) = router {
+      let [key, value] = kv.ok_or("Routed attention must own its KV updates")?;
+      let updates = self.concat(&[&key, &value], 2, "kv");
+      let residual = self.g.reshape(&residual, "residual", &[m, h]);
+      let scores = self.router_scores(&residual, channel_softmax);
+      return self.finish(
+        "routed_attention",
+        vec![
+          ("residual", residual, vec![m, h]),
+          ("scores", scores, vec![m, EXPERTS]),
+          ("kv", updates, vec![1, m, 2 * k * d]),
+        ],
+      );
+    }
+    let output = self.ffn(&residual, (self.c.ple() != 0).then_some("ple"), None)?;
+    let mut ports = vec![("result", output, vec![1, m, h])];
+    if let Some([key, value]) = kv {
       let combined = self.concat(&[&ports[0].1, &key, &value], 2, "packed");
       ports[0] = ("result", combined, vec![1, m, h + 2 * k * d]);
     } else if !shared {

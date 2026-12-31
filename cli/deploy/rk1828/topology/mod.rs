@@ -1,10 +1,12 @@
 //! RK graph construction and edits. Protobuf preserves SDK extensions on retained nodes.
 mod attention;
 mod delta;
+mod expert;
 mod mixers;
 mod proto;
 pub(super) use proto::{context, current_rows, inspect};
 mod qwen35_rk;
+mod routing;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use specferry_inference::text::{Family, QWEN35_08B};
@@ -23,6 +25,15 @@ enum Request {
     width: usize,
     shape: delta::Geometry,
     weights: Option<PathBuf>,
+    output: PathBuf,
+  },
+  SharedExpert {
+    checkpoint: PathBuf,
+    part: expert::Part,
+    batch: usize,
+    rows: usize,
+    cores: usize,
+    samples: Option<PathBuf>,
     output: PathBuf,
   },
   Embedding {
@@ -54,6 +65,10 @@ enum Request {
     output: PathBuf,
     edit: attention::Action,
   },
+  SeparateResiduals {
+    source: PathBuf,
+    output: PathBuf,
+  },
   ResizeMixer {
     source: PathBuf,
     output: PathBuf,
@@ -72,6 +87,17 @@ enum Request {
     output: PathBuf,
     layer: usize,
     rows: usize,
+  },
+  ValidateRouters {
+    source: PathBuf,
+    start: usize,
+    end: usize,
+  },
+  SplitRouters {
+    source: PathBuf,
+    output: PathBuf,
+    start: usize,
+    end: usize,
   },
 }
 

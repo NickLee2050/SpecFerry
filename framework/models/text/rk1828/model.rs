@@ -3,10 +3,13 @@
 
 pub mod gemma;
 mod pipeline;
+pub mod prefill;
+pub mod qwen;
+pub mod resident;
 pub use pipeline::{QwenPipeline, Schedule};
 
 use super::{
-  gemma_inputs, greedy, qwen_delta, AttentionToken, History, TextModel, PLE_WIDTH, QWEN_WIDTH,
+  gemma_inputs, greedy, qwen_delta, AttentionToken, History, TextModel, MOE_WIDTH, PLE_WIDTH,
 };
 use crate::fp16::from_float;
 use crate::graph::Graph;
@@ -29,6 +32,22 @@ struct Table {
 }
 
 impl Table {
+  fn embeddings(root: &Path, model: TextModel) -> Result<Self> {
+    let family = model.family();
+    let dims = family.dimensions();
+    let scale = if family.qwen() {
+      1.
+    } else {
+      (dims.hidden as f32).sqrt()
+    };
+    Self::open(
+      &root.join("tables/embed_tokens.bf16"),
+      dims.hidden,
+      dims.vocabulary,
+      scale,
+    )
+  }
+
   fn open(path: &Path, width: usize, vocabulary: u32, scale: f32) -> Result<Self> {
     let data = File::open(path)?;
     if data.metadata()?.len() != 2 * width as u64 * vocabulary as u64 {
@@ -38,18 +57,26 @@ impl Table {
   }
 
   fn lookup(&self, id: u32) -> Result<Vec<u16>> {
+    self.rows(&[id], 1)
+  }
+
+  // Decode only real rows. Static graph padding stays zero unless the caller replaces it.
+  fn rows(&self, ids: &[u32], rows: usize) -> Result<Vec<u16>> {
+    if ids.len() > rows {
+      return Err("Embedding input exceeds graph rows".into());
+    }
+    let mut values = Vec::with_capacity(rows * self.width);
     let mut row = vec![0u8; self.width * 2];
-    let offset = id as u64 * row.len() as u64;
-    self.data.read_exact_at(&mut row, offset)?;
-    Ok(
-      row
-        .chunks_exact(2)
-        .map(|pair| {
-          let bits = u16::from_le_bytes([pair[0], pair[1]]);
-          from_float(f32::from_bits(u32::from(bits) << 16) * self.scale)
-        })
-        .collect(),
-    )
+    for &id in ids {
+      let offset = id as u64 * row.len() as u64;
+      self.data.read_exact_at(&mut row, offset)?;
+      values.extend(row.chunks_exact(2).map(|pair| {
+        let bits = u16::from_le_bytes([pair[0], pair[1]]);
+        from_float(f32::from_bits(u32::from(bits) << 16) * self.scale)
+      }));
+    }
+    values.resize(rows * self.width, 0);
+    Ok(values)
   }
 }
 
@@ -119,12 +146,8 @@ impl<'a> TextDecoder<'a> {
     }
     let dims = model.family().dimensions();
     let (count, width, vocabulary) = (dims.layers, dims.hidden, dims.vocabulary);
-    let scale = match model {
-      TextModel::Qwen35 => 1.,
-      _ => (width as f32).sqrt(),
-    };
     let tables = root.join("tables");
-    let embeddings = Table::open(&tables.join("embed_tokens.bf16"), width, vocabulary, scale)?;
+    let embeddings = Table::embeddings(root, model)?;
     let ple = if model == TextModel::Gemma4 {
       Some((
         Table::open(
@@ -243,7 +266,11 @@ impl<'a> Decoder<'a> {
         layers.push(Layer::Delta {
           projection: graph(&format!("{path}/projection"))?,
           output: graph(&format!("{path}/output"))?,
-          state: DeltaM1::qwen35_9b(&weights)?,
+          state: if model == TextModel::Qwen35Small {
+            DeltaM1::qwen35_08b(&weights)?
+          } else {
+            DeltaM1::qwen35_9b(&weights)?
+          },
         });
         history.push(None);
       } else {

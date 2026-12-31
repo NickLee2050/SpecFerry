@@ -1,5 +1,6 @@
 mod native;
-pub use native::{DeltaM1, DeltaTeam};
+pub use native::{BlockKernel, DeltaM1, DeltaTeam};
+pub(crate) use native::{BlockPermits, DeltaTimes, DispatchPool};
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/models/qwen4/rk1828/delta_m1.rs"]

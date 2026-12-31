@@ -255,6 +255,45 @@ fn selectors(g: &GraphProto) -> BTreeMap<String, Value> {
     .collect()
 }
 
+fn residuals(graph: &mut GraphProto) -> Result<()> {
+  let mut names = [
+    "post_attention_layernorm",
+    "post_feedforward_layernorm",
+    "post_per_layer_input_norm",
+  ]
+  .into_iter();
+  for mut n in std::mem::take(&mut graph.node) {
+    if n.op_type == "Add"
+      && n
+        .name
+        .rsplit_once('/')
+        .is_some_and(|(p, _)| p == "/step/layer")
+    {
+      let key = names.next().ok_or("Extra E4B residual")?;
+      if n.input.len() != 2 || !n.input[1].contains(key) {
+        return Err("Unexpected E4B residual order".into());
+      }
+      // Neg + Sub prevents an M1-only normalization/add fusion in the SDK.
+      let mid = format!("{key}_negative");
+      let input = std::mem::replace(&mut n.input[1], mid.clone());
+      graph.node.push(NodeProto {
+        input: vec![input],
+        output: vec![mid.clone()],
+        op_type: "Neg".into(),
+        name: mid,
+        ..Default::default()
+      });
+      n.op_type = "Sub".into();
+      n.name.push_str("_sub");
+    }
+    graph.node.push(n);
+  }
+  if names.next().is_some() {
+    return Err("Missing E4B residual".into());
+  }
+  Ok(())
+}
+
 pub(super) fn external(
   tensor: &TensorProto,
   base: &Path,
@@ -319,6 +358,23 @@ pub(super) fn execute(task: Request) -> Result<Value> {
       let mut model = new_model("parallel");
       plan.apply(model.graph.as_mut().unwrap(), weights)?;
       (model, output)
+    }
+    Request::SharedExpert {
+      checkpoint,
+      part,
+      batch,
+      rows,
+      cores,
+      samples,
+      output,
+    } => {
+      let weights = expert::load(&checkpoint, batch, rows, cores)?;
+      if part == expert::Part::Reference {
+        let path = samples.ok_or("Missing samples for shared expert reference")?;
+        weights.reference(&path, &output)?;
+        return Ok(Value::Null);
+      }
+      (weights.model(part, batch, rows)?, output)
     }
     Request::Embedding {
       table: path,
@@ -399,6 +455,11 @@ pub(super) fn execute(task: Request) -> Result<Value> {
         .apply(&mut g, BTreeMap::new())?;
       return save(&output, &g);
     }
+    Request::SeparateResiduals { source, output } => {
+      let mut model = load(&source)?;
+      residuals(model.graph.as_mut().ok_or("Missing residual graph")?)?;
+      (model, output)
+    }
     Request::ResizeMixer {
       source,
       output,
@@ -421,6 +482,30 @@ pub(super) fn execute(task: Request) -> Result<Value> {
       mixers::join_attention(&source, &pre, &post, layer, rows)?,
       output,
     ),
+    Request::ValidateRouters { source, start, end } => {
+      let model = load(&source)?;
+      routing::validate(
+        model.graph.as_ref().ok_or("Missing router graph")?,
+        start,
+        end,
+      )?;
+      return Ok(Value::Null);
+    }
+    Request::SplitRouters {
+      source,
+      output,
+      start,
+      end,
+    } => {
+      let mut model = load(&source)?;
+      routing::split(
+        model.graph.as_mut().ok_or("Missing router graph")?,
+        start,
+        end,
+        source.parent().ok_or("Missing model directory")?,
+      )?;
+      (model, output)
+    }
   };
   let io = signature(&model)?;
   save(&output, &model)?;

@@ -5,7 +5,15 @@ exec 3>&1 >&2
 key=$1 kind=$2 profile=$3
 sdk=$HOME/.local/share/specferry/rk1828
 target=aarch64-unknown-linux-gnu
-export PATH="$sdk/active/bin:$sdk/tools/bin:$PATH"
+# Prefer the host toolchain. Keep a private cross sysroot only as a fallback.
+stdlib=$(rustc --print target-libdir --target "$target" 2>/dev/null || true)
+if ! command -v cargo >/dev/null || [[ -z $stdlib ]] ||
+  ! compgen -G "$stdlib/libstd-*.rlib" >/dev/null; then
+  export PATH="$sdk/active/bin:$PATH"
+fi
+if [[ $kind == rust ]] && ! command -v bindgen >/dev/null; then
+  export BINDGEN="$sdk/tools/bin/bindgen"
+fi
 export CARGO_HOME="$sdk/cargo"
 export CARGO_BUILD_JOBS=$(nproc)
 export CC_aarch64_unknown_linux_gnu=clang AR_aarch64_unknown_linux_gnu=llvm-ar

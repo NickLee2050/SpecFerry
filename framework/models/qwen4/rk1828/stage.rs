@@ -1,5 +1,6 @@
 //! Shared single-position execution for the serial control and each pipeline worker.
 use super::assets::RotaryTables;
+use super::conversation::Checkpoint;
 use super::diagnostics::Snapshot;
 use super::early::{EarlyProjection, Rows};
 use super::layers::Decoder;
@@ -7,6 +8,7 @@ use super::package::PLE_BEFORE_LAYER;
 use super::placement::SharedCard;
 use super::Result;
 pub(super) use specferry_rk1828::qwen4_attention_graph::KvCommit;
+use specferry_rk1828::qwen4_attention_graph::KvUpdate;
 use specferry_rk1828::qwen4_delta::DeltaTeam;
 use specferry_rk1828::qwen4_inputs::InputEncoder;
 use specferry_rk1828::qwen4_output::OutputHead;
@@ -111,6 +113,20 @@ pub(super) struct Stage<'a, 'weights, 'graph> {
 }
 
 impl Stage<'_, '_, '_> {
+  pub fn checkpoint(&self, boundary: &mut Checkpoint) -> Result<()> {
+    if let Some(front) = &self.front {
+      let ple = {
+        let _active = active_row(self.card)?;
+        front.ple.snapshot()?
+      };
+      boundary.front(front.encoder.previous_tokens()?, &ple)?;
+    }
+    for (index, layer) in (self.first..).zip(self.layers.iter()) {
+      boundary.layer(index, layer)?;
+    }
+    Ok(())
+  }
+
   pub fn commit_position(&mut self, position: usize) -> Result<()> {
     let _active = active_row(self.card)?;
     let row = self.snapshots.map(|root| Snapshot { root, position });
@@ -238,8 +254,10 @@ impl Stage<'_, '_, '_> {
             position,
             hidden,
             self.rotary.row(position),
-            commit,
-            checkpoint.is_some(),
+            KvUpdate {
+              commit,
+              capture: checkpoint.is_some(),
+            },
           )
           .map_err(linked_error)?;
         // Deferred KV is captured once by commit_position after handoff.

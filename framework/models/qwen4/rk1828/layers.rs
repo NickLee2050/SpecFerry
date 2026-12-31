@@ -1,6 +1,7 @@
 //! Graph ownership and binding for the Qwen4 attention and DeltaNet decoders.
 use super::package::{LayerSpec, CORES_PER_CARD, LAYERS};
 use super::{Options, Result};
+use specferry_inference::text::qwen_delta_layer;
 use specferry_rk1828::graph::Graph;
 use specferry_rk1828::qwen4_attention_graph::AttentionLayer;
 use specferry_rk1828::qwen4_delta_layer::DeltaLayer;
@@ -23,8 +24,8 @@ pub(super) enum LayerGraphs {
 }
 
 pub(super) enum Decoder<'graph> {
-  Delta(DeltaLayer<'graph>),
-  Attention(AttentionLayer<'graph>),
+  Delta(Box<DeltaLayer<'graph>>),
+  Attention(Box<AttentionLayer<'graph>>),
 }
 
 pub(super) struct PrefillGraphs {
@@ -61,7 +62,7 @@ pub(super) fn read_prefill_placement(
       Some(suffix.parse::<u32>()?)
     };
     if layer >= LAYERS
-      || layer % 4 == 3
+      || !qwen_delta_layer(layer)
       || placement[layer].is_some()
       || projection_core >= CORES_PER_CARD as u32
       || suffix_core.is_some_and(|core| core >= CORES_PER_CARD as u32)
@@ -167,17 +168,18 @@ impl LayerGraphs {
           }
           None => layer,
         };
-        Ok(Decoder::Delta(layer))
+        Ok(Decoder::Delta(Box::new(layer)))
       }
-      Self::Attention { pre, core, post } if options.compact_kv.is_some() => {
-        Ok(Decoder::Attention(
-          AttentionLayer::with_current_row(pre, core, post)?.with_device_rows(device_rows),
-        ))
+      Self::Attention { pre, core, post } => {
+        let layer = if options.compact_kv.is_some() {
+          AttentionLayer::with_current_row(pre, core, post, capacity)?
+        } else {
+          AttentionLayer::with_context(pre, core, post, options.kv, capacity)?
+        };
+        Ok(Decoder::Attention(Box::new(
+          layer.with_device_rows(device_rows),
+        )))
       }
-      Self::Attention { pre, core, post } => Ok(Decoder::Attention(
-        AttentionLayer::with_context(pre, core, post, options.kv, capacity)?
-          .with_device_rows(device_rows),
-      )),
     }
   }
 

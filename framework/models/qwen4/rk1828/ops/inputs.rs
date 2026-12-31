@@ -52,6 +52,14 @@ impl<'weights> InputEncoder<'weights> {
     self.failed = false;
   }
 
+  /// Most recent committed token first. EOS resets all history slots.
+  pub fn previous_tokens(&self) -> Result<&[u32], String> {
+    if self.failed {
+      return Err("Cannot inspect a failed n-gram update".into());
+    }
+    Ok(self.history.previous_tokens())
+  }
+
   pub fn write(&mut self, token: u32, hidden: &mut [u8], ple: &mut [u8]) -> Result<(), String> {
     let _timer = Activity::Encoder.start();
     if self.failed {

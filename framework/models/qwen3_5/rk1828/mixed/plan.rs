@@ -1,6 +1,7 @@
 use super::{Result, TransferOrder, VOCABULARY};
 use crate::fp16::from_float;
 use crate::runtime::generation::{GenerationPolicy, Mode as GenerationMode, PredictionBudget};
+use specferry_inference::text::qwen_delta_layer;
 
 pub(super) const CAP: usize = 128;
 pub(super) const GROUPS: usize = 6;
@@ -60,7 +61,7 @@ pub(super) const MODES: [Mode; 6] = [
 
 pub(super) fn layer_rows(index: usize) -> Result<usize> {
   match index {
-    i if i >= GROUPS * 4 || i % 4 == 3 => Err("Expected a Qwen3.5 DeltaNet layer".into()),
+    i if i >= GROUPS * 4 || !qwen_delta_layer(i) => Err("Expected a Qwen3.5 DeltaNet layer".into()),
     8 => Ok(16),
     i if i % 4 == 0 => Ok(64),
     _ => Ok(CAP),

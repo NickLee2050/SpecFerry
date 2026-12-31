@@ -3,7 +3,7 @@ use super::{Family, Layer};
 use crate::deploy::weights::header;
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use specferry_inference::text::{E4B_PLE_WIDTH, GEMMA4_12B, GEMMA4_E4B, QWEN35_9B};
+use specferry_inference::text::{Qwen35, E4B_PLE_WIDTH, GEMMA4_12B, GEMMA4_E4B};
 use specferry_inference::{artifacts::read_json, Result};
 use std::{
   collections::BTreeMap,
@@ -23,7 +23,7 @@ pub(super) struct Architecture {
   pub eps: f32,
 }
 
-fn positive(config: &Value, key: &str) -> Result<usize> {
+pub(super) fn positive(config: &Value, key: &str) -> Result<usize> {
   config[key]
     .as_u64()
     .filter(|v| (1..=1_048_576).contains(v))
@@ -60,11 +60,16 @@ impl Architecture {
       "attention_k_eq_v":false,"hidden_activation":"gelu_pytorch_tanh",
       "sliding_window":if unified {1024}else{512},"tie_word_embeddings":true,
       "rms_norm_eps":1e-6,"eos_token_id":1})
-    } else {
+    } else if model == "qwen3_5_text" {
+      let qwen = Qwen35::from_hidden(positive(&config, "hidden_size")?)?;
       json!({"hidden_act":"silu","tie_word_embeddings":false,"rms_norm_eps":1e-6,
-        "max_position_embeddings":32768,"vocab_size":QWEN35_9B.vocabulary,"num_attention_heads":16,
-        "intermediate_size":12288,"linear_num_key_heads":16,"linear_num_value_heads":32,
-        "linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4})
+        "max_position_embeddings":32768,"vocab_size":qwen.family.dimensions().vocabulary,
+        "num_attention_heads":qwen.queries,"num_key_value_heads":qwen.kv_heads,
+        "intermediate_size":qwen.intermediate,"linear_num_key_heads":Qwen35::KEY_HEADS,
+        "linear_num_value_heads":qwen.value_heads,"linear_key_head_dim":Qwen35::HEAD_WIDTH,
+        "linear_value_head_dim":Qwen35::HEAD_WIDTH,"linear_conv_kernel_dim":Qwen35::TAPS})
+    } else {
+      return Err("Unsupported RK1828 dense text checkpoint".into());
     };
     for (name, value) in defaults.as_object().unwrap() {
       if config.get(name).is_none() {
@@ -213,8 +218,8 @@ impl Architecture {
     put("mlp.down_proj.weight", &[h, mlp]);
     if spec.heads == 0 {
       let heads = positive(&self.config, "linear_num_value_heads")?;
-      let value = 128 * heads;
-      let channels = 4096 + value;
+      let value = Qwen35::HEAD_WIDTH * heads;
+      let channels = 2 * Qwen35::KEY_HEADS * Qwen35::HEAD_WIDTH + value;
       put("linear_attn.in_proj_qkv.weight", &[channels, h]);
       put("linear_attn.in_proj_z.weight", &[value, h]);
       for x in [
@@ -226,8 +231,8 @@ impl Architecture {
       put("linear_attn.out_proj.weight", &[h, value]);
       put("linear_attn.dt_bias", &[heads]);
       put("linear_attn.A_log", &[heads]);
-      put("linear_attn.conv1d.weight", &[channels, 1, 4]);
-      put("linear_attn.norm.weight", &[128]);
+      put("linear_attn.conv1d.weight", &[channels, 1, Qwen35::TAPS]);
+      put("linear_attn.norm.weight", &[Qwen35::HEAD_WIDTH]);
       return Ok(out);
     }
     let q = spec.width * self.queries;

@@ -1,148 +1,161 @@
-<a id="inference-on-rk1828"></a>
+# RK1828 推理指南
 
-# RK1828 推理
-
-先读[上板限制](#before-any-future-board-work)。单次运行结束不能解除设备停机。
-[Qwen3.5 待办](../../../TODO.md#rk1828-qwen35-08b-decode-gap)与
-[Qwen4 待办](../../../TODO.md#rk1828-four-card-qwen4)分别记录优先级。
-[长度研究](../performance/context-scaling.md)说明如何匹配提示和处理序列结束标记（EOS）。
-每次修改先选[测试层级](../performance/benchmark-turnaround.md#choose-a-test-tier)，
-按[模型覆盖情况](../models/model-portfolio.md#coverage)选对照，发布时按
-[负载矩阵](../models/whole-model-coverage.md#workload-matrix)核对。
-
-| 负载 | 可复用的证据 | 待查问题 |
-| --- | --- | --- |
-| [单卡 Qwen3.5-0.8B](../performance/qwen35-performance.md) | 先用 [C512 打包图与 Session 对照](../performance/context-scaling.md#measurements)。更快的 C128 混合宽度预填充（Prefill）仅供诊断。 | 第 21 层状态能否复现，打包解码图的主要开销在哪里？ |
-| [四卡 Qwen4-9B-A3B](qwen4.md) | W8 对照保留 [C512 合并 M1 图](../experiments/qwen4-phase-handoff.md#four-card-generation-with-one-resident-bank)。首次精度比较用[条件匹配的 C128 包](../experiments/qwen4-decode-results.md#w4a16-qualification-and-fixed-histories)。 | [对比 W4、W8 调度](../../../TODO.md#rk1828-four-card-qwen4)，测量移除一张常驻图对相邻工作进程的影响。 |
-| 历史基线 | [Qwen3.5 包、精度和 Session](../performance/qwen.md)、[Qwen4 容量](../experiments/qwen4-capacity.md)、[OPT](../../archive/rk1828-opt-comparison.md) | 只复用模型、形状、历史和计时范围均匹配的对照。OPT 已归档。 |
-
-<a id="offline-compilation-on-fpga03"></a>
+部署前先查[停机限制](#再次上板前)，再按[当前问题](../../../TODO.md#rk1828当前计划)
+选择[可用部署](../models/model-portfolio.md#各模型的优化进展)和
+[测试规模](../performance/benchmark-turnaround.md#选择测试层级)。
+测量见[同条件请求](../performance/context-scaling.md#跨模型-prefill)。
+[12 月发布版](../models/whole-model-coverage.md#首批发布检查清单push-1)仅作历史基线。
 
 ## 在 fpga03 离线编译
 
-已验证检查点和完整部署包保存在 `~/models/SpecFerry/`。每个 RKNN3 进程在
-独立的 NVMe 临时目录构建。一层编译完成并关闭后，将产物、放置报告和元数据
-写入家目录文件系统的新暂存目录，最后重命名发布。持久副本写完前可用 NVMe
-副本做计时外传输。打开部署前验证完整包，向板卡传输期间不得计时。
+已核验的权重和完整部署包存于 `~/models/SpecFerry/`。RKNN3 各进程独用 NVMe 临时目录。
+每层文件关闭后，将编译产物、放置报告和元数据写入主目录所在文件系统的新暂存目录，
+再重命名就位。持久化期间可从 NVMe 并行传板，不计时。打开前验证完整部署包，传板期间禁止计时。
 
-2026-12-18 的 RKNN3 1.2.0 转换仅在构建进程中使用已有的 GCC Toolset 13，
-因 SDK 拒绝 RHEL 8 默认的 GCC 8.5。执行跟踪显示，生成的 makefile 已并行启动
-16 个任务，使用随附的 Clang 23.1 为 `riscv32-rknrv-unknown-elf` 生成代码。
-主机编译器版本检查和设备代码生成相互独立。更换主机编译器不会改变 NPU 后端。
+2026-12-18 使用 RKNN3 1.2.0 转换时，仅在构建进程启用已有 GCC Toolset 13，
+因 SDK 拒绝 RHEL 8 默认 GCC 8.5。跟踪显示生成的 makefile 已并发运行 16 个任务，
+用自带 Clang 23.1 生成 `riscv32-rknrv-unknown-elf` 代码。更换主机编译器只影响版本检查，
+不切换 NPU 后端。
 
-随附的 Clang 和 LLVM 库要求 GLIBC_2.29，系统版本为 2.28。隔离环境包含
-SDK 工具链的私有副本、从 fpga02 取得的配套加载器和库（glibc 2.31），
-并为副本中的可执行文件和 LLVM 库设置独立解释器和库搜索路径。
-保留系统加载器和厂商原件。用 fpga03 工作目录 `width-reuse-mzFvK5x2`
-里的 `control/env`，在子 Shell 中配合全新临时目录使用。私有工具链的家目录
-与检查点绝对路径分开。
+自带 Clang 和 LLVM 库要求 GLIBC_2.29，系统为 2.28。隔离构建用 SDK 工具链私有副本和
+fpga02 的配套用户态加载器及库（glibc 2.31），仅为副本程序及 LLVM 库设置解释器和库搜索路径。
+保留系统加载器和厂商原件。按工作进程配置定位已验证工具链，历史构建用
+`width-reuse-mzFvK5x2` 的 `control/env`，临时路径可能失效。私有主目录与权重绝对路径分开。
 
-每个大模型先用 4 个独立转换进程。Gemma4-12B W8 用 8 个进程转换时第 10 层
-收到 SIGSEGV，改用 4 个进程续编时第 45 层也收到该信号。两次均发生在 SDK
-优化内存期间，尚未生成目标代码。两层单独编译都成功，ECC 计数一直为零，
-现有证据无法确定是否与并行或硬件有关。保留失败记录，验证已完成的层，在新目录
-只重试缺失层。先后复用 17 层和 47 层的结果后取得完整 W8 包。E4B 两种精度的
-M128 图组各用 4 个进程，均完成全部 42 个解码层和逐层嵌入图。
+RKNN3 在**工作进程最终环境**的 `$HOME/.local` 下找 RISC-V 工具。
+12 月 22 日四个 Session 转换因各自独立主目录解包了原版工具链，
+Clang 和 LLVM 库均要求 `GLIBC_2.29`，代码生成退出码为 2。原私有目录中修补版仍可用。
+只查登录环境、GCC 或 Python 导入会漏检。
 
-<a id="measurement-contract"></a>
+加载已验证环境后保存其私有主目录。工作进程如需更换 HOME，须先设定。
+每次启动 Python 前（含重试）在工作子 shell 中执行下列检查。主机无仓库时随工作脚本带上检查工具。
 
-## 测量约定
+```bash
+verified_home=$HOME
+export HOME="$worker_dir/home" TMPDIR="$worker_dir/tmp"
+mkdir -p "$HOME" "$TMPDIR"
+bash "$repo/tools/deploy/export/rk1828/check_toolchain.sh" "$toolkit" "$verified_home" || exit 1
+```
 
-一次测一个模型的一个自回归请求。首个 token 等待时间（TTFT）包含首次预测。
-实际生成 N 个 token 时，记录生成历时、总吞吐 N / 历时和首个 token 后的解码
-（Decode）吞吐 (N − 1) / (历时 − TTFT)，单位 tok/s。N ≤ 1 时无 Decode 吞吐。
-准备和重置分列，请求计时涵盖所有必要状态变化、等待与输入输出。首次预测后切换
-阶段时，分别报告一次性开销和稳态 Decode。提示处理单列。回放速度不能当作生成速度。
+`toolkit` 包含 `rknn/3rdparty`。脚本匹配精确归档版本，仅在私有空位链接已验证目录，
+遇冲突拒绝安装，并用进程实际路径编译和链接 RISC-V 目标文件。
+运行中只可在 SDK 解包前接入此链接。失败时保留现场，在新运行中复用已关闭的 ONNX 文件。
+代码生成失败查 `tmp/model_build/compiler_config.json` 记录的路径。
 
-新增跟踪前后均做无跟踪热对照，重复采集。有希望的修改须交换测试顺序。记录输入、
-实际长度、量化、编译器和运行时版本、放置、内存峰值、原始样本、中位数和范围。
-相同历史下比较状态。执行约定不变时逐位一致，改变算术时记录相对 L2、最大误差、
-首个分歧 token 和回答文本。未达到模型验收条件前只作诊断。小于对照波动的改善不计收益。
+按可用内存、临时空间和单进程峰值决定并发数。Gemma4-12B W8 用 8 个进程在第 10 层、
+4 个进程续编在第 45 层发生 SIGSEGV。两次都在 SDK 内存优化阶段、目标代码生成前。
+出错层单独编译均成功，ECC 计数为零，不能据此判定并发或硬件是原因。
+保留失败记录，核验完成层后在新目录补编缺层，先后复用 17、47 层得到完整 W8 包。
+E4B 两套 M128 图各用 4 个进程完成，每种精度含 42 个解码层和逐层嵌入图。
 
-<a id="qwen35-comparisons"></a>
+## 测量规则
+
+**分开测量后端。** SpecFerry 改动须与同负载的纯 SpecFerry 基线比较。
+独立测量的纯 RKNN3 LLM Session 可作外部对照。缺少纯后端结果时保留问题。
+仅共用测试驱动或普通 RKNN3 图接口不算混合。
+
+同一路径由 SpecFerry 和 Session 分段编译或执行时，整次标为**混合执行，仅供诊断**。
+即使仅计 Session 后段，前段来自 SpecFerry 也适用。保留原始计时、回调、张量和失败记录定位问题。
+即使释放成功，也禁用混合数据计算加速比、估计性能、排名或计入任一后端覆盖。
+不得扣除一方耗时或拼接不同运行的阶段。改动须在纯 SpecFerry 中独立验证后才能报告收益。
+
+每次测一个模型的单个自回归请求。首 token 延迟（TTFT）含首次预测。
+实际输出 N 个 token 时，报告生成墙钟时间、N / 墙钟时间和首 token 后的
+Decode 速度 (N − 1) / (墙钟时间 − TTFT)，速率单位 tok/s。N ≤ 1 时 Decode 无定义。
+准备和重置单列，不计入生成。计入所有状态转换、等待及必要 IO。
+有切换时单报第二个 token 等待。提示处理另测，回放速率不可当生成速度。
+
+遵守[采样和复用规则](../performance/benchmark-turnaround.md#选择测试层级)。
+新增剖析时同负载按关、开、关测量。记录准确输入、实际长度、精度、版本、放置、内存峰值及原始样本。
+按相同历史比较状态。执行约定不变时要求逐位一致，算术改变时记录相对 L2、峰值误差、
+首个分歧 token 和回答文本。达到模型验收标准前仅作诊断，差异在实测波动内时结论未定。
 
 ## Qwen3.5 对比
 
-<a id="resolve-repeatability-before-widening-prefill"></a>
+### 扩大 Prefill 宽度前先确认可重复性
 
-### 扩大 Prefill 前先验证可重复性
+Qwen3.5-0.8B 原 L21 图继续停用。
+[M64 替代图](../models/whole-model-coverage.md#qwen35-08b-多宽度可重复性)
+通过局部复测，完整模型的卷积和 KV 仍有差异。扩大宽度前先在 L8–12 对照相同运行状态，
+含首次追加。9B 先隔离[块内偏移 36 的投影误差](../models/whole-model-coverage.md#qwen35-9b-投影精度)。
+C128 与 C512 分设对照。仅在最后有效位置输出一个 token 无 Decode 区间。
+新长度对比须预留最大输出空间。
 
-[等条件长度对照](../performance/context-scaling.md#workload)使用固定 C512 注意力
-和独立提示。96 输入、16 输出另与 C128 比较。512/1 满容量边界无法测 Decode。
-测 512/16 时 SpecFerry 调度器至少消费 527 个位置，每个输出预留一个槽的运行时
-需要 528 个槽。
+### 分开考察 Prefill 的三个变量
 
-1. 隔离[第 21 层差异](../performance/qwen35-performance.md#repeatability)。
-   保存确切输入、有效卷积历史及填充。先复现原图，再增加输出。检查重置、保留历史、
-   第一次续接和最终状态。
-2. 通过后比较打包 M1、串行 M16、第 8 层回退的并行 M16、均衡 M64、候选 M128 和
-   Session。M 表示一次处理的行数。固定精度、有效输入 ID、输出上限与容量，记录
-   核分配、重置成本、TTFT、总吞吐、Decode、传输、内存峰值和填充行数。
-3. 验证不足一块和多块输入保留状态的情况。96 行提示放入 128 行块，25% 的行闲置。
-   长输入可摊薄填充成本，也会增加注意力和状态开销。
-
-<a id="separate-the-three-prefill-decisions"></a>
-
-### 分别考察 Prefill 的三个变量
-
-| 变量 | 首轮比较 | 固定条件 |
+| 变量 | 首轮取值 | 固定条件 |
 | --- | --- | --- |
-| token 块长 B | 16、32、64、128 | 求解器、核数、有效总行数、初态与传递状态 |
-| 求逆基础块长 b | B=64 时比较 1、4、8、16 | 精度与代数等价，先直接求解小对角块，再合并 |
-| 核数和头分配 | 选定宽度下比较 1、2、4、8 核 | 图边界、输入、精度和输出约定 |
+| token 分块长度 B | 16、32、64、128 | 求解器、核数、总有效行、初始和传递状态 |
+| 求逆基础块 b | B=64 下取 1、4、8、16 | 精度、代数关系一致，先直接求解小对角块再合并 |
+| 核数和注意力头放置 | 选定宽度下用 1、2、4、8 核 | 图边界、输入、精度和输出约定 |
 
-先逐项筛选，再交叉比较胜出的设置。当前求解器从标量块开始逐次加倍。增大基础块
-需实现小块求解，跳过求逆层级会改变数学含义。比较掩码全矩阵乘法和紧凑块乘法，
-计入实际编译形状、额外切片、工作区和调用次数。ONNX 掩码中的零值不能证明跳过了计算。
-先以串行 FP64 检查各块末端，再验证完整轨迹。
+先单变量筛选，再交叉验证优选组合。当前求解器从标量块逐次翻倍。
+增大基础块要实际求解小块，跳过求逆层级会改变数学结果。
+比较带掩码的全矩阵乘与紧凑分块乘，统计编译后真实形状、额外切片、工作区和调用数。
+ONNX 掩码含零不能证明省去计算。先对照串行 FP64 验证块末状态，再验完整轨迹。
 
-分别测现有混合图的注意力、嵌入、投影、前馈网络（FFN）、递归和切换开销。
-96 个 token 下，TTFT 加速 10 倍的目标约为 115 ms，仅 6 层注意力就耗时 133 ms。
-其他开销不变时，单独加速递归达不到目标。多核 Prefill 需独立复测，不能从单行结果外推。
+历史 0.8B 纯 SpecFerry 多宽度部署输入 96 个 token。TTFT 加速 10× 需约 115 ms，
+仅 6 个注意力层已耗 133 ms。其他开销不变时，仅加速递推无法达标。多核 Prefill 须独立于单行结果复测。
 
-<a id="explain-the-decode-gap"></a>
+### 分析 Decode 差距
 
-### 排查 Decode 差距
+- **状态处理。** 扩展[三层消融](../performance/qwen35-performance.md#递归状态消融)，
+  比较只读、透传、布局转换和图内消费更新。查编译节点是否消去计算。
+  FP16 存储配 FP32 运算仅供诊断，需验证长序列反馈。
+- **稠密运算。** 固定权重字节数、运算量和放置，对比一次大矩阵向量乘和数次小矩阵向量乘，
+  再加入归一化与状态操作。测每次调用及每字节开销。文件字节数除以时间不代表实测 DRAM 带宽。
+- **按头并行。** 各 DeltaNet 头的投影、历史、状态留在所分配核，直到输出投影。
+  统计初始分发、最终归约和整层耗时，与合并的单核图比较。保持累加顺序或报告数值漂移。
+  完整请求有收益后再用于 Qwen4。
 
-- **状态处理**。扩展[三层消融实验](../performance/qwen35-performance.md#recurrent-state-ablation)，
-  比较只读、透传、布局变化和图内消费的状态更新。检查编译节点有无消除工作。
-  FP16 存储配 FP32 运算只作诊断，须验证长期反馈。
-- **稠密计算**。固定权重字节数、运算量和放置。比较一个大矩阵向量乘法、
-  多个小乘法，再逐步加入归一化和状态操作。测每次调用和每字节开销。
-  文件大小除以时间不能代表实测 DRAM 带宽。
-- **按头并行**。每个 DeltaNet 头的投影、历史和状态留在所属核，直到输出投影。
-  统计初始分发、最终归约和整层耗时，与单核合并图比较。保持累加次序，
-  或报告数值漂移。完整请求有收益后再移植到 Qwen4。
-
-仅供规划，混合请求约 2.435 s，历史 Session 约 0.197 s，差约 2.238 s，
-其中 TTFT 相差约 1.082 s，其余出现在首次预测之后。长回答可摊薄一次性交接成本，
-每步 Decode 仍重复执行。尚无长上下文加速证据。
-
-<a id="four-card-controls"></a>
+历史 0.8B 多宽度 SpecFerry 用时约 2.435 s，独立 Session 约 0.197 s。
+2.238 s 差距中 TTFT 占约 1.082 s。后续 C2048 结果须比较
+[实际回答长度](../performance/context-scaling.md#跨模型-prefill)，
+一次切换就可能主导仅 3 个 token 的回答耗时。
 
 ## 四卡对照
 
-[性能记录](../performance/qwen4-history.md)汇总可比的生成结果和有价值的层测试。
-[构建与打包指南](qwen4.md)说明执行程序，[证据索引](../experiments/qwen4-phase-scaling.md)
-说明 C512，最初的[配对比较](../experiments/qwen4-decode-investigation-results.md#reproduction)
-使用 C128。[流水线](../experiments/qwen4-pipeline-results.md)、
+可比生成结果和关键分层测试见[性能历史](../performance/qwen4-history.md)。
+运行器见[构建和打包](qwen4.md)，C512 见[证据索引](../experiments/qwen4-phase-scaling.md)。
+[最初配对对比](../experiments/qwen4-decode-investigation-results.md#复现)用 C128。
+[流水线](../experiments/qwen4-pipeline-results.md)、
 [精度和放置](../experiments/qwen4-decode-results.md)、
-[重叠研究](../experiments/qwen4-decode-followup-results.md)与
-[关键路径](../performance/qwen4-decode-gap.md)各有不同目标。
-[双卡筛选](../performance/qwen4-decode-gap.md#two-card-screen)限定下一个混合方案的范围。
-流水线放置用于容纳更大模型。独立请求、已知未来位置和推测解码是不同负载。
+[重叠执行](../experiments/qwen4-decode-followup-results.md)与
+[关键路径](../performance/qwen4-decode-gap.md)各有研究范围。
+[双卡筛选](../performance/qwen4-decode-gap.md#双卡初筛)限定下一次混合实验。
+流水放置解决容量问题。独立请求、预知未来位置和推测解码须分别测量。
 
-<a id="before-any-future-board-work"></a>
+## 再次上板前
 
-## 后续上板前
+四卡热运行的监护程序调用固定版本的内部接口 `specferry __rk1828-guard`，历史队列继续使用已固定的副本。各项检查均须通过，任何一项单独通过都不解除停机。
 
-先读 [AGENTS.md](../../../AGENTS.md)、[存储规则](storage.md)、本机事故台账和相关标记。
-保持出厂 CMA 与主 RK3588 设备路径，禁止重启归档队列。使用新的受监护方案，明确唯一板卡
-使用者，预先确定预算，验证部署及各核余量，监控内核并检查延迟释放。核对启动记录、
-代理身份和映射、占用者、温度、DDR、内核时间线、PCIe 与存储。重启或更换代理后遵循
-[冷启代理和热测规则](../../../AGENTS.md#rk3588-and-rk1828)。
-新故障、进程卡住或释放失败时立即停机。应用退出不能证明设备已恢复。
+| 子命令 | 作用 |
+|---|---|
+| `owners PID0 PID1 PID2 PID3 /dev/dri/card1 /dev/dri/renderD129 /dev/pcie-rkep-*` | 仅此项需完整的进程可见权限。独立限时 8 秒，超时后 1 秒强杀，只允许四个已核实的代理。核对可执行文件、完整参数、来源和启动时间后，仅对温控服务或 `watch` 发起的 `rknn-smi info` 短暂等待，最多采样五次。成功输出 `owners` 和升序 PID，监护程序另验代理身份和映射。 |
+| `cards SAMPLE`、`maps FILE BDF` | 离线检查四卡健康、热态 DDR 和 PCIe 计数，或核对单代理的 DMA 映射。 |
+| `inspect SAMPLE LOG BOOT PID0 PID1 PID2 PID3` | 用初始记录复核一次热态观察。默认文本模式退出码 3 仅表示记录中仍有已确认的状态查询，不能据此认定释放。未知占用或其他错误立即停机。 |
+| `verify LOG` | 离线读取 `release-plan.json`、`release-timing.json` 和 `observation-N`，复核 fast 或 shadow 的连续观察。须连续两次稳定，仅首次可有已确认的状态查询。间隔至少 250 毫秒和 1 秒，单次不超过 5 秒，总计不超过 16 秒。仍须完成各自的延迟复查。 |
 
-保留全部停机限制，包括直接融合、合并单核头图、失败的宽 Prefill 和重复两层的
-Qwen4 Session。[W8 联合检查](../performance/context-scaling.md#qualification)
-仅覆盖当次启动、图集合和放置。单卡分别通过不能证明联合生成合格。默认设置保持不变。
+多组图常驻时同时核对测试进程的 `Max open files`。例如 Qwen3.5-9B W4 C2048
+的 M1/M64/M128 三组图在 systemd 用户服务的软上限 1024 下加载到 L26 报
+`Too many open files`。同一二进制仅对本次服务指定
+`--property=LimitNOFILE=4096:1048576`，实测可同时打开 1044 个描述符。先查本机硬上限，
+勿照搬该数值或更改全局配置。登录 Shell 的 `ulimit -n` 不能代表后台服务的限制。
+
+先读 [AGENTS.md](../../../AGENTS.md)、[存储规则](storage.md)、本地故障台账和全部相关标记。
+保留出厂 CMA 和 RK3588 主设备路径。禁重启归档队列。新建受监督计划，板卡只由一方控制，
+预定预算，核验部署和每核余量，监视内核并延迟复查释放。核对启动记录、代理身份和映射、
+占用者、温度、DDR、内核时间线、PCIe 和存储。重启或换代理后遵守
+[冷启动及热运行规则](../../../AGENTS.md#rk3588-与-rk1828)。
+新故障、进程卡死或释放失败立即停机。应用退出不能证明恢复。
+
+保留所有停机限制，含直接融合、合并单核头图、失败的宽 Prefill 和重复运行的两层 Qwen4 Session。
+[12 月 23 日 MoE Session 故障](../models/whole-model-coverage.md#分组-moe-session-停用)
+还波及此前通过的 W8 对照。该次启动下停止上板，重启后重新验证冷启动、热运行和多卡联合执行。
+[W8 联合检查](../performance/context-pilots.md#运行资格验证)仅适用于相同启动、图集和放置。
+逐卡通过不足以批准联合生成。保持默认值。
+
+[混合 Session 故障](../models/whole-model-coverage.md#qwen4-混合-session-卸载故障与停用限制)
+后两卡 DDR 低于基线。四卡最初均显示健康，停止十多分钟后设备 0 报零芯片。
+内存未归还、清理不全或健康查询失败均立即停止。后续读数只记录变化，
+即使恢复正常也须保留原限制，不得据此重试。

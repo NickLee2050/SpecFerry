@@ -1,4 +1,4 @@
-"""Only evaluate the independent Transformers FP32 layers and emit raw reference tensors."""
+"""Load Transformers decoder layers on demand and emit independent FP32 reference tensors."""
 
 from pathlib import Path
 
@@ -33,35 +33,52 @@ def library(config):
     raise ValueError("Unsupported Transformers text model")
 
 
-@torch.inference_mode()
-def execute(args):
-    root = Path(args.checkpoint)
-    cfg = AutoConfig.from_pretrained(
-        root, local_files_only=True, trust_remote_code=False
-    ).get_text_config()
-    cfg._attn_implementation = "eager"
-    if getattr(cfg, "enable_moe_block", False):
-        cfg._experts_implementation = "eager"
-    decoder, rotary = library(cfg)
-    rope = rotary(cfg)
-    gemma = cfg.model_type != "qwen3_5_text"
-    files, shapes = {}, {}
-    if not args.fixtures:
+class Checkpoint:
+    """Load one layer or selected embedding rows without materializing the whole model."""
+
+    def __init__(self, root, fixtures=None):
+        self.config = AutoConfig.from_pretrained(
+            root, local_files_only=True, trust_remote_code=False
+        ).get_text_config()
+        self.config._attn_implementation = "eager"
+        if getattr(self.config, "enable_moe_block", False):
+            self.config._experts_implementation = "eager"
+        self.decoder, rotary = library(self.config)
+        self.rope = rotary(self.config)
+        self.fixtures = fixtures
+        self.paths = {}
+        if fixtures:
+            return
         for path in sorted(root.glob("*.safetensors")):
             with safe_open(path, framework="pt") as shard:
                 for name in shard.keys():
-                    if name in files:
+                    if name in self.paths:
                         raise ValueError(f"Duplicate tensor {name}")
-                    files[name] = path
+                    self.paths[name] = path
 
-    def tensor(name, index=0, rows=False):
-        key = name if args.fixtures else "model.language_model." + name
-        path = Path(f"{args.fixtures}-{index}.safetensors") if args.fixtures else files[key]
+    def tensor(self, name, index=0, *, rows=None):
+        key = name if self.fixtures else "model.language_model." + name
+        path = Path(f"{self.fixtures}-{index}.safetensors") if self.fixtures else self.paths[key]
         with safe_open(path, framework="pt") as shard:
-            if rows:
+            if rows is not None:
                 table = shard.get_slice(key)
-                return torch.stack([table[i] for i in args.ids]).float().unsqueeze(0)
+                return torch.stack([table[i] for i in rows]).float().unsqueeze(0)
             return shard.get_tensor(key).float()
+
+    def layer(self, index):
+        with torch.device("meta"):
+            layer = self.decoder(self.config, index)
+        weights = {k: self.tensor(f"layers.{index}.{k}", index) for k in layer.state_dict()}
+        layer.load_state_dict(weights, strict=True, assign=True)
+        return layer.eval()
+
+
+@torch.inference_mode()
+def execute(args):
+    source = Checkpoint(Path(args.checkpoint), args.fixtures)
+    cfg, rope = source.config, source.rope
+    gemma = cfg.model_type != "qwen3_5_text"
+    shapes = {}
 
     def save(name, data):
         if data.dtype != torch.float32 or data.device.type != "cpu":
@@ -70,7 +87,7 @@ def execute(args):
         with (Path(args.output) / f"{name}.f32").open("xb") as target:
             data.contiguous().numpy().tofile(target)
 
-    hidden = tensor("embed_tokens.weight", rows=True)
+    hidden = source.tensor("embed_tokens.weight", rows=args.ids)
     if gemma:
         hidden *= cfg.hidden_size**0.5
     ple = None
@@ -80,8 +97,9 @@ def execute(args):
         with torch.device("meta"):
             model = Gemma4TextModel(cfg)
         for name in ("per_layer_model_projection", "per_layer_projection_norm"):
-            getattr(model, name).load_state_dict({"weight": tensor(name + ".weight")}, assign=True)
-        table = tensor("embed_tokens_per_layer.weight", rows=True)
+            weight = source.tensor(name + ".weight")
+            getattr(model, name).load_state_dict({"weight": weight}, assign=True)
+        table = source.tensor("embed_tokens_per_layer.weight", rows=args.ids)
         table = table.view(1, len(args.ids), cfg.num_hidden_layers, -1)
         ple = model.project_per_layer_inputs(hidden, table * cfg.hidden_size_per_layer_input**0.5)
         save("ple", ple)
@@ -90,18 +108,12 @@ def execute(args):
     pos = torch.arange(len(args.ids))[None]
     mask = torch.zeros(1, 1, pos.numel(), pos.numel()).masked_fill(pos > pos.T, -10000)
     for i in args.layers:
-        with torch.device("meta"):
-            layer = decoder(cfg, i)
-        layer.load_state_dict(
-            {key: tensor(f"layers.{i}.{key}", i) for key in layer.state_dict()},
-            strict=True,
-            assign=True,
-        )
+        layer = source.layer(i)
         extra = dict(shared_kv_states=shared) if gemma else {}
         if ple is not None:
             extra["per_layer_input"] = ple[:, :, i]
         delta = hasattr(layer, "linear_attn")
-        hidden = layer.eval()(
+        hidden = layer(
             hidden,
             position_embeddings=rope(hidden, pos, cfg.layer_types[i])
             if gemma

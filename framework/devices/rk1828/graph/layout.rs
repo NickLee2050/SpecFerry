@@ -28,7 +28,8 @@ pub(super) fn same_layout(a: &rknn3_tensor_attr, b: &rknn3_tensor_attr) -> bool 
   same_shape(a, b) && strides(a).is_some() && strides(a) == strides(b)
 }
 
-// A multicore consumer can borrow memory from one of its own cores.
+// A two-core producer may also publish a complete tensor on its first core.
+// The binding checks both physical allocations separately at submission.
 pub(super) fn can_borrow(
   producer: u32,
   consumer: u32,
@@ -40,8 +41,15 @@ pub(super) fn can_borrow(
     RKNN3_TENSOR_FLOAT32 => 4,
     _ => return false,
   };
-  producer.is_power_of_two()
-    && producer & consumer != 0
+  let single = producer.is_power_of_two() && producer & consumer != 0;
+  let gathered = consumer.is_power_of_two()
+    && consumer < 128
+    && producer == 3 * consumer
+    && attr.core_id == consumer.trailing_zeros() as i32
+    && attr.layout == RKNN3_TENSOR_UNDEFINED
+    && compact(attr, RKNN3_TENSOR_FLOAT16)
+    && attr.aligned_size == u64::from(attr.n_elems) * width;
+  (single || gathered)
     && u64::from(attr.n_elems) * width <= attr.aligned_size
     && attr.aligned_size <= bytes
 }
@@ -70,7 +78,7 @@ pub(super) fn compact(a: &rknn3_tensor_attr, dtype: rknn3_tensor_type) -> bool {
   let capacity = a.aligned_size / bytes;
   let mut count = 1u64;
   for (&dim, &stride) in dims.iter().zip(strides).rev() {
-    if dim == 0 || count != stride || count > capacity / u64::from(dim) {
+    if dim == 0 || (dim > 1 && count != stride) || count > capacity / u64::from(dim) {
       return false;
     }
     count *= u64::from(dim);
@@ -158,6 +166,16 @@ mod tests {
     assert!(!can_borrow(1, 1, &a, 16));
     a.dtype = RKNN3_TENSOR_FLOAT16;
     assert!(can_borrow(1, 1, &a, 8));
+    assert!(can_borrow(3, 1, &a, 8));
+    assert!(!can_borrow(3, 2, &a, 8));
+    assert!(!can_borrow(6, 2, &a, 8));
+    a.core_id = 1;
+    assert!(can_borrow(6, 2, &a, 8));
+    assert!(!can_borrow(6, 2, &a, 7));
+    assert!(!can_borrow(7, 2, &a, 8));
+    assert!(!can_borrow(6, 6, &a, 8));
+    a.stride[1] = 2;
+    assert!(!can_borrow(6, 2, &a, 8));
   }
   #[test]
   fn ranges_exclude_padding_and_malformed_descriptors() {
@@ -175,6 +193,18 @@ mod tests {
     b.n_dims = u32::MAX;
     assert_eq!(row_bytes(&b), 0);
     assert!(!same_shape(&b, &b));
+  }
+  #[test]
+  fn padded_single_row_exposes_only_live_scores() {
+    let mut a = tensor(&[1, 64], RKNN3_TENSOR_UNDEFINED);
+    a.dtype = RKNN3_TENSOR_FLOAT16;
+    a.aligned_size = 512;
+    a.stride[0] = 256;
+    assert_eq!(check_region(&a, Region::Tensor, 128), Ok(None));
+    assert!(check_region(&a, Region::Tensor, 512).is_err());
+    assert!(check_region(&a, Region::Range(128), 2).is_err());
+    a.stride[1] = 2;
+    assert!(check_region(&a, Region::Tensor, 128).is_err());
   }
   #[test]
   fn recurrent_state_requires_matching_channels() {

@@ -10,6 +10,17 @@ fn default_size<const SIZE: usize>() -> usize {
   SIZE
 }
 
+fn separate() -> String {
+  "separate".into()
+}
+fn baseline() -> String {
+  "baseline".into()
+}
+
+fn channel_softmax() -> bool {
+  true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Request {
@@ -47,6 +58,10 @@ pub(super) enum Request {
     precision: String,
     #[serde(default = "default_size::<512>")]
     capacity: usize,
+    #[serde(default = "separate")]
+    projection_grouping: String,
+    #[serde(default)]
+    repeat_current_kv: bool,
   },
   GemmaRows {
     checkpoint: PathBuf,
@@ -61,6 +76,31 @@ pub(super) enum Request {
     shape_pair: bool,
     #[serde(default)]
     packed_producers: bool,
+    #[serde(default)]
+    history_shapes: bool,
+    #[serde(default)]
+    joint_shapes: bool,
+    #[serde(default)]
+    match_attention: bool,
+  },
+  GemmaRouted {
+    checkpoint: PathBuf,
+    output: PathBuf,
+    layer: usize,
+    rows: usize,
+    hidden: Option<PathBuf>,
+    partner: Option<usize>,
+    #[serde(default)]
+    ffn_pair: bool,
+    #[serde(default = "channel_softmax")]
+    channel_softmax: bool,
+  },
+  GemmaSession {
+    checkpoint: PathBuf,
+    output: PathBuf,
+    index: usize,
+    #[serde(default = "baseline")]
+    router_layout: String,
   },
 }
 
@@ -112,11 +152,15 @@ impl Request {
         output,
         capacity,
         rows,
+        projection_grouping,
         precision,
         ..
       } => {
-        if !matches!(rows, 1 | 8 | 16 | 32 | 64 | 128) || *capacity == 128 {
-          return Err("Invalid probe rows or capacity".into());
+        if !matches!(rows, 1 | 8 | 16 | 32 | 64 | 128)
+          || *capacity == 128
+          || !matches!(projection_grouping.as_str(), "separate" | "gates" | "all")
+        {
+          return Err("Invalid probe rows, capacity or projection grouping".into());
         }
         (
           output,
@@ -134,6 +178,9 @@ impl Request {
         shape_pair,
         packed,
         packed_producers,
+        history_shapes,
+        joint_shapes,
+        match_attention,
         ..
       } => {
         if [*packed, *shape_pair, *packed_producers]
@@ -147,7 +194,13 @@ impl Request {
         }
         let high = matches!(capacity, Some(512 | 1024 | 2048));
         let file = if *shape_pair {
-          if *rows != 128 || !high || precision.is_none() {
+          if *match_attention
+            || *history_shapes
+            || *joint_shapes
+            || *rows != 128
+            || !high
+            || precision.is_none()
+          {
             return Err("Shape pairs require fixed M128, C512 or larger and precision".into());
           }
           "pair.json"
@@ -161,6 +214,37 @@ impl Request {
         };
         (output, file, *capacity, 1, precision.as_deref())
       }
+      GemmaRouted {
+        output,
+        layer,
+        rows,
+        hidden,
+        partner,
+        ffn_pair,
+        channel_softmax,
+        ..
+      } => {
+        if *layer >= specferry_inference::text::GEMMA4_14B_A4B.layers
+          || !matches!(rows, 16 | 128)
+          || (hidden.is_some() && (*ffn_pair || partner.is_some()))
+          || (partner.is_some() && *rows != 128)
+          || (*ffn_pair && (*rows != 128 || partner.is_some() || !*channel_softmax))
+        {
+          return Err("Expected M16/M128 routed layer, M128 attention pair or M1/M128 FFN".into());
+        }
+        (output, "routed.json", Some(512), 1, Some("w6a16"))
+      }
+      GemmaSession {
+        output,
+        index,
+        router_layout,
+        ..
+      } => {
+        if *index >= 4 || !matches!(router_layout.as_str(), "baseline" | "split-k") {
+          return Err("Invalid Gemma4 Session segment or router layout".into());
+        }
+        return Ok((output, "block.onnx"));
+      }
     };
     if !matches!(capacity, None | Some(128 | 512 | 1024 | 2048)) {
       return Err("Unsupported context capacity".into());
@@ -173,6 +257,33 @@ impl Request {
     let (output, manifest) = self.plan()?;
     if output.try_exists()? {
       return Err(format!("Expected a new export directory: {}", output.display()).into());
+    }
+    if let Self::GemmaSession {
+      checkpoint,
+      index,
+      router_layout,
+      ..
+    } = &self
+    {
+      let path = output.join(manifest);
+      let start = index * 8;
+      let end = (start + 8).min(30);
+      worker.call(
+        "gemma4.session_segments",
+        json!({"checkpoint":checkpoint,"start":start,"end":end,"output":output}),
+      )?;
+      if router_layout == "split-k" {
+        let tmp = output.join("split.onnx");
+        super::topology::run(
+          json!({"action":"split-routers","source":path,"output":tmp,"start":start,"end":end}),
+        )?;
+        worker.call("common.onnx_tools", json!({"action":"check","source":tmp}))?;
+        std::fs::rename(tmp, &path)?;
+      }
+      super::topology::run(
+        json!({"action":"validate-routers","source":path,"start":start,"end":end}),
+      )?;
+      return Ok(json!({"output":output,"manifest":manifest}));
     }
     let result = super::dense::export_layers(worker, &self)?;
     if !result.is_object() {
@@ -195,6 +306,7 @@ fn layer_export_options() -> Result<()> {
     Ok(manifest)
   };
   for (request, file) in [
+    (json!({"action":"gemma-session","index":3}), "block.onnx"),
     (json!({"action":"dense","layer":0}), "layer.json"),
     (json!({"action":"dense-io","part":"tables"}), "tables.json"),
     (
@@ -213,6 +325,7 @@ fn layer_export_options() -> Result<()> {
     json!({"action":"dense-io","part":"head4"}),
     json!({"action":"gemma-rows","layer":0,"rows":128,"shape_pair":true,
            "precision":"w4a16","capacity":512,"packed":true}),
+    json!({"action":"gemma-session","index":4}),
   ] {
     assert!(plan(invalid).is_err());
   }

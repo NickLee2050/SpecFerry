@@ -159,7 +159,7 @@ snapshot = true
 
 在 `.specferry/catalog.toml` 的 `[workloads.rewrite-demo]` 下设置
 `requests = ".cache/rk1828/dialogue-demo/requests.toml"`。下面依次检查候选上限和任务绑定。
-用 `specferry manage queues` 查队列，满足[上板条件](../rk1828/deployment/inference-roadmap.md#before-any-future-board-work)后，
+用 `specferry manage queues` 查队列，满足[上板条件](../rk1828/deployment/inference-roadmap.md#再次上板前)后，
 把第二条命令中的 `--dry-run` 换成 `--background` 提交，每次使用新的任务名。
 
 ```sh

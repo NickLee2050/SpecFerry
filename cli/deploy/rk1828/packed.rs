@@ -1,4 +1,4 @@
-//! The two supported Gemma profiles keep the same combined history and query extent.
+//! Convert validated static Gemma graphs to the exact profiles accepted by the runner.
 use onnx_protobuf::{ModelProto, ValueInfoProto};
 use serde_json::Value;
 use specferry_inference::Result;
@@ -42,7 +42,113 @@ pub(super) fn dynamic(model: &mut ModelProto, shapes: &Value) -> Result<()> {
   symbolic(cache, &past, 2, "past")?;
   // The result packs one fresh key and value per head after the hidden row.
   symbolic(result, &[1, 128, hidden + heads * width], 1, "rows")?;
-  // Only the row dimension can be 128 in a packed Unified attention reshape.
+  dynamic_rows(graph)
+}
+
+// Profiles are produced by Graph::plan. Check each port against the concrete export
+// before relaxing its dimensions. Never make head count or hidden width dynamic.
+pub(super) fn history(model: &mut ModelProto, profiles: &Value) -> Result<()> {
+  let profiles: Vec<Vec<Vec<i64>>> = serde_json::from_value(profiles.clone())?;
+  let largest = profiles.last().ok_or("Missing dynamic profiles")?;
+  let graph = model.graph.as_mut().ok_or("Missing Gemma graph")?;
+  if profiles.len() < 2 || profiles.iter().any(|p| p.len() != graph.input.len()) {
+    return Err("Unexpected dynamic input count".into());
+  }
+  // All ports carrying a shared symbolic dimension must agree even in the
+  // smaller profiles. A valid trace of the largest shape cannot establish that.
+  for profile in &profiles {
+    let mut rows = None;
+    let mut capacity = None;
+    for (port, dims) in graph.input.iter().zip(profile) {
+      let (axis, expected) = match port.name.as_str() {
+        "hidden" | "bundle" | "cos" | "sin" | "ple" => (1, &mut rows),
+        "residual" | "scales" => (0, &mut rows),
+        "key" | "value" => (2, &mut capacity),
+        "mask" => {
+          if dims.get(3) != capacity.as_ref() {
+            return Err("Mask and KV capacity disagree".into());
+          }
+          (2, &mut rows)
+        }
+        "history" => continue,
+        _ => return Err("Unexpected dynamic Gemma input".into()),
+      };
+      let value = *dims.get(axis).ok_or("Missing Gemma profile axis")?;
+      if *expected.get_or_insert(value) != value {
+        return Err("Inconsistent Gemma profile axes".into());
+      }
+    }
+  }
+  let mut dynamic = false;
+  for (i, port) in graph.input.iter_mut().enumerate() {
+    let axes = &mut port
+      .type_
+      .mut_or_insert_default()
+      .mut_tensor_type()
+      .shape
+      .mut_or_insert_default()
+      .dim;
+    if !axes
+      .iter()
+      .map(|d| d.dim_value())
+      .eq(largest[i].iter().copied())
+      || profiles
+        .iter()
+        .any(|p| p[i].len() != axes.len() || p[i].iter().any(|&d| d <= 0))
+    {
+      return Err(format!("Unexpected profile for {}", port.name).into());
+    }
+    for (axis, dim) in axes.iter_mut().enumerate() {
+      if profiles.iter().all(|p| p[i][axis] == largest[i][axis]) {
+        continue;
+      }
+      let label = match (port.name.as_str(), axis) {
+        ("bundle", 2) => "fields",
+        ("history", 2) => "past",
+        ("key" | "value", 2) | ("mask", 3) => "capacity",
+        ("mask", 2)
+        | ("bundle" | "hidden" | "cos" | "sin" | "ple", 1)
+        | ("residual" | "scales", 0) => {
+          if largest[i][axis] != 128 {
+            return Err("Expected a traced M128 row axis".into());
+          }
+          dynamic = true;
+          "rows"
+        }
+        _ => return Err(format!("Unsupported dynamic axis {axis} of {}", port.name).into()),
+      };
+      dim.set_dim_param(label.into());
+    }
+  }
+  graph.value_info.clear();
+  if dynamic {
+    for port in &mut graph.output {
+      let axes = &mut port
+        .type_
+        .mut_or_insert_default()
+        .mut_tensor_type()
+        .shape
+        .mut_or_insert_default()
+        .dim;
+      let axis = match port.name.as_str() {
+        "scores" | "residual" => 0,
+        "result" if axes.len() == 2 => 0,
+        "kv" | "result" => 1,
+        _ => return Err("Unexpected dynamic output".into()),
+      };
+      axes
+        .get_mut(axis)
+        .filter(|d| d.dim_value() == 128)
+        .ok_or("Unexpected output row count")?
+        .set_dim_param("rows".into());
+    }
+    dynamic_rows(graph)?;
+  }
+  Ok(())
+}
+
+fn dynamic_rows(graph: &mut onnx_protobuf::GraphProto) -> Result<()> {
+  // M128 is distinct from all head and feature widths in these Gemma layouts.
   // Never rewrite a constant used as actual data or a different operator's input.
   let mut shapes = BTreeSet::new();
   let mut others = BTreeSet::new();

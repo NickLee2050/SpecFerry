@@ -18,7 +18,7 @@ pub(super) enum Record {
 
 pub(super) fn pair(source: &Path, layer: usize) -> Result<[PathBuf; 2]> {
   // Only workers after attention can be paired. The initial layers require embedding.
-  if layer == 0 || layer >= LAYERS || layer % ATTENTION_INTERVAL != 0 {
+  if layer == 0 || layer >= LAYERS || qwen_delta_layer(layer - 1) {
     return Err(format!("Layer {layer} does not start a paired DeltaNet worker").into());
   }
   let graph = |n, file: &str| -> Result<PathBuf> {

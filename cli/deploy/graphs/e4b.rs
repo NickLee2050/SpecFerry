@@ -276,10 +276,7 @@ fn paired_plan(
         && integrated
         && readers.is_none()
         && capacity == 2048
-        && precision == Precision::W6A16 =>
-    {
-      ()
-    }
+        && precision == Precision::W6A16 => {}
     _ => return Err("Expected matching integrated E4B attention banks".into()),
   }
   let kind = if readers.is_some() {

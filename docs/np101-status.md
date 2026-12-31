@@ -1003,7 +1003,7 @@ IRQ 分布反映完成中断，无法给出各引擎的忙碌周期。OpenVX 报
 | SoC Qwen 单 token INT8 MatMul | 第 10 层 FFN 的三个投影使用 FP16 时耗时 12.70 ms，使用预量化 INT8 输入和 FP16 输出时为 76.71 ms，显式转换输入时为 76.74 ms。两种 INT8 方案的输出逐位一致。受测 SDK 的 VX GEMM 转卷积路径允许首个输入为 UINT8 或 FP16，在 Setup 阶段拒绝有符号 INT8。下一个符合条件的 EVIS 内核为 `gemm_I8I8toF16`，SoC 运行未捕获实际选择的内核。将两个操作数重新编码为零点为 128 的非对称 UINT8 可保留量化值，设备派发和速度仍待验证。 |
 | FFN Verify 缓存 | 仅节省准备时间，交替运行长短请求和重跑历史成功用例均不稳定。已停用，旧包须使用原执行器和二进制。 |
 | 共享残差块 / 省略中间结果发布 | 模型表现变化约 0.17%，无实际收益。释放期间发生 SDHCI 异常，未通过健康验收。已从源码和 CLI 移除。 |
-| 转置–GEMM–转置（TTGT） | 原生 Qwen M1 FFN 上，普通 MatMul 耗时 488.27 ms，TTGT 248.16 ms，共享 FCL 10.41 ms。每行同步调用一次 RunGraph，显式 IO 不计时。单独编译 FFN 时，编译器为两种布局生成相同的命令和执行载荷。见 [RK1828 比较](rk1828/performance/qwen.md#calibrated-activations-and-ttgt-on-rk1828)。 |
+| 转置–GEMM–转置（TTGT） | 原生 Qwen M1 FFN 上，普通 MatMul 耗时 488.27 ms，TTGT 248.16 ms，共享 FCL 10.41 ms。每行同步调用一次 RunGraph，显式 IO 不计时。单独编译 FFN 时，编译器为两种布局生成相同的命令和执行载荷。见 [RK1828 比较](rk1828/performance/qwen.md#rk1828-上的激活校准和-ttgt)。 |
 | 动态外置 FFN 权重 | 公开的 Conv/FCL 滤波器端口不能保证动态权重语义。曾出现 NaN，替代的 MatMul 结果正确但较慢。等待新的接口约定或 IR。 |
 | CPU 复制、固定行复制、增加小图数 | 无实际收益，部分结果出现数值差异。保留证据，不作为正式实验模式。 |
 | 并行 Verify | 线程安全未经验证。v105 的 Context 共用进程级着色器槽表，分设 Context 无法隔离 1024 个槽位的预算。 |

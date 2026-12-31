@@ -36,7 +36,7 @@ cmake --build --preset cli
 | `tools/`、`tests/` | 构建工具、外部模型库适配、离线测试和显式设备检查 |
 
 上板另需SDK、权重和匹配的设备图。先看[NP101操作指南](docs/getting-started.md)和
-[恢复要求](docs/np101-recovery.md)，或[RK1828设备要求](docs/rk1828/deployment/inference-roadmap.md#before-any-future-board-work)。
+[恢复要求](docs/np101-recovery.md)，或[RK1828设备要求](docs/rk1828/deployment/inference-roadmap.md#再次上板前)。
 安装和离线测试均不会自动上板。
 
 [工作流](docs/cli/workflows.md) · [命令参考](docs/cli/reference.md) · [开发指南](docs/development.md) · [测试](tests/README.md) · [待办](TODO.md) · [历史记录](docs/archive/README.md)

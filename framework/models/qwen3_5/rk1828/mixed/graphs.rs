@@ -2,6 +2,7 @@ use super::{plan::*, Result, VOCABULARY, WIDTH};
 use crate::fp16::to_float;
 use crate::graph::{FixedPort, FixedState, Graph, Scalar, TransferOrder};
 use crate::runtime::tensor::save_results;
+use specferry_inference::text::qwen_delta_layer;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write;
@@ -318,7 +319,7 @@ impl<'g> Stage<'g> {
         states.push(FixedState::bind(graph, &prefix, name, count, dtype, false)?);
         Ok(())
       };
-      if layer % 4 == 3 {
+      if !qwen_delta_layer(layer) {
         bind("key", KV, Scalar::F16)?;
         bind("value", KV, Scalar::F16)?;
       } else {

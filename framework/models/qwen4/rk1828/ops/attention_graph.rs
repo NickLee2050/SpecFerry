@@ -1,7 +1,7 @@
 use crate::graph::{Fp16Tensor, Graph, Port, TensorLayout};
 use crate::qwen4_delta::DeltaTeam;
 use crate::qwen4_delta_layer::DeltaLayer;
-use crate::runtime::kv::AttentionCache;
+use crate::runtime::kv::{AttentionCache, AttentionInputs};
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,11 @@ pub enum KvCommit {
   AfterHandoff,
 }
 
+pub struct KvUpdate {
+  pub commit: KvCommit,
+  pub capture: bool,
+}
+
 #[derive(Clone, Copy)]
 enum AttentionInput<'a, 'graph> {
   Host(&'a [u8]),
@@ -150,8 +155,8 @@ impl<'graph> AttentionStep<'graph> {
     current_row: bool,
   ) -> Result<Self, String> {
     validate_capacity(capacity)?;
-    if current_row && (mode != KvMode::Ranged || capacity != 512) {
-      return Err("A current-row KV graph requires the C512 ranged layout".into());
+    if current_row && (mode != KvMode::Ranged || !matches!(capacity, 512 | 2048)) {
+      return Err("A current-row KV graph requires ranged KV at C512 or C2048".into());
     }
     let capacity = capacity as u32;
     let present_words = (HEADS * capacity * HEAD_WIDTH) as usize;
@@ -218,7 +223,7 @@ impl<'graph> AttentionStep<'graph> {
     (&self.keys, &self.values)
   }
 
-  pub fn next_inputs(&self) -> Result<(&[u16], &[u16], &[u16]), String> {
+  pub fn next_inputs(&self) -> Result<AttentionInputs<'_>, String> {
     self.cache.inputs()
   }
 
@@ -512,16 +517,17 @@ impl<'graph> AttentionLayer<'graph> {
   }
 
   /// The graph returns just the new K and V for each head. Historical KV
-  /// stays in the existing C512 input buffers, with the normal cache layout.
+  /// stays in the existing input buffers, with the normal cache layout.
   pub fn with_current_row(
     pre: &'graph Graph,
     core: &'graph Graph,
     post: &'graph Graph,
+    capacity: usize,
   ) -> Result<Self, String> {
     Self::bind(
       pre,
       post,
-      AttentionStep::bind(core, KvMode::Ranged, 512, true)?,
+      AttentionStep::bind(core, KvMode::Ranged, capacity, true)?,
     )
   }
 
@@ -638,13 +644,12 @@ impl<'graph> AttentionLayer<'graph> {
     position: usize,
     hidden: &mut [u8],
     rotary: (&[u8], &[u8]),
-    commit: KvCommit,
-    capture: bool,
+    update: KvUpdate,
   ) -> Result<Option<&AttentionStep<'graph>>, String> {
     self.check_device_position(position)?;
-    let deferred = (commit == KvCommit::AfterHandoff).then_some(position);
+    let deferred = (update.commit == KvCommit::AfterHandoff).then_some(position);
     // A deferred step cannot expose state until commit_position completes.
-    let capture_now = capture && deferred.is_none();
+    let capture_now = update.capture && deferred.is_none();
     delta.forward_row(hidden, team, |row, output| {
       self.run_step(
         AttentionInput::Device(row),

@@ -1,4 +1,5 @@
 //! Common request controls for the serial and pipelined Qwen4 engines.
+use super::conversation::Checkpoint;
 use super::diagnostics::Event;
 use super::{block, Options, Result};
 use specferry_rk1828::runtime::generation::{
@@ -20,6 +21,9 @@ pub(super) struct Batch {
 
 pub(super) trait Engine {
   fn reset(&mut self) -> Result<()>;
+  fn checkpoint(&mut self, _: Checkpoint) -> Result<Checkpoint> {
+    Err("This engine does not support conversation checkpoints".into())
+  }
   fn forward(&mut self, tokens: &[u32], batch: Batch) -> Result<Option<u32>>;
   fn take_events(&mut self) -> Result<Vec<Event>>;
 }
@@ -32,8 +36,9 @@ fn generate(
   reused: usize,
   trace_file: Option<&Path>,
 ) -> Result<Generation> {
+  let mut second_ready = None;
   let result = policy.run(prompt, mode, reused, |tokens, position, phase| {
-    engine.forward(
+    let prediction = engine.forward(
       tokens,
       Batch {
         position,
@@ -43,8 +48,16 @@ fn generate(
         trace: trace_file.is_some(),
         queued: None,
       },
-    )
+    )?;
+    if phase == Phase::Decode && second_ready.is_none() {
+      second_ready = Some(Instant::now());
+    }
+    Ok(prediction)
   })?;
+  if let (Mode::Generate(_), Some(at)) = (mode, second_ready) {
+    let wait = at.duration_since(result.started_at) - result.ttft;
+    println!("second_token_wait_s={:.8}", wait.as_secs_f64());
+  }
   if let Some(path) = trace_file {
     Event::write(path, result.started_at, &mut engine.take_events()?)?;
   }
@@ -89,7 +102,8 @@ fn run_conversation(
   count: usize,
   repeat: usize,
   retain: bool,
-) -> Result<Vec<Vec<u32>>> {
+  verify: Option<&Path>,
+) -> Result<Vec<(Vec<u32>, StopReason)>> {
   let mut prompt = Vec::new();
   let mut reused = 0;
   let mut outputs = Vec::with_capacity(turns.len());
@@ -118,12 +132,18 @@ fn run_conversation(
       prompt.len() - generation.reused,
     );
     print_generation(repeat, &generation, reset);
-    // This runner appends turns itself, so the exact previous prompt is still in place.
+    if let Some(root) = verify {
+      let check = Instant::now();
+      let boundary = Checkpoint::new(root, index + 1, retain, &prompt, &generation)?;
+      request.checkpoint(boundary)?.finish(&generation)?;
+      println!("state_check_s={:.8}", check.elapsed().as_secs_f64());
+    }
+    // Only consumed rows are cached. The next turn still has to ingest the last prediction.
     prompt.extend_from_slice(&generation.ids);
     if retain {
       reused = generation.consumed;
     }
-    outputs.push(generation.ids);
+    outputs.push((generation.ids, generation.stop_reason));
   }
   Ok(outputs)
 }
@@ -143,8 +163,8 @@ fn independent(
     let start = Instant::now();
     request.reset()?;
     let reset = start.elapsed();
-    let generation = generate(request, policy, prompt, Mode::Generate(count), 0, None)?;
     println!("request={} input_tokens={}", index + 1, prompt.len());
+    let generation = generate(request, policy, prompt, Mode::Generate(count), 0, None)?;
     print_generation(repeat, &generation, reset);
     match generation.stop_reason {
       StopReason::Eos => eos += 1,
@@ -176,13 +196,22 @@ pub(super) fn run_requests(
     }
     if let Some(mode) = options.conversation {
       if mode == "compare" {
-        let replay = run_conversation(request, policy, turns, count, repeat, false)?;
-        let retained = run_conversation(request, policy, turns, count, repeat, true)?;
+        let verify = options.verify_conversation;
+        let replay = run_conversation(request, policy, turns, count, repeat, false, verify)?;
+        let retained = run_conversation(request, policy, turns, count, repeat, true, verify)?;
         if replay != retained {
-          return Err("Retained and replay conversation generated different token IDs".into());
+          return Err("Retained and replay conversation IDs or stop reasons differ".into());
         }
       } else {
-        run_conversation(request, policy, turns, count, repeat, mode == "retain")?;
+        run_conversation(
+          request,
+          policy,
+          turns,
+          count,
+          repeat,
+          mode == "retain",
+          None,
+        )?;
       }
       continue;
     }
@@ -277,17 +306,18 @@ mod tests {
   }
 
   #[test]
-  fn retained_turns_consume_the_same_tokens_as_full_replay() {
-    let mut engine = Stub::default();
-    let policy = GenerationPolicy::new(VOCAB, &STOP_IDS, 4).unwrap();
-    let turns = [vec![10, 20], vec![30]];
-    let replay = run_conversation(&mut engine, policy, &turns, 3, 1, false).unwrap();
-    assert_eq!(engine.resets, 2);
-    assert_eq!(engine.rows, [10, 20, STOP_IDS[0], 30]);
-    let retained = run_conversation(&mut engine, policy, &turns, 3, 1, true).unwrap();
-    assert_eq!(engine.resets, 3);
-    assert_eq!(engine.rows, [10, 20, STOP_IDS[0], 30]);
-    assert_eq!(retained, replay);
+  fn conversation_retains_only_processed_inputs_even_after_immediate_eos() {
+    let turns = [vec![1, 2], vec![4, 5]];
+    for capacity in [5, 128] {
+      let policy = GenerationPolicy::new(VOCAB, &STOP_IDS, capacity).unwrap();
+      for retain in [false, true] {
+        let mut model = Stub::default();
+        let answers = run_conversation(&mut model, policy, &turns, 8, 1, retain, None).unwrap();
+        assert_eq!(answers, vec![(vec![STOP_IDS[0]], StopReason::Eos); 2]);
+        assert_eq!(model.rows, [1, 2, STOP_IDS[0], 4, 5]);
+        assert_eq!(model.resets, if retain { 1 } else { 2 });
+      }
+    }
   }
 
   #[test]

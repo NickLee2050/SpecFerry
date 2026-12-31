@@ -2,6 +2,7 @@
 //! Treat the indices as part of the comparison, never as floating point data.
 use super::{compare_tensors, Comparator, Report, Result};
 use serde_json::{json, Value};
+use specferry_inference::text::qwen_delta_layer;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -125,7 +126,7 @@ fn metadata(name: &str, a: &[u8], b: &[u8], stride: usize) -> Value {
 fn tensors(rows: usize) -> Vec<(String, usize, &'static str, Vec<usize>)> {
   let mut tensors = Vec::new();
   for i in 0..LAYERS {
-    if i % 4 == 3 {
+    if !qwen_delta_layer(i) {
       tensors.push((format!("l{i}-kv.f16"), i, "kv", vec![2, rows, 256, 4]));
     } else {
       tensors.push((format!("l{i}-conv.f32"), i, "conv", vec![8192, 4]));

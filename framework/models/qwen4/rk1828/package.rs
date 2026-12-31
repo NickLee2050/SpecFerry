@@ -1,5 +1,6 @@
 //! Model-specific topology, placement defaults and checkpoint policy.
 use super::Result;
+use specferry_inference::text::qwen_delta_layer;
 use specferry_rk1828::qwen4_attention_graph::validate_capacity;
 use specferry_rk1828::qwen4_output::LOGIT_BYTES;
 use specferry_rk1828::runtime::generation::GenerationPolicy;
@@ -94,13 +95,13 @@ impl<'manifest> Package<'manifest> {
     for index in 0..LAYERS {
       let fields = lines.next().ok_or("Missing decoder layer")?;
       let spec = match fields.as_slice() {
-        ["delta", card, pre, post, host] if index % 4 != 3 => LayerSpec::Delta {
+        ["delta", card, pre, post, host] if qwen_delta_layer(index) => LayerSpec::Delta {
           card,
           pre,
           post,
           host,
         },
-        ["attention", card, pre, core, post] if index % 4 == 3 => LayerSpec::Attention {
+        ["attention", card, pre, core, post] if !qwen_delta_layer(index) => LayerSpec::Attention {
           card,
           pre,
           core,

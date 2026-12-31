@@ -8,6 +8,29 @@ use serde_json::json;
 use specferry_inference::Result;
 use std::{collections::BTreeMap, fs};
 
+#[test]
+fn qwen_defaults_follow_the_checkpoint_width() -> Result<()> {
+  for (hidden, layers, heads, values, mlp, kv, bytes) in [
+    (1024, 24, 8, 16, 3584, 2, 98_944),
+    (4096, 32, 16, 32, 12288, 4, 131_840),
+  ] {
+    let config = json!({"model_type":"qwen3_5_text","hidden_size":hidden,
+      "num_hidden_layers":layers});
+    let arch = Architecture::new(config.clone())?;
+    assert_eq!((arch.queries, arch.mlp), (heads, mlp));
+    assert_eq!(arch.config["linear_num_value_heads"], values);
+    assert_eq!(arch.family.layer(3)?.heads, kv);
+    assert_eq!(
+      super::Qwen35::from_hidden(hidden)?.delta_table_bytes(),
+      bytes
+    );
+    let mut wrong = config;
+    wrong["linear_num_value_heads"] = json!(48 - values);
+    assert!(Architecture::new(wrong).is_err());
+  }
+  Ok(())
+}
+
 // Keep actual rotary/cache widths, reduce only projection dimensions in graph fixtures.
 fn fixture(family: Family) -> Architecture {
   let qwen = family.qwen();
@@ -75,8 +98,21 @@ fn qwen_delta_and_gemma_io_follow_native_output_order() -> Result<()> {
       .into_iter()
       .map(|(name, s)| (name, vec![0.; s.iter().product()]))
       .collect();
+    for (group, count) in [("separate", 4), ("gates", 3), ("all", 1)] {
+      let model = Network::new(&c, &w, 16).delta(true, group)?;
+      assert_eq!(
+        model
+          .graph
+          .node
+          .iter()
+          .filter(|n| n.op_type == "MatMul")
+          .count(),
+        count
+      );
+      assert_eq!(model.graph.output[0].name, "projection");
+    }
     for input in [true, false] {
-      let model = Network::new(&c, &w, 16).delta(input)?;
+      let model = Network::new(&c, &w, 16).delta(input, "separate")?;
       assert_eq!(model.graph.input.len(), if input { 1 } else { 2 });
     }
   }
@@ -205,6 +241,49 @@ fn grouped_experts_preserve_the_independent_sparse_sum() -> Result<()> {
   let samples = [0.1, 1., -0.5, 0.25, -0.2, -0.75, 0.5, 0.0625];
   for group in [8, 64] {
     assert!(super::experts::check(&w, c.width, c.eps, &samples, group)? < 1e-5);
+  }
+  Ok(())
+}
+
+#[test]
+fn dynamic_gemma_history_keeps_hidden_and_head_widths_static() -> Result<()> {
+  let c = fixture(Family::E4b);
+  for (layer, packed) in [(0, true), (23, true), (24, false), (29, false)] {
+    let w = c
+      .layer_shapes(layer)?
+      .into_iter()
+      .map(|(k, s)| (k, vec![0.5; s.iter().product()]))
+      .collect();
+    for joint in [false, true] {
+      let mut net = Network::new(&c, &w, 128);
+      net.dynamic_capacity = true;
+      net.repeat = packed;
+      let mut model = net.attention(layer, 2048, packed)?;
+      let plan = super::run(json!({"operation":"graph","family":"e4b","mode":"rows",
+        "history_shapes":!joint,"joint_shapes":joint,"precision":"w4a16",
+        "rows":128,"capacity":2048,"fixture":false,"window":512,"packed_producers":true}))?;
+      let mut profiles = plan[layer]["shapes"].clone();
+      for profile in profiles.as_array_mut().unwrap() {
+        let width = profile[0][2].as_u64().unwrap() as usize;
+        profile[0][2] = json!(width - super::GEMMA4_E4B.hidden + c.width);
+      }
+      let mut wrong = profiles.clone();
+      wrong[0][1][1] = json!(7);
+      assert!(packed::history(&mut model.clone(), &wrong).is_err());
+      packed::history(&mut model, &profiles)?;
+      let dims = &model.graph.output[0].type_.tensor_type().shape.dim;
+      assert_eq!(dims[1].dim_param() == "rows", joint);
+      assert!(dims[2].dim_value() > 0);
+      let (i, axis, label) = if packed {
+        (1, 2, "past")
+      } else {
+        (5, 3, "capacity")
+      };
+      assert_eq!(
+        model.graph.input[i].type_.tensor_type().shape.dim[axis].dim_param(),
+        label
+      );
+    }
   }
   Ok(())
 }

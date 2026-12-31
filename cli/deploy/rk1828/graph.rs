@@ -3,7 +3,7 @@ mod delta;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use specferry_inference::Result;
+use specferry_inference::{text::qwen_delta_layer, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -62,12 +62,9 @@ const HIDDEN: usize = 2048;
 const STREAMS: usize = 4;
 const PROJECTION: usize = 12352;
 const LAYERS: usize = 40;
-const ATTENTION_INTERVAL: usize = 4;
+type Layout = Vec<(&'static str, usize)>;
 
-fn geometry(
-  stage: Stage,
-  attention: bool,
-) -> (Vec<(&'static str, usize)>, Vec<(&'static str, usize)>) {
+fn geometry(stage: Stage, attention: bool) -> (Layout, Layout) {
   match stage {
     Stage::Pre => (
       vec![("hidden", ROW)],
@@ -194,7 +191,7 @@ fn attention(
 ) -> Result<Value> {
   use super::reference::QWEN4_REVISION;
   if layer >= LAYERS
-    || (layer + 1) % ATTENTION_INTERVAL != 0
+    || qwen_delta_layer(layer)
     || !matches!(capacity, 128 | 512 | 1024 | 2048)
     || !matches!(
       config["layer_types"][layer].as_str(),

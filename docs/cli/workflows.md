@@ -1,6 +1,6 @@
 # SpecFerry 工作流
 
-[安装](../specferry.md#构建与试用) · [参数](reference.md) · [选择测试](../rk1828/performance/benchmark-turnaround.md#choose-a-test-tier)。先用 `specferry manage queues` 确认执行方。操作前读记录，历史 `running` 事件不能证明进程仍在，资源释放以监护记录为准。
+[安装](../specferry.md#构建与试用) · [参数](reference.md) · [选择测试](../rk1828/performance/benchmark-turnaround.md#选择测试层级)。先用 `specferry manage queues` 确认执行方。操作前读记录，历史 `running` 事件不能证明进程仍在，资源释放以监护记录为准。
 
 | 执行方 | 查询 | 控制 |
 |---|---|---|
@@ -49,7 +49,7 @@ specferry bench model --name qwen4-9b-a3b --workload dinner-96 --target rk1828 -
 输入文件每行一条自备的 token ID 序列，检查时预估块数。`--dry-run` 不访问设备，列任务与排除原因。示例省略模型导出器与部署，新仓库会提示不满足条件。用 [`--json`](../specferry.md#路径与输出) 看设置和依赖。
 
 - `--name` 选对象，唯一产物能确定时可省略。`--job-name` 命名本次任务，`--tag` 可重复分类。
-- `--compile-host` 选编译机，`--target` 可重复或逗号分隔，按序去重，`native` 指本机。`--device` 按序选物理设备，`--backend` 选 SpecFerry 或 LLM Session。RK1828 执行器使用 Rust。
+- `--compile-host` 选编译机，`--target` 可重复或逗号分隔，按序去重，`native` 指本机。`--device` 按序选物理设备，`--backend` 选 SpecFerry 或 LLM Session。RK1828 执行器只使用 Rust，旧 C++ 对照记录仍可用 `analyze parity --location DIR` 查看。
 - 层范围含两端。不指定层和组件时用声明范围。`--tokens-per-pass 4,128` 静态编两份，动态编一份。`--cores 1,2` 让任一方案任务数翻倍，不改编译并行度。
 - 优先级从高到低为命令行、`--plan FILE`（TOML）、本机、对象、目标默认。数组整组替换。各目标设备分写 `[target-options.rk1828]` 等表，须符合产物不可变属性。
 
@@ -67,7 +67,6 @@ specferry bench model --name qwen4-9b-a3b --workload dinner-96 --target rk1828 -
 没有可比的连续计时就只显示无法估时的原因。只读队列、任务、产物列表和分析支持
 `--fields`，例如 `specferry manage jobs --in-queue NAME --fields job,state,attempt`。
 未知尝试编号保留为空。任务退出、资源释放和结果合格分别判断。
-
 
 ```sh
 specferry manage queues --name NAME --paths
@@ -246,6 +245,7 @@ Gemma MoE 的 `--resident-diagnostic` 增加 `--phase-times` 后可比较 Prefil
 
 ## 编译与设备执行的条件
 
+RK 板端 CLI 和 RK1828 执行器默认在 fpga03 [交叉编译](../specferry.md#rk-交叉编译)。
 `compile program` 构建执行器，默认 Release，可加 `--debug`，如
 `specferry compile program --name runtime --target native --debug --dry-run`。
 新任务在提交时固定构建模式，用 `manage jobs --in-queue compile --fields job,state,build_mode` 查看。
@@ -289,7 +289,7 @@ requests = ".cache/requests/dinner-96.tsv"
 
 先预览，通过[设备检查][board]后把 `--dry-run` 换成 `--background` 提交。仅在[有限请求组](../specferry.md#调度有限的-rk1828-请求组)内共用加载。
 
-[board]: ../rk1828/deployment/inference-roadmap.md#before-any-future-board-work
+[board]: ../rk1828/deployment/inference-roadmap.md#再次上板前
 
 ```sh
 specferry bench model --artifact qwen4-9b-a3b-w6 --workload dinner-96 \
@@ -298,12 +298,33 @@ specferry bench model --artifact qwen4-9b-a3b-w6 --workload dinner-96 \
 
 监护确认释放和身份后，`numerical-invalid` 中的 `all-zero` 或 `tolerance-exceeded` 排除该组。父任务标为 `invalid`，依赖项跳过，独立组可继续。缺安全证据或设备故障原因未知立即停板。恢复队列不能解禁。
 
+### 从 RK1828 普通图构建部署包
+
+完成 SDK 转换后，`specferry manage artifacts` 可直接读取图目录。用
+`specferry analyze compilation --location DIR --fields job,graph_budget_bytes`
+复核图预算。按模型和包类型选择一个入口，详见[命令参考](reference.md)。
+
+| 子命令 | 适用范围 |
+|---|---|
+| `pack-graphs` | 单行 Qwen3.5 或 Gemma，按具体规模核对容量、精度及基础包 |
+| `pack-e4b-bank` | Gemma4-E4B 的多行图，与给定的单行图配合 |
+| `pack-12b-bank` | Gemma4-12B 的多行或双形状图，可只选部分层 |
+| `pack-qwen4`、`patch-qwen4` | Qwen4 全包或相对基础包的差分。差分需先在独立副本上合成完整包再校验 |
+
+```sh
+specferry manage artifacts pack-graphs --name qwen3.5-9b --converted DIR --output NEW_DIR
+specferry manage artifacts --verify NEW_DIR
+```
+
+输入、输出在同一文件系统，输出父目录须存在，目标须为输入树外的新目录。
+硬链接共享的文件不能原地改写。图预算只用于放置和编译检查，实测占用与上板资格另查。
+
 ### Qwen4 独立测试配置
 
 用 `specferry bench requests --profile PROFILE --mode independent --location TABLE` 预览，按上述清单与监护，用 `bench model --artifact ID --workload NAME --in-queue QUEUE` 提交。两种配置都用 W8A16，逐项独立启动，不执行被观察目录中的脚本。
 
 - `qwen4-hybrid-w8` 用四卡 C128。绑定名为 `llm-session`，实际 SpecFerry 计算 L0 和逐层嵌入（PLE），Session 跑 L1–39。即便贪心 ID 相同也只作混合诊断，不计两端覆盖和速度对照。普通请求表先放短测。监护在 `DIR SECONDS PROFILE` 后接收输入文件和上限。保存 `ids=[…] ttft_s=… wall_s=…` 行，参考 token 写 `expected.ids`。
-- `qwen4-shared-expert-w8` 单卡 `specferry`，`layers="0"`、`component="shared-expert"`，省略容量、核数和宽度。TSV 用 `tag`、`case`、`seconds`。监护接收用例目录名。共享专家回放需另备匹配的外部执行器和监护程序，保留 `stdout.log`、`outputs/*.f16`、`expected.f32` 的 16 行参考。
+- `qwen4-shared-expert-w8` 单卡 `specferry`，`layers="0"`、`component="shared-expert"`，省略容量、核数和宽度。TSV 用 `tag`、`case`、`seconds`。监护接收用例目录名。运行[共享专家](../../framework/devices/rk1828/README.md#共享专家回放)，保留 `stdout.log`、`outputs/*.f16`、`expected.f32` 的 16 行参考。
 
 `joined-1-64-1`、`joined-1-32-1`、`joined-1-16-1` 把 128 行分给 2/4/8 个单核图。CLI 取 16 轮中位数，FP16 行与重复的 FP32 参考比较。零行、非有限值、不稳定、余弦低于 0.99、相对 L2 超过 0.1 或设备复用与主机输出不等均排除。两种配置释放检查后将数值失败保存在 `diagnostic.json`。
 
@@ -401,24 +422,3 @@ JSON 的 `stage_counts` 区分失败、仅诊断和缺证。去掉 `--features` 
 - 若 `source` 是不超过 64 KiB 的 `analyze output --json` 张量报告，读取元素总数、超差数和检查结果。发现超差时，以原报告为准。设备查询和未解析记录只计入 `unclassified`。
 - `source` 指向同目录或子目录的非空原始记录。局部要求已核对释放和数值。扩大（`expanded`）还需 `state_match=true`，确认上下游和连续状态。整模（`full`）另需 `quality=passed`、`reset_match=true`、实际输出数 `output` 和停止原因 `stop`（`eos` 或达到上限的 `max_new_tokens`）。仅计划可填 `status=planned`。
 - 表中 `not-tested/missing/failed/diagnostic/passed` 依次表示未测、缺证、失败、仅供诊断、通过。每条记录独立核对，整模通过不补前两级。相同配置的重复通过不能抹去失败、诊断或缺证。`checks` 列出待核项，`next` 给出下一步，JSON 的 `evidence` 保留各条来源及结果。命令只读，索引由记录者负责，不能代替核对原始数值、监护或上板许可。
-
-### 从 RK1828 普通图构建部署包
-
-完成 SDK 转换后，`specferry manage artifacts` 可直接读取图目录。用
-`specferry analyze compilation --location DIR --fields job,graph_budget_bytes`
-复核图预算。按模型和包类型选择一个入口，详见[命令参考](reference.md)。
-
-| 子命令 | 适用范围 |
-|---|---|
-| `pack-graphs` | 单行 Qwen3.5 或 Gemma，按具体规模核对容量、精度及基础包 |
-| `pack-e4b-bank` | Gemma4-E4B 的多行图，与给定的单行图配合 |
-| `pack-12b-bank` | Gemma4-12B 的多行或双形状图，可只选部分层 |
-| `pack-qwen4`、`patch-qwen4` | Qwen4 全包或相对基础包的差分。差分需先在独立副本上合成完整包再校验 |
-
-```sh
-specferry manage artifacts pack-graphs --name qwen3.5-9b --converted DIR --output NEW_DIR
-specferry manage artifacts --verify NEW_DIR
-```
-
-输入、输出在同一文件系统，输出父目录须存在，目标须为输入树外的新目录。
-硬链接共享的文件不能原地改写。图预算只用于放置和编译检查，实测占用与上板资格另查。

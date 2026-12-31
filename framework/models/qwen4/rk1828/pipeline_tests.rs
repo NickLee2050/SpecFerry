@@ -23,6 +23,11 @@ struct TestStage<'a> {
 }
 
 impl Processor for TestStage<'_> {
+  fn checkpoint(&self, boundary: &mut Checkpoint) -> Result<()> {
+    assert_eq!(self.next, Some(boundary.committed()));
+    Ok(())
+  }
+
   fn reset(&mut self) -> Result<()> {
     self.next = Some(0);
     Ok(())
@@ -66,6 +71,45 @@ impl Processor for TestStage<'_> {
     hidden[..4].copy_from_slice(&(tag + 1).to_le_bytes());
     Ok((predict && self.index + 1 == self.end).then_some(tag + 1))
   }
+}
+
+#[test]
+fn conversation_checkpoint_requires_the_exact_position_after_deferred_commit() {
+  use specferry_rk1828::runtime::generation::{GenerationPolicy, Mode};
+  let root = std::env::temp_dir().join(format!("qwen4-boundary-{}", std::process::id()));
+  std::fs::create_dir(&root).unwrap();
+  let result = with_workers(
+    3,
+    1,
+    128,
+    |index, worker| {
+      worker.serve(&mut TestStage {
+        full_queue: None,
+        index,
+        end: 3,
+        next: None,
+      })
+    },
+    |engine| {
+      engine.reset()?;
+      engine.overlap_kv = true;
+      engine.forward(&[0, 1], batch(0, 2, Phase::Prefill))?;
+      engine.forward(&[2], batch(2, 1, Phase::Decode))?;
+      let policy = GenerationPolicy::new(100, &[99], 128)?;
+      let output = policy.run(&[0, 1, 2], Mode::Generate(1), 0, |_, _, _| Ok(Some(3)))?;
+      let valid = Checkpoint::new(&root, 1, false, &[0, 1, 2], &output)?;
+      assert_eq!(engine.checkpoint(valid)?.committed(), 3);
+      engine.forward(&[3], batch(3, 1, Phase::Prefill))?;
+      let stale = Checkpoint::new(&root, 2, false, &[0, 1, 2], &output)?;
+      engine.checkpoint(stale)?;
+      Ok(())
+    },
+  );
+  assert!(result
+    .unwrap_err()
+    .to_string()
+    .contains("Unsynchronized conversation checkpoint"));
+  std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

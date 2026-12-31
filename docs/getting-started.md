@@ -4,8 +4,8 @@ EP 由 x86 主机经 PCIe 控制，SoC 在 RISC-V 板上执行。以下命令从
 准备和打包均在主机完成。**每次部署或执行前**，先查[恢复指南](np101-recovery.md)、
 本机故障台账、停机标记及当前设备状态。离线验证和历史实测都不能单独证明设备可用。
 
-RK1828 另见[板端构建](rk1828/deployment/qwen4.md#board-build)及
-[离线编译](rk1828/deployment/inference-roadmap.md#offline-compilation-on-fpga03)。
+RK1828 另见[板端构建](rk1828/deployment/qwen4.md#板端构建)及
+[离线编译](rk1828/deployment/inference-roadmap.md#在-fpga03-离线编译)。
 
 ## 依赖与术语
 
